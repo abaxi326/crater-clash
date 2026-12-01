@@ -109,19 +109,13 @@ button {
 
 .tabular { font-variant-numeric: tabular-nums; }
 
-/* Settings → reduced motion toggles this class on <html>. */
+/* Settings → reduced motion toggles this class on <html>. It is the single source of truth:
+   the OS prefers-reduced-motion only seeds the setting's default (core/settings.ts), so a player
+   who turns the toggle off really gets the animations back. */
 html.reduced-motion *,
 html.reduced-motion *::before,
 html.reduced-motion *::after {
   animation-duration: 0.001ms !important;
   animation-iteration-count: 1 !important;
   transition-duration: 0.001ms !important;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.001ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.001ms !important;
-  }
 }

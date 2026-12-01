@@ -2,7 +2,7 @@
 import type { BiomeDef } from '../../core/biomes.ts';
 import { mixHex, rgba, shadeHex } from '../../core/color.ts';
 import { TAU } from '../../core/math.ts';
-import { ctx2d, glowSprite, makeCanvas, mulberry, vStrip } from './util.ts';
+import { ctx2d, glowSprite, makeCanvas, mulberry, ribbonPath, samplePixel, vStrip } from './util.ts';
 
 /** Layer-space vertical extent mapped by the sky strip. */
 export const SKY_TOP = -1100;
@@ -59,6 +59,14 @@ function skyStrip(b: BiomeDef): HTMLCanvasElement {
       return vStrip(1024, [
         [0, top], [at(0), top], [at(380), mid], [at(640), mixHex(mid, hor, 0.8)], [at(HORIZON), hor],
         [at(900), mixHex(hor, mid, 0.6)], [1, mid],
+      ]);
+    case 'nebula':
+    case 'galaxy':
+      // Deep space (interspace): no horizon. A soft band of colour behind the play area, falling away
+      // into darker void below the asteroids as well as above.
+      return vStrip(1024, [
+        [0, shadeHex(top, 0.7)], [at(-200), top], [at(300), mixHex(top, mid, 0.7)], [at(560), mid],
+        [at(HORIZON), mixHex(mid, hor, 0.3)], [at(1000), mixHex(mid, top, 0.55)], [1, shadeHex(top, 0.8)],
       ]);
     default:
       return vStrip(1024, [
@@ -228,6 +236,7 @@ function planet(b: BiomeDef, res: number, x: number, y: number, r: number, seed:
   const size = Math.ceil(r * 2.3 * res);
   const c = size / 2, rr = r * res;
   const rnd = mulberry(seed);
+  const tilt = -(0.27 + rnd() * 0.14); // 15-24 degrees of axial tilt
   const disc = makeCanvas(size, size);
   const g = ctx2d(disc);
   g.save();
@@ -255,23 +264,75 @@ function planet(b: BiomeDef, res: number, x: number, y: number, r: number, seed:
       d.fill();
     }
   }
-  d.lineCap = 'round';
-  for (let i = 0; i < 70; i++) {
-    const lat = (rnd() * 2 - 1) * 1.3;
-    const u0 = -1.5 + rnd() * 2.4, u1 = Math.min(1.57, u0 + 0.3 + rnd() * 1.4);
-    const amp = rr * (0.003 + rnd() * 0.01), fr = 2 + rnd() * 4, ph = rnd() * TAU;
-    d.strokeStyle = `rgba(240,248,255,${(0.1 + rnd() * 0.28).toFixed(3)})`;
-    d.lineWidth = rr * (0.012 + rnd() * 0.045) * Math.cos(lat);
-    d.beginPath();
-    for (let u = u0; u <= u1; u += 0.04) {
-      const px = c + rr * Math.cos(lat) * Math.sin(u);
-      const py = c + rr * Math.sin(lat) + Math.sin(u * fr + ph) * amp * Math.cos(u);
-      if (u === u0) d.moveTo(px, py); else d.lineTo(px, py);
+  // Weather: a few wide, tapered cloud bands whose latitude drifts with longitude (so they swirl rather
+  // than run as scan lines), cyclone spirals and scattered puffs, all foreshortened onto the sphere.
+  const px = new Float32Array(96), py = new Float32Array(96), pw = new Float32Array(96);
+  const bands = 14 + Math.floor(rnd() * 5);
+  for (let i = 0; i < bands; i++) {
+    const lat0 = (rnd() * 2 - 1) * 1.15;
+    const u0 = -1.5 + rnd() * 1.7, u1 = Math.min(1.5, u0 + 0.9 + rnd() * 1.5);
+    const amp = 0.03 + rnd() * 0.07, f = 1.3 + rnd() * 2.2, ph = rnd() * TAU;
+    const w0 = 0.03 + rnd() * 0.06, alpha = 0.08 + rnd() * 0.1;
+    const n = Math.min(96, Math.max(12, Math.ceil((u1 - u0) / 0.035)));
+    // Two passes: a wide faint body, then a narrower brighter core offset slightly poleward.
+    for (let pass = 0; pass < 2; pass++) {
+      const wk = pass ? 0.55 : 1.5, off = pass ? w0 * 0.25 * Math.sign(lat0) : 0;
+      for (let j = 0; j < n; j++) {
+        const t = j / (n - 1), u = u0 + (u1 - u0) * t;
+        const lat = lat0 + off + amp * Math.sin(u * f + ph) + amp * 0.35 * Math.sin(u * f * 2.7 + ph * 1.9);
+        const taper = Math.pow(Math.sin(Math.PI * t), 0.75) * (0.75 + 0.25 * Math.sin(u * 7 + ph));
+        px[j] = c + rr * Math.cos(lat) * Math.sin(u);
+        py[j] = c + rr * Math.sin(lat);
+        pw[j] = rr * w0 * wk * taper * Math.cos(lat);
+      }
+      d.fillStyle = `rgba(240,248,255,${(alpha * (pass ? 1 : 0.55)).toFixed(3)})`;
+      ribbonPath(d, px, py, pw, n);
+      d.fill();
     }
-    d.stroke();
   }
-  g.filter = `blur(${Math.max(0.8, rr * 0.011).toFixed(1)}px)`;
-  g.drawImage(det, 0, 0);
+  // Cyclones: tapered spiral arms, squashed by the sphere's curvature at their location.
+  for (let i = 0; i < 2; i++) {
+    const lat = (rnd() * 2 - 1) * 0.8, lon = (rnd() * 2 - 1) * 0.9;
+    const cx = c + rr * Math.cos(lat) * Math.sin(lon), cy = c + rr * Math.sin(lat);
+    const sx = Math.cos(lon), sy = Math.cos(lat) * 0.85, R = rr * (0.11 + rnd() * 0.06);
+    const dir = lat < 0 ? -1 : 1, rot = rnd() * TAU;
+    for (let arm = 0; arm < 2; arm++) {
+      const n = 48;
+      for (let j = 0; j < n; j++) {
+        const t = j / (n - 1), th = rot + arm * Math.PI + dir * t * 1.45 * Math.PI, rad = R * (0.1 + 0.9 * t);
+        px[j] = cx + Math.cos(th) * rad * sx;
+        py[j] = cy + Math.sin(th) * rad * sy;
+        pw[j] = R * 0.24 * Math.pow(Math.sin(Math.PI * t), 0.7) * sy;
+      }
+      d.fillStyle = 'rgba(244,250,255,0.15)';
+      ribbonPath(d, px, py, pw, n);
+      d.fill();
+    }
+    const eye = d.createRadialGradient(cx, cy, 0, cx, cy, R * 0.35);
+    eye.addColorStop(0, 'rgba(244,250,255,0.28)');
+    eye.addColorStop(1, 'rgba(244,250,255,0)');
+    d.fillStyle = eye;
+    d.fillRect(cx - R, cy - R, R * 2, R * 2);
+  }
+  // Puffs: small clusters of foreshortened ellipses (narrow towards the limb, flatter towards the poles).
+  for (let i = 0; i < 30; i++) {
+    const lat = (rnd() * 2 - 1) * 1.2, lon = (rnd() * 2 - 1) * 1.4;
+    const cx = c + rr * Math.cos(lat) * Math.sin(lon), cy = c + rr * Math.sin(lat);
+    const sx = Math.max(0.15, Math.cos(lon)), sy = Math.max(0.2, Math.cos(lat)) * 0.7;
+    const cr = rr * (0.02 + rnd() * 0.035);
+    d.fillStyle = `rgba(242,249,255,${(0.1 + rnd() * 0.12).toFixed(3)})`;
+    for (let k = 0, m = 3 + Math.floor(rnd() * 4); k < m; k++) {
+      d.beginPath();
+      d.ellipse(cx + (rnd() - 0.5) * cr * 2.4 * sx, cy + (rnd() - 0.5) * cr * sy, cr * (0.5 + rnd() * 0.6) * sx, cr * (0.45 + rnd() * 0.4) * sy, 0, 0, TAU);
+      d.fill();
+    }
+  }
+  // Axial tilt: the whole surface (continents and weather) is rotated about the disc centre.
+  g.filter = `blur(${Math.max(0.6, rr * 0.004).toFixed(1)}px)`;
+  g.translate(c, c);
+  g.rotate(tilt);
+  g.drawImage(det, -c, -c);
+  g.setTransform(1, 0, 0, 1, 0, 0);
   g.filter = 'none';
   // Limb darkening.
   const limb = g.createRadialGradient(c, c, rr * 0.6, c, c, rr);
@@ -378,6 +439,5 @@ export function buildSky(b: BiomeDef, res: number, seed: number): SkyAssets {
 }
 
 function vStripColor(strip: HTMLCanvasElement, t: number): string {
-  const d = ctx2d(strip).getImageData(0, Math.min(strip.height - 1, Math.round(t * (strip.height - 1))), 1, 1).data;
-  return `rgb(${d[0]},${d[1]},${d[2]})`;
+  return samplePixel(strip, 0, Math.min(strip.height - 1, Math.round(t * (strip.height - 1))));
 }

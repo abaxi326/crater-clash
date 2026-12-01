@@ -1,0 +1,595 @@
+<section id="hld-runtime" data-title="HLD: runtime behaviour">
+<h2 id="hld-runtime-title">High-level design: runtime behaviour</h2>
+
+<p class="lead">The static structure of the previous section comes alive through four mechanisms: a <b>data and event flow</b>
+(input in, state and events out), a <b>frame loop</b> that converts wall-clock time into simulation time, an <b>app state
+machine</b> in the shell (<code>src/main.ts</code>), and a <b>game phase machine</b> in the simulation
+(<code>src/sim/game.ts</code>). This section walks through each, ending with the two game modes and the score-mode rules.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>3</b><span>clocks: <code>realDt</code>, <code>worldDt</code>, <code>simDt</code></span></div>
+  <div class="kpi"><b>0.1 s</b><span>max frame step (clamped twice: shell and <code>Game.update</code>)</span></div>
+  <div class="kpi"><b>&le; 0.25 s</b><span>per hit-stop request (<code>TimeControl.hitStop</code>)</span></div>
+  <div class="kpi"><b>0.3&times; / 1.4 s</b><span>final-shot slow motion (<code>slowMo(0.3, 1.4)</code>)</span></div>
+  <div class="kpi"><b>3</b><span>app modes: <code>boot</code>, <code>menu</code>, <code>match</code></span></div>
+  <div class="kpi"><b>6</b><span>game phases: <code>intro</code> ... <code>matchOver</code></span></div>
+</div>
+
+<h3 id="hldr-flow">End-to-end data and event flow</h3>
+
+<p>Information moves through the app on exactly two channels. <b>Commands</b> flow <em>in</em> through <code>GameApi</code>
+methods (from <code>Input</code>, the HUD dock, or the CPU driver inside the sim). <b>Results</b> flow <em>out</em> twice: as
+<code>GameState</code>, which presentation <em>pulls</em> every frame, and as <code>GameEvent</code>s, which the sim
+<em>pushes</em> synchronously at the instant something happens.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph IN["Inputs"]
+    KB["Keyboard&lt;br/&gt;window keydown"]
+    PT["Pointer, touch, wheel&lt;br/&gt;on #stage"]
+    DK["HUD dock buttons"]
+    MN["Menu buttons"]
+  end
+  INP["Input&lt;br/&gt;src/ui/input.ts"]
+  ACT["UiActions&lt;br/&gt;main.ts"]
+  subgraph SIMB["Simulation (src/sim)"]
+    G["Game&lt;br/&gt;GameApi"]
+    CPU["CPU driver&lt;br/&gt;cpuUpdate + planShot"]
+  end
+  ST[("GameState")]
+  BUS{{"EventBus"}}
+  ON["onEvent&lt;br/&gt;main.ts"]
+  subgraph OUT["Presentation"]
+    REN["Renderer&lt;br/&gt;FX, entities, bodies, camera"]
+    AUD["AudioEngine"]
+    HUD["Hud"]
+    MEN["Menus + MatchOverScreen"]
+  end
+  TC["TimeControl"]
+  SCR(["Screen"])
+  SPK(["Speakers"])
+
+  KB --> INP
+  PT --> INP
+  INP -- "setAngle, setPower, setMove,&lt;br/&gt;cycleWeapon, fire" --> G
+  DK -- "GameApi" --> G
+  MN --> ACT
+  DK -- "pause, picker" --> ACT
+  ACT -- "newMatch, setPaused" --> G
+  CPU -- "fireActive" --> G
+  G -- "mutates" --> ST
+  G -- "emit (sync)" --> BUS
+  BUS --> ON
+  ON -- "1" --> REN
+  ON -- "2" --> AUD
+  ON -- "3" --> HUD
+  ON -- "4" --> MEN
+  ST -. "pulled every frame" .-> REN
+  ST -. "pulled" .-> AUD
+  ST -. "pulled" .-> HUD
+  REN -- "FxHooks: hitStop, slowMo" --> TC
+  TC -- "simDt" --> G
+  REN --> SCR
+  AUD --> SPK
+</pre>
+<figcaption>End-to-end flow. Commands enter the sim only through <code>GameApi</code>, each guarded by <code>canControl()</code>
+(phase <code>aiming</code>, active player human, not paused). The only feedback loop from presentation back into the sim is
+<em>time</em>: <code>Fx</code> can freeze or slow <code>simDt</code> through <code>FxHooks</code> and <code>TimeControl</code>, but never
+touches state. Numbers on the fan-out edges give the fixed delivery order.</figcaption>
+</figure>
+
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-label="Pull channel versus push channel" style="width:100%;max-width:760px">
+  <defs>
+    <marker id="hldrArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#cfd8e3"/></marker>
+  </defs>
+  <g font-family="sans-serif" font-size="12.5" fill="#eef2f6">
+    <rect x="20" y="85" width="170" height="80" rx="10" fill="#12324a" stroke="#3fc1ff"/>
+    <text x="40" y="115" font-weight="700">Game (sim)</text>
+    <text x="40" y="135" font-size="11.5">owns GameState</text>
+    <text x="40" y="152" font-size="11.5">emits GameEvents</text>
+    <rect x="560" y="85" width="180" height="80" rx="10" fill="#4a2318" stroke="#ff7448"/>
+    <text x="580" y="115" font-weight="700">Presentation</text>
+    <text x="580" y="135" font-size="11.5">Renderer, Audio,</text>
+    <text x="580" y="152" font-size="11.5">Hud, Menus</text>
+    <path d="M190,105 C330,40 420,40 560,105" fill="none" stroke="#7fd6ff" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#hldrArrow)"/>
+    <text x="268" y="38" fill="#7fd6ff" font-weight="700">PULL: GameState (every frame)</text>
+    <text x="268" y="56" font-size="11.5">"where is everything now?" positions, phase,</text>
+    <text x="268" y="72" font-size="11.5">scores, wind, terrain.version, bodies</text>
+    <path d="M190,145 C330,210 420,210 560,145" fill="none" stroke="#ffc457" stroke-width="2.5" marker-end="url(#hldrArrow)"/>
+    <text x="250" y="196" fill="#ffc457" font-weight="700">PUSH: GameEvent (synchronous, at the instant)</text>
+    <text x="250" y="214" font-size="11.5">"what just happened?" explosion, damage, fire,</text>
+    <text x="250" y="230" font-size="11.5">turnStart, matchOver ... (33 kinds)</text>
+  </g>
+</svg>
+<figcaption>Why two channels. Continuous things (a shell's position, the wind gauge, a whistle's pitch) are read from state
+each frame; discrete, one-off things (a crater glow, a score pop-up, a stinger) are triggered by events. An event carries the
+facts that are gone a moment later (blast radius, damage amount, <code>scoreAfter</code>), so consumers never need to diff
+state to discover them.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Order</th><th>Call inside <code>onEvent(e)</code></th><th>What it forwards to / does</th></tr></thead>
+<tbody>
+<tr><td>0</td><td><code>onRoundStart(state)</code> (only for <code>roundStart</code>)</td><td><code>renderer.onRoundStart</code> (rebuild terrain layer, background, decor, bodies), <code>hud.reset</code>, the <code>?weapon=</code> QA override, <code>audio.setMusic('battle', biome)</code> for real matches</td></tr>
+<tr><td>1</td><td><code>renderer.handleEvent(e, st)</code></td><td><code>Fx.handleEvent</code> (via <code>fx/events.ts</code>), <code>EntityRenderer.handleEvent</code>, <code>BodyRenderer.handleEvent</code>, then the core's own switch (camera kick, crater glow, decor knock-off)</td></tr>
+<tr><td>2</td><td><code>audio.handleEvent(e, st)</code></td><td>One-shot recipes, held voices, loop energy; its <code>default:</code> branch is a <code>never</code> check, so every event type must be handled</td></tr>
+<tr><td>3</td><td><code>hud.handleEvent(e, st)</code></td><td>Banners, toasts, score count-up, wind gauge</td></tr>
+<tr><td>4</td><td><code>menus.handleEvent(e, st)</code></td><td><code>MatchOverScreen.track()</code> for best-shot stats</td></tr>
+<tr><td>5</td><td>shell logic (non-attract <code>matchOver</code> only)</td><td>Schedules the results screen after <code>MATCH_SCREEN_DELAY</code> (1.4 s real time), focuses the camera on the winner (<code>WINNER_FOCUS_ZOOM</code> 1.28), picks victory/defeat music</td></tr>
+</tbody>
+</table>
+
+<h4 id="hldr-one-shot">One shot, end to end</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor P as Player
+  participant I as Input
+  participant G as Game
+  participant B as EventBus / onEvent
+  participant R as Renderer + Fx
+  participant T as TimeControl
+  participant A as AudioEngine
+  participant H as Hud
+  P-&gt;&gt;I: Space (keydown)
+  I-&gt;&gt;G: fire()
+  G-&gt;&gt;G: canControl()? then fireActive(): ammo--, spawn projectile at muzzlePoint
+  G-&gt;&gt;B: emit fire {player, weapon, x, y, angle, power}
+  B-&gt;&gt;R: camera kick, muzzle flash
+  B-&gt;&gt;A: fire(profile, weapon, x, power)
+  B-&gt;&gt;H: clear turn banner
+  Note over G: phase aiming to flight
+  loop each frame while in flight
+    G-&gt;&gt;G: substeps of 1/240 s: stepFlight, sweep bodies, terrain, tanks
+    R-&gt;&gt;G: reads state.projectiles (trail, whistle pitch)
+  end
+  G-&gt;&gt;G: impact: blast() carves terrain, damageTank()
+  G-&gt;&gt;B: emit explosion {kind, x, y, radius}
+  B-&gt;&gt;R: Fx explode recipe, crater glow
+  B-&gt;&gt;A: boom layers by kind and radius
+  G-&gt;&gt;B: emit damage {target, amount, direct, scorer, scoreAfter}
+  B-&gt;&gt;R: floating score text, hit sparks
+  R-&gt;&gt;T: direct hit: hooks.hitStop(0.06)
+  B-&gt;&gt;A: hit + queued score chime
+  B-&gt;&gt;H: score count-up on the scorer card
+  Note over T: next frame: simDt = 0 until the hit-stop expires
+  Note over G: flight to settle (collapse) to turnEnd to aiming (other player)
+</pre>
+<figcaption>A single Ember Shell from key press to score. Steps 2 to 6 run synchronously inside the <code>keydown</code>
+handler, i.e. <em>between</em> two animation frames, so the <code>fire</code> event is delivered outside <code>tick()</code>
+(only held keys and driving go through <code>input.update</code>). The impact happens many substeps later. The hit-stop requested by <code>Fx</code> on a
+direct hit (a heavy <code>explosion</code> requests <code>hitStop(0.07)</code> instead) is the only way presentation affects the
+sim, and it does so by changing the next frames' <code>simDt</code>, not by touching state.</figcaption>
+</figure>
+
+<div class="callout tip">
+<p><b>See it live.</b> The <a href="#dm-events-lab">event-stream lab</a> in the data-model section runs a real headless
+<code>Game</code> and prints the exact <code>GameEvent</code> sequence this diagram describes: <code>fire</code>, then many substeps of
+silence, then <code>explosion</code>, <code>damage</code>, <code>dirtFall</code>, <code>turnEnd</code> and the next <code>turnStart</code>.</p>
+</div>
+
+<h3 id="hldr-boot">Boot sequence</h3>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant HTML as index.html
+  participant Main as main.ts (module scope)
+  participant Mods as Modules
+  participant Win as window / document
+  HTML-&gt;&gt;HTML: #app with #stage, #hud, #overlay; font preloads
+  HTML-&gt;&gt;Main: script type=module src=/src/main.ts
+  Main-&gt;&gt;Main: parse URL params (biome, mode, seed, difficulty, weapon, overrides)
+  Main-&gt;&gt;Main: stored = loadSettings(), settings = stored + overrides
+  Main-&gt;&gt;Mods: new TimeControl(), new Game() (idle DEFAULT_CONFIG state)
+  Main-&gt;&gt;Mods: new Renderer(stage, time), new AudioEngine()
+  Main-&gt;&gt;Mods: new Hud(actions).mount(#hud), new Menus(actions).mount(#overlay)
+  Main-&gt;&gt;Mods: new Input(deps).attach(stage)
+  Main-&gt;&gt;Mods: game.events.on(onEvent)
+  Main-&gt;&gt;Win: visibilitychange, capture-phase pointerdown/keydown unlock audio once
+  Main-&gt;&gt;Win: window.__cc = cc
+  Main-&gt;&gt;Mods: pushSettings() (renderer, volumes, html.reduced-motion)
+  alt play=cpu or play=duel
+    Main-&gt;&gt;Mods: startMatch(qaConfig(play))
+  else default or play=attract
+    Main-&gt;&gt;Mods: startAttract(), then menus.show('main') unless play=attract
+  end
+  Main-&gt;&gt;Win: document.fonts.load('700 32px Outfit')
+  Main-&gt;&gt;Win: requestAnimationFrame(loop)
+</pre>
+<figcaption>Boot is a straight line of module-scope statements in <code>src/main.ts</code>; there is no async initialisation
+gate. The <code>Game</code> constructor already runs <code>newMatch(DEFAULT_CONFIG)</code>, so every renderer has a valid
+<code>GameState</code> from the first frame. No <code>AudioContext</code> exists until the first gesture.</figcaption>
+</figure>
+
+<h3 id="hldr-frame">The per-frame loop: real time versus simulated time</h3>
+
+<p>One <code>requestAnimationFrame</code> callback, <code>loop(now)</code>, converts wall time into three clocks and calls
+<code>tick(realDt, simDt, draw = true)</code>. The QA hook <code>__cc.skip(seconds)</code> calls <code>tick(1/60, 1/60, true)</code>
+directly, bypassing <code>TimeControl</code>.</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant RAF as rAF
+  participant L as loop / tick (main.ts)
+  participant TC as TimeControl
+  participant IN as Input
+  participant G as Game
+  participant BUS as EventBus to onEvent
+  participant R as Renderer
+  participant A as AudioEngine
+  participant H as Hud
+  participant M as Menus
+  RAF-&gt;&gt;L: loop(now)
+  L-&gt;&gt;L: realDt = clamp((now - last) / 1000, 0, 0.1)
+  alt game not paused
+    L-&gt;&gt;TC: step(realDt)
+    TC--&gt;&gt;L: 0 during hit-stop, realDt x scale in slow-mo, else realDt
+    L-&gt;&gt;L: simDt = that x debugScale
+  else paused
+    L-&gt;&gt;L: simDt = 0 (hit-stop and slow-mo do not tick down)
+  end
+  L-&gt;&gt;L: worldDt = paused ? 0 : realDt, clock += worldDt
+  L-&gt;&gt;IN: update(realDt): held-key repeat, driving
+  L-&gt;&gt;G: update(simDt)
+  activate G
+  G-&gt;&gt;G: dt = min(dt, 0.1), CPU driver, stepAcc += dt
+  loop while stepAcc holds a whole MAX_SUBSTEP
+    G-&gt;&gt;G: substep(1/240): tanks, projectiles, hazards, crates
+  end
+  G-&gt;&gt;G: terrain.settle(dt), tilt damping, phaseLogic()
+  G--&gt;&gt;BUS: events emitted synchronously during the update
+  BUS--&gt;&gt;R: handleEvent (and audio, hud, menus)
+  deactivate G
+  L-&gt;&gt;L: pendingScreen countdown in realDt
+  L-&gt;&gt;R: render(state, game, frame {time: clock, realDt: worldDt, dt: simDt})
+  L-&gt;&gt;A: update(simDt, state, time.scale)
+  L-&gt;&gt;H: update(state, game, worldDt)
+  L-&gt;&gt;M: update(realDt, state)
+</pre>
+<figcaption>The frame. Notice which clock each consumer gets: the sim and particles run on <code>simDt</code> (so they freeze in
+hit-stop and slow down in slow-mo), the camera, flashes and HUD run on <code>worldDt</code> (so they keep animating through a
+hit-stop but freeze behind the pause menu), and input and menus run on raw <code>realDt</code> (so they stay responsive while
+paused). Audio receives <code>time.scale</code> to bend pitch in slow motion.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Clock</th><th>Definition</th><th>Paused</th><th>Hit-stop</th><th>Slow-mo</th><th>Consumers</th></tr></thead>
+<tbody>
+<tr><td><code>realDt</code></td><td>wall time since last frame, clamped to [0, 0.1] s</td><td>runs</td><td>runs</td><td>runs</td><td><code>Input.update</code>, <code>Menus.update</code>, results countdown (<code>pendingScreen</code>)</td></tr>
+<tr><td><code>worldDt</code></td><td><code>realDt</code>, or 0 while paused</td><td>0</td><td>runs</td><td>runs</td><td><code>RenderFrame.time</code>/<code>realDt</code> (camera, shake and flash decay), <code>Hud.update</code> (banners, toasts)</td></tr>
+<tr><td><code>simDt</code></td><td><code>TimeControl.step(realDt) &times; debugScale</code></td><td>0</td><td>0</td><td>&times; scale</td><td><code>Game.update</code>, <code>RenderFrame.dt</code> / <code>ViewInfo.dt</code> (particles, trails), <code>AudioEngine.update</code></td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  S(["TimeControl.step(realDt)"]) --> H{"stopLeft &gt; 0 ?&lt;br/&gt;(hit-stop pending)"}
+  H -- yes --> H1["stopLeft -= realDt&lt;br/&gt;current = 0&lt;br/&gt;return 0"]
+  H -- no --> SL{"slowLeft &gt; 0 ?&lt;br/&gt;(slow-mo running)"}
+  SL -- yes --> S1["slowLeft = max(0, slowLeft - realDt)&lt;br/&gt;recover = 1 - smoothstep(0, 0.35 slowTotal, slowLeft)&lt;br/&gt;current = slowScale + (1 - slowScale) recover"]
+  SL -- no --> N1["current = 1"]
+  S1 --> RET["return realDt x current"]
+  N1 --> RET
+  REQ1["hitStop(s): stopLeft = max(stopLeft, clamp(s, 0, 0.25))"] -.-> H
+  REQ2["slowMo(scale, s): slowScale = clamp(scale, 0.05, 1)&lt;br/&gt;slowTotal = slowLeft = max(slowLeft, s)"] -.-> SL
+</pre>
+<figcaption><code>TimeControl</code> (<code>src/core/time.ts</code>). Hit-stop wins over slow motion: while a hit-stop is pending the
+slow-mo timer does not advance. Overlapping requests keep the longer one. <code>reset()</code> clears both and is called by
+<code>startMatch</code> and <code>startAttract</code>.</figcaption>
+</figure>
+
+<div class="formula">
+simDt = realDt &middot; s(t) &middot; debugScale, &nbsp;&nbsp; s(t) = 0 during hit-stop, otherwise
+s(t) = k + (1 &minus; k) &middot; (1 &minus; smoothstep(0, 0.35&middot;T, L(t)))
+&nbsp;&nbsp; where k = slow scale, T = slow-mo duration, L(t) = real seconds left
+</div>
+
+<figure>
+<svg viewBox="0 0 760 270" role="img" aria-label="Time scale over real time during a final-shot direct hit" style="width:100%;max-width:760px">
+  <g font-family="sans-serif" font-size="11.5" fill="#dfe6ee">
+    <line x1="60" y1="200" x2="720" y2="200" stroke="#888"/>
+    <line x1="60" y1="30" x2="60" y2="200" stroke="#888"/>
+    <line x1="60" y1="40" x2="720" y2="40" stroke="#555" stroke-dasharray="2 4"/>
+    <line x1="60" y1="152" x2="720" y2="152" stroke="#555" stroke-dasharray="2 4"/>
+    <text x="22" y="44">1.0</text>
+    <text x="22" y="156">0.3</text>
+    <text x="30" y="204">0</text>
+    <text x="8" y="120" transform="rotate(-90 14 120)">time.scale</text>
+    <g fill="#aab4bf">
+      <text x="56" y="218">0</text><text x="214" y="218">0.5</text><text x="376" y="218">1.0</text>
+      <text x="534" y="218">1.5</text><text x="696" y="218">2.0 s real</text>
+    </g>
+    <rect x="124" y="30" width="19.2" height="170" fill="#ff7448" opacity=".18"/>
+    <rect x="143.2" y="30" width="291.2" height="170" fill="#3fc1ff" opacity=".10"/>
+    <rect x="434.4" y="30" width="156.8" height="170" fill="#ffc457" opacity=".12"/>
+    <polyline fill="none" stroke="#ffe08a" stroke-width="3" stroke-linejoin="round"
+      points="60,40 124,40 124,200 143.2,200 143.2,152 434.4,152 473.6,134.6 512.8,96 552,57.5 591.2,40 700,40"/>
+    <text x="100" y="236" fill="#ff9a7a">hit-stop 0.06 s (direct hit)</text>
+    <text x="210" y="140" fill="#7fd6ff">slow-mo hold at 0.3 (0.91 s)</text>
+    <text x="446" y="236" fill="#ffc457">smoothstep recovery: last 35 % (0.49 s)</text>
+    <text x="600" y="62">back to 1.0</text>
+    <text x="60" y="258" fill="#aab4bf">Impact at t = 0.2 s: Fx requests hitStop(0.06) on the direct hit and slowMo(0.3, 1.4) for the final-shot cinematic in the same frame.</text>
+  </g>
+</svg>
+<figcaption>What the final shot does to time, computed from <code>TimeControl</code>. The slow-mo timer does not run during the
+hit-stop, so the 1.4 s of slow motion start after it. Over these 2 s of wall time the simulation advances only about 1.13 s:
+0.2 + 0 + 0.27 (hold) + 0.32 (recovery) + 0.34. The camera and HUD keep moving at full speed throughout, because they run on
+<code>worldDt</code>.</figcaption>
+</figure>
+
+<h4 id="hldr-fixed-step">Inside <code>Game.update</code>: the fixed-step accumulator</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  U(["Game.update(dt)"]) --> P{"paused or dt &lt;= 0 ?"}
+  P -- yes --> RET(["return (no-op)"])
+  P -- no --> C["dt = min(dt, 0.1)&lt;br/&gt;phaseTime += dt"]
+  C --> AIM{"phase aiming ?"}
+  AIM -- yes --> AU["safety net: a tank not at rest for&lt;br/&gt;AIM_UNSETTLED_LIMIT (6 s) gets forceGround()"]
+  AU --> CPU{"cpuThinking ?"}
+  CPU -- yes --> CU["cpuUpdate(dt): plan, drive, aim, hold, fire"]
+  CPU -- no --> ACC
+  AIM -- no --> ACC
+  CU --> ACC["stepAcc += dt"]
+  ACC --> W{"stepAcc &gt;= MAX_SUBSTEP - STEP_EPS ?"}
+  W -- yes --> SS["stepAcc -= 1/240&lt;br/&gt;substep(1/240): tankStep x2, targets.refresh,&lt;br/&gt;updateProjectile each, compact,&lt;br/&gt;updateHazard each, compact, crateStep"]
+  SS --> W
+  W -- no --> F["per-frame work on dt:&lt;br/&gt;terrain.settle(dt), throttled dirtFall,&lt;br/&gt;recoil and hitFlash decay, tilt damping"]
+  F --> E["endTimer += dt (when running)"]
+  E --> PL["phaseLogic()"]
+  PL --> DONE(["return"])
+</pre>
+<figcaption>Projectile, hazard and tank motion run in exact 1/240 s steps (<code>STEP_EPS</code> = 1e-9 avoids losing a step to
+float error); the remainder carries to the next frame. Collapse, damping, timers and the CPU driver use the frame
+<code>dt</code>, which is why a replay is exact only at the same frame cadence while flight paths are exact at any cadence.</figcaption>
+</figure>
+
+<h3 id="hldr-app-states">App state machine (the shell)</h3>
+
+<p>The shell tracks <code>mode: AppMode = 'boot' | 'menu' | 'match'</code> in <code>src/main.ts</code>; the visible screen is
+<code>menus.current()</code> (a <code>MenuScreen</code>: <code>none | main | setup | pause | settings | help | matchOver</code>). In
+<code>menu</code> mode a real CPU-vs-CPU <b>attract</b> battle runs behind the menus, so the main menu is never a static image.</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> boot
+  boot --> menu : default, or play=attract
+  boot --> match : play=cpu or play=duel
+
+  state menu {
+    [*] --> main
+    main --> setup : Play vs CPU, Local Duel, Gravity Well banner
+    main --> settings : push
+    main --> help : push
+    settings --> main : back
+    help --> main : back
+    setup --> main : back
+  }
+
+  menu --> match : Start Battle calls actions.startMatch(config)
+
+  state match {
+    [*] --> playing
+    playing --> paused : Esc or P, pause button, tab hidden
+    paused --> playing : Resume
+    paused --> pauseSub : Settings or How to Play
+    pauseSub --> paused : back
+    playing --> pending : sim emits matchOver
+    pending --> results : MATCH_SCREEN_DELAY 1.4 s real time
+  }
+
+  paused --> menu : Quit to Menu (confirmed), quitToMenu()
+  results --> match : Rematch, same config with a new random seed
+  results --> menu : Main Menu, quitToMenu()
+</pre>
+<figcaption>App flow. The attract battle under <code>menu</code> is a full <code>Game</code> running <code>attractConfig()</code> (CPU Azure
+on hard vs CPU Blaze on normal, crates on); it chains its own games and alternates Classic and Gravity Well. The results
+screen appears 1.4 s (real time) after <code>matchOver</code> so the winner close-up and confetti can play first. Pause is refused
+while results are pending or the phase is already <code>matchOver</code>.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Transition function</th><th>Sets <code>mode</code></th><th>Effects, in order</th></tr></thead>
+<tbody>
+<tr><td><code>startAttract()</code></td><td><code>'menu'</code></td><td><code>pendingScreen = null</code>, <code>time.reset()</code>, unpause, <code>game.newMatch(attractConfig())</code>, hide HUD, duck audio, <code>setMusic('menu')</code></td></tr>
+<tr><td><code>startMatch(config)</code></td><td><code>'match'</code></td><td>normalise into <code>lastConfig</code> (mode other than <code>'gravity'</code> becomes <code>'classic'</code>, <code>attract: false</code>), <code>time.reset()</code>, unpause, <code>menus.show('none')</code>, show HUD, un-duck, <code>game.newMatch(lastConfig)</code></td></tr>
+<tr><td><code>quitToMenu()</code></td><td><code>'menu'</code></td><td><code>startAttract()</code> then <code>menus.show('main')</code></td></tr>
+<tr><td><code>pause()</code></td><td>unchanged</td><td>guarded (match, not paused, not over, nothing pending, no menu open); close picker, <code>game.setPaused(true)</code>, duck, <code>menus.show('pause', state)</code></td></tr>
+<tr><td><code>resume()</code></td><td>unchanged</td><td>unpause, un-duck, hide menus, <code>last = performance.now()</code> so the first frame back has no time jump</td></tr>
+<tr><td><code>actions.rematch()</code></td><td><code>'match'</code></td><td><code>startMatch({ ...lastConfig, seed: randomSeed() })</code>, or <code>quitToMenu()</code> if there is no last config</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  K(["Esc or P pressed"]) --> Q1{"weapon picker open ?"}
+  Q1 -- yes --> A1["hud.toggleWeaponPicker(false)"]
+  Q1 -- no --> Q2{"menus.current() is not none ?"}
+  Q2 -- yes --> A2["menus.back(): screen's own back,&lt;br/&gt;else pop stack, else pause or main"]
+  Q2 -- no --> A3["pause() (guarded)"]
+  V(["document.hidden"]) --> V1["cancelAnimationFrame;&lt;br/&gt;pause() if a match is running"]
+  V2(["visible again"]) --> V3["last = performance.now();&lt;br/&gt;restart rAF"]
+</pre>
+<figcaption>Esc routing (<code>InputDeps.onPause</code> in <code>main.ts</code>) and tab visibility. <code>Menus</code> also has its own
+capture-phase key handler that ignores a duplicate back request within 120 ms. Hiding the tab stops the loop entirely, so a
+background tab costs nothing and nothing happens behind the player's back.</figcaption>
+</figure>
+
+<h3 id="hldr-phases">Game phase state machine (the simulation)</h3>
+
+<p><code>GamePhase = 'intro' | 'aiming' | 'flight' | 'settle' | 'turnEnd' | 'matchOver'</code>. All transitions live in
+<code>Game.phaseLogic()</code> plus <code>beginTurn()</code>, <code>fireActive()</code>, <code>nextTurn()</code> and
+<code>endGame()</code>. There is no turn timer: <code>aiming</code> lasts until the player (or the CPU driver) fires.</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  state "settle + end countdown (endTimer running)" as countdown
+  [*] --> intro : startGame() emits matchStart, roundStart
+  intro --> aiming : INTRO_TIME 2.2 s and tanks at rest, beginTurn()
+  intro --> aiming : INTRO_TIME + 4 s fallback, forceGround() then beginTurn()
+  aiming --> flight : fireActive() spawns a projectile
+  aiming --> settle : fireActive() with an instant weapon (Aegis)
+  flight --> settle : no projectiles and no hazards left
+  flight --> settle : FLIGHT_TIMEOUT 15 s (28 s gravity), forceResolve()
+  settle --> turnEnd : quiet, SETTLE_MIN_TIME 0.55 s passed, shots remain
+  settle --> countdown : quiet and no shots remain anywhere
+  countdown --> settle : a crate was collected, game reopens
+  countdown --> matchOver : GAME_OVER_DELAY 0.7 s, endGame() in a real match
+  countdown --> intro : ATTRACT_NEXT_GAME_DELAY 4 s, endGame() in attract flips mode
+  turnEnd --> aiming : TURN_END_TIME 0.45 s, nextTurn()
+  turnEnd --> settle : nextTurn() finds no shots left
+  matchOver --> [*]
+</pre>
+<figcaption>Game phases. "Quiet" means the terrain is not collapsing, both tanks are at rest (grounded and not teetering off
+a ledge) and no un-parachuted crate is still falling; a 9 s <code>SETTLE_TIMEOUT</code> forces it with <code>forceGround()</code>.
+The attract loop never reaches <code>matchOver</code>: <code>endGame()</code> flips <code>config.mode</code>, increments
+<code>gameIndex</code> and calls <code>startGame()</code> again.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Phase</th><th>Entered by</th><th>Timing</th><th>Emits</th><th>Who may act</th></tr></thead>
+<tbody>
+<tr><td><code>intro</code></td><td><code>startGame()</code></td><td><code>INTRO_TIME</code> 2.2 s, fallback +4 s</td><td><code>matchStart</code>, <code>roundStart</code>, <code>tankLanded {intro: true}</code></td><td>nobody (tanks drop in from <code>INTRO_DROP</code> above their pads)</td></tr>
+<tr><td><code>aiming</code></td><td><code>beginTurn(player)</code></td><td>unlimited (6 s unsettled-tank safety net)</td><td><code>turnStart</code>, <code>weaponSelect</code>, <code>drive</code></td><td>the active human (<code>canControl()</code>) or the CPU driver</td></tr>
+<tr><td><code>flight</code></td><td><code>fireActive()</code></td><td>15 s, or 28 s in Gravity Well</td><td><code>fire</code>, <code>lastShot</code>, then <code>explosion</code>, <code>damage</code>, <code>split</code>, <code>bodyImpact</code> ...</td><td>nobody</td></tr>
+<tr><td><code>settle</code></td><td>flight empty, instant weapon, or nobody has shots</td><td>min 0.55 s, timeout 9 s</td><td><code>dirtFall</code>, <code>tankLanded</code>, fall <code>damage</code></td><td>nobody</td></tr>
+<tr><td><code>turnEnd</code></td><td>settle with shots remaining</td><td>0.45 s</td><td><code>turnEnd</code>, maybe <code>crate {spawn}</code></td><td>nobody</td></tr>
+<tr><td><code>matchOver</code></td><td><code>endGame()</code> (real match)</td><td>terminal</td><td><code>matchOver {winner, scores}</code></td><td>the shell takes over</td></tr>
+</tbody>
+</table>
+
+<h4 id="hldr-cpu">CPU turn driver inside <code>aiming</code></h4>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> CPU_PLAN : beginTurn() for a CPU player
+  CPU_PLAN --> CPU_DRIVE : after 0.25 s, plan asks to drive
+  CPU_PLAN --> CPU_AIM : after 0.25 s, planShot() ready
+  CPU_DRIVE --> CPU_PLAN : arrived, out of fuel, or 4.5 s, re-plan without driving
+  CPU_AIM --> CPU_HOLD : angle and power animated with easeOutBack
+  CPU_HOLD --> CPU_DONE : 0.22 s hold, then fireActive()
+  CPU_DONE --> [*]
+</pre>
+<figcaption>The CPU uses the very same code path as a human: it animates <code>angle</code>/<code>power</code> on its
+<code>TankState</code> and then calls <code>fireActive()</code>. Planning (<code>planShot()</code> in <code>src/sim/ai.ts</code>) traces
+real ballistics with the shared integrator under a work budget, and uses its own seeded <code>aiRng</code>, so CPU games are
+reproducible per seed. <code>state.cpuThinking</code> lets the overlay draw "thinking" dots.</figcaption>
+</figure>
+
+<h3 id="hldr-modes">The two game modes and the score-mode rules</h3>
+
+<p>Both modes share one rule set ("score mode") and one code path; <code>MatchConfig.mode</code> only changes how
+<code>startGame()</code> builds the battlefield and a handful of limits. The mode decision is made once per game.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  NM(["newMatch(config)"]) --> NORM["normalise: copy players, missing mode = classic,&lt;br/&gt;seed = u32; gameIndex = 0, prevBiome reset"]
+  NORM --> SG(["startGame()"])
+  SG --> SEED["game seed = hashInt(cfg.seed + (gameIndex + 1) x 7919)"]
+  SEED --> M{"config.mode"}
+  M -- classic --> C1["biome family: BIOME_IDS&lt;br/&gt;verdant, dunes, frost, cinder, lunar"]
+  M -- gravity --> G1["biome family: SPACE_BIOME_IDS&lt;br/&gt;nebula, galaxy"]
+  C1 --> B{"fixed biome in this family ?"}
+  G1 --> B
+  B -- yes --> B1["use it"]
+  B -- "no or random" --> B2["pick by seed, avoiding prevBiome"]
+  B1 --> T["generateTerrain(def, seed)&lt;br/&gt;gravity = GRAVITY 520 x gravityScale"]
+  B2 --> T
+  T --> MB{"gravity mode ?"}
+  MB -- yes --> BOD["bodies = generateBodies(...): 3 to 5 in interspace of&lt;br/&gt;planet, gasGiant, moon, at most one blackHole"]
+  MB -- no --> NOB["bodies = [] "]
+  BOD --> TK["tanks at spawn pads, INTRO_DROP above ground,&lt;br/&gt;angles 45 and 135, power 60, fuel 600,&lt;br/&gt;ammo = startingAmmo(mode): 17 weapons x 1"]
+  NOB --> TK
+  TK --> EV["emit matchStart, roundStart; phase intro"]
+</pre>
+<figcaption>Game setup. The mode selects the biome family and whether celestial bodies exist; every other difference
+(wind, gravity strength, timeouts) follows from the biome definition or from <code>config.mode</code> checks inside the sim. A
+fixed biome from the other family is treated as <code>'random'</code>. Every subsystem RNG is then derived from the game seed
+(gameplay <code>^ 0x5eed</code>, AI <code>^ 0xa11ce</code>, terrain <code>^ 0x7e57</code>, bodies <code>^ 0x6a5b0d1</code>).</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Aspect</th><th>Classic (<code>'classic'</code>)</th><th>Gravity Well (<code>'gravity'</code>)</th></tr></thead>
+<tbody>
+<tr><td>Battlefields</td><td>Verdant Vale, Amber Dunes, Frostpeak, Cinder Rift, Lunar Basin</td><td>Nebula Drift, Galactic Core (interspace: each tank on its own floating asteroid, open void below)</td></tr>
+<tr><td>Gravity</td><td>520 &times; <code>gravityScale</code> (1, 1, 1, 1.05, 0.62)</td><td>520 &times; 0.2 (drift gravity only)</td></tr>
+<tr><td>Wind</td><td>&plusmn;10 &times; <code>windScale</code>, drifts each turn (Lunar: none)</td><td>none (<code>windScale</code> 0)</td></tr>
+<tr><td>Extra forces</td><td>none</td><td><code>bodyAccel()</code> &times; the weapon's <code>bodyPull</code>: softened inverse square, capped at <code>MAX_BODY_ACCEL</code> 9000; velocity Verlet</td></tr>
+<tr><td>Special outcomes</td><td>crater, out of bounds, fizzle</td><td>also <code>bodyImpact</code> (absorbed: no crater, no damage) and <code>slingshot</code> within 2.2 &times; radius</td></tr>
+<tr><td>Terrain and tanks</td><td>ground strip with bedrock; unsupported ground collapses; tanks fall and take fall damage</td><td>floating asteroids (<code>floor</code> and <code>collapse</code> false); tanks anchored, no falls; driving stops at rock edges; shots leaving any side are removed</td></tr>
+<tr><td>Arsenal and crates</td><td><code>WEAPON_ORDER</code> (Faultline); optional supply crates</td><td><code>GRAVITY_WEAPON_ORDER</code> (the Comet instead of Faultline); no crates</td></tr>
+<tr><td>Scoring</td><td>damage points + skill bonuses (rare)</td><td>damage points + skill bonuses (slingshot, orbit, event horizon, long shot, bank shot)</td></tr>
+<tr><td>Projectile max age / flight timeout</td><td>14 s / 15 s</td><td>20 s / 28 s</td></tr>
+<tr><td>CPU search</td><td>angle/power grid + bisection, <code>MAX_TRACES</code> 330</td><td>whole-sky grid, polish at live step, <code>MAX_WORK_GRAVITY</code> 150 000 steps</td></tr>
+<tr><td>Presentation extras</td><td>weather, parallax sky</td><td>body sprites, black-hole lens in post FX, flow lines, floating-rock shading and anchor glow, side zoom-out camera, space music moods, aim guide capped at 420 px, Comet, skill-shot callouts</td></tr>
+</tbody>
+</table>
+
+<h4 id="hldr-score-rules">Score-mode rules as flowcharts</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  D(["damageTank(target, amount, source)"]) --> Z{"amount &gt; 0 ?"}
+  Z -- no --> X(["ignored"])
+  Z -- yes --> SH["absorbed = min(shield, amount)&lt;br/&gt;shield -= absorbed"]
+  SH --> PTS["points = amount - absorbed"]
+  PTS --> TK["target.damageTaken += points&lt;br/&gt;(drives cosmetic wear only)"]
+  TK --> SC["opponent.score += points&lt;br/&gt;whoever caused it: rival hit, self-hit or fall"]
+  SC --> SB{"shield just broke ?"}
+  SB -- yes --> E1["emit shieldBreak"]
+  SB -- no --> E2
+  E1 --> E2["emit damage {amount: points, absorbed, scorer, scoreAfter, direct}"]
+  E2 --> ST{"caused by the rival ?"}
+  ST -- yes --> S2["rival stats: damageDealt += points, hits++ once per shot"]
+  ST -- no --> DONE(["done: tanks never die, alive stays true"])
+  S2 --> DONE
+</pre>
+<figcaption>Scoring in <code>Game.damageTank()</code>. There is no health: <b>every point of damage a tank takes is scored by its
+opponent</b>, so shooting yourself or falling off a ledge feeds the rival, and Aegis shields deny points rather than save a
+life. Direct hits deal the weapon's full damage; splash falls off with distance; blasts never push tanks.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  TE(["turnEnd phase over: nextTurn()"]) --> O{"other player has shots ?"}
+  O -- yes --> BT["beginTurn(other)&lt;br/&gt;wind drifts, turn++, emit turnStart"]
+  O -- no --> C{"current player has shots ?&lt;br/&gt;(only via crate bonus shots)"}
+  C -- yes --> SK["emit turnSkip(other); beginTurn(current)"]
+  C -- no --> SE["phase settle; endTimer starts"]
+  SE --> W{"crate collected during countdown ?"}
+  W -- "yes: shots exist again" --> RO["endTimer = -1, game reopens"]
+  W -- no --> EG{"attract ?"}
+  EG -- no --> MO["after GAME_OVER_DELAY: endGame()&lt;br/&gt;higher score wins, equal is a draw&lt;br/&gt;emit matchOver {winner, scores}"]
+  EG -- yes --> FL["after 4 s: flip mode, gameIndex++, startGame()"]
+</pre>
+<figcaption>Turn rotation and the end of a game. Each player starts with one shot of each of the 17 weapons in
+<code>WEAPON_ORDER</code> (34 turns); player 0 goes first. Supply crates (at most 2 on the field, 4 per game, 15 % chance per
+<code>turnEnd</code> while more than 6 shots remain) add bonus shots, which is the only way a game can exceed 34 turns or a player can
+shoot twice in a row.</figcaption>
+</figure>
+
+<div class="callout warn">
+<p><b>In flux.</b> Gravity Well is being extended with "interspace" battlefields (tanks on separate floating asteroids, see
+<code>src/sim/islands.ts</code>), animated gravity flow lines (<code>src/render/flowLines.ts</code>), a Comet weapon and
+skill-shot bonuses. These change battlefield generation, add a render layer and likely add weapons and events; the phase
+machine, the event bus and the scoring flow above are the stable frame they plug into. Check <code>WEAPON_ORDER</code> and
+<code>src/core/events.ts</code> for the current counts.</p>
+</div>
+
+</section>

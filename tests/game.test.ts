@@ -2,13 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Game } from '../src/sim/game.ts';
 import { flatScenario, placeTank, runUntil } from '../src/sim/scenario.ts';
-import { BIOME_IDS } from '../src/core/biomes.ts';
+import { BIOME_IDS, SPACE_BIOME_IDS } from '../src/core/biomes.ts';
 import {
-  FALL_DAMAGE_THRESHOLD, FUEL_PER_ROUND, INTRO_TIME, MAX_HP, MAX_WIND, ROUND_OVER_DELAY, TANK_HIT_RADIUS,
+  ATTRACT_NEXT_GAME_DELAY, FALL_DAMAGE_THRESHOLD, FUEL_PER_GAME, GAME_OVER_DELAY, INTRO_TIME, MAX_WIND,
+  SETTLE_MIN_TIME, TANK_HIT_RADIUS,
 } from '../src/core/constants.ts';
 import type { GameEvent } from '../src/core/events.ts';
 import { tankCenter } from '../src/core/geometry.ts';
+import { shotsLeft } from '../src/core/rules.ts';
 import type { MatchConfig } from '../src/core/types.ts';
+import { WEAPON_ORDER } from '../src/core/weapons.ts';
 
 type Ev = GameEvent;
 const record = (g: Game): Ev[] => {
@@ -22,8 +25,20 @@ const internal = (g: Game): any => g as any;
 
 const cfg = (over: Partial<MatchConfig> = {}): MatchConfig => ({
   players: [{ name: 'A', kind: 'human', difficulty: 'normal' }, { name: 'B', kind: 'human', difficulty: 'normal' }],
-  biome: 'verdant', roundsToWin: 2, crates: false, seed: 42, attract: false, ...over,
+  mode: 'classic', biome: 'verdant', crates: false, seed: 42, attract: false, ...over,
 });
+
+const ARSENAL = WEAPON_ORDER.length;
+
+/** Humans who fire every shot harmlessly off their own edge of the world (no damage, fast flights). */
+function fireAway(g: Game): void {
+  const st = g.state;
+  if (st.phase !== 'aiming' || !g.canControl()) return;
+  st.wind = 0;
+  g.setAngle(st.activePlayer === 0 ? 180 : 0);
+  g.setPower(100);
+  assert.equal(g.fire(), true);
+}
 
 test('constructor builds a valid idle state', () => {
   const g = new Game();
@@ -33,25 +48,60 @@ test('constructor builds a valid idle state', () => {
   assert.equal(st.tanks.length, 2);
   for (const t of st.tanks) assert.ok(Number.isFinite(t.x) && Number.isFinite(t.y));
   assert.equal(g.aimGuide(500).length > 0, true);
+  assert.equal(st.config.mode, 'classic');
+  assert.deepEqual(st.bodies, []);
 });
 
-test('newMatch: intro drop lands, then the first turn starts with player 0 and rolled wind', () => {
+test('fixed timestep: a classic shot lands on the same spot at any frame rate', () => {
+  const land = (fps: number): string => {
+    const g = flatScenario({ wind: 4 });
+    const evs = record(g);
+    g.setAngle(58);
+    g.setPower(72);
+    const guide = g.aimGuide(1e9);
+    const end = guide[guide.length - 1];
+    g.fire();
+    runUntil(g, () => g.state.phase !== 'flight', 20, 1 / fps);
+    const ex = of(evs, 'explosion')[0];
+    assert.equal(ex.x, end.x);
+    assert.equal(ex.y, end.y);
+    assert.deepEqual(g.state.bodies, []);
+    return `${ex.x},${ex.y}`;
+  };
+  const a = land(60);
+  assert.equal(land(144), a);
+  assert.equal(land(23), a);
+});
+
+test('newMatch: full arsenal, intro drop lands, then the first turn starts with player 0 and rolled wind', () => {
   const g = new Game();
   const evs = record(g);
   g.newMatch(cfg());
   assert.deepEqual(evs.slice(0, 2).map(e => e.type), ['matchStart', 'roundStart']);
-  assert.equal(g.state.tanks[0].airborne, true);
-  runUntil(g, () => g.state.phase === 'aiming', 10);
+  assert.equal(of(evs, 'roundStart')[0].round, 1);
+  const st = g.state;
+  assert.equal(st.round, 1);
+  for (const t of st.tanks) {
+    assert.equal(shotsLeft(t), ARSENAL);
+    assert.ok(WEAPON_ORDER.every(id => t.ammo[id] === 1));
+    assert.equal(t.score, 0);
+    assert.equal(t.damageTaken, 0);
+    assert.equal(t.fuel, FUEL_PER_GAME);
+    assert.equal(t.alive, true);
+  }
+  assert.equal(st.tanks[0].airborne, true);
+  runUntil(g, () => st.phase === 'aiming', 10);
   const landed = of(evs, 'tankLanded');
   assert.equal(landed.length, 2);
   assert.ok(landed.every(e => e.intro && e.damage === 0));
-  assert.ok(g.state.phaseTime < 1);
+  assert.ok(st.phaseTime < 1);
   const ts = of(evs, 'turnStart');
   assert.equal(ts.length, 1);
   assert.equal(ts[0].player, 0);
   assert.equal(ts[0].turn, 1);
-  assert.ok(Math.abs(g.state.wind) <= MAX_WIND);
-  assert.equal(Math.round(g.state.wind * 10) / 10, g.state.wind);
+  assert.deepEqual(ts[0].shotsLeft, [ARSENAL, ARSENAL]);
+  assert.ok(Math.abs(st.wind) <= MAX_WIND);
+  assert.equal(Math.round(st.wind * 10) / 10, st.wind);
   assert.ok(g.canControl());
 });
 
@@ -73,29 +123,44 @@ test('turn flow: fire → flight → settle → turnEnd → next player, wind dr
   assert.equal(st.turn, 2);
   const ts = of(evs, 'turnStart')[0];
   assert.ok(Math.abs(ts.wind - ts.previousWind) <= 3.0001);
+  assert.deepEqual(ts.shotsLeft, [ARSENAL - 1, ARSENAL]);
+  assert.equal(of(evs, 'lastShot').length, 0);
 });
 
-test('firing consumes ammo (except unlimited), sets recoil, ignores weapons without ammo', () => {
+test('every weapon fires once: used weapons cannot be selected and the selection moves on', () => {
   const g = flatScenario();
   const evs = record(g);
-  const t = g.state.tanks[0];
+  const st = g.state;
+  const t = st.tanks[0];
   g.selectWeapon('thunderhead');
   assert.equal(t.weapon, 'thunderhead');
   assert.equal(of(evs, 'weaponSelect').length, 1);
   g.fire();
-  assert.equal(t.ammo.thunderhead, 1);
+  assert.equal(t.ammo.thunderhead, 0);
+  assert.equal(shotsLeft(t), ARSENAL - 1);
   assert.equal(t.recoil, 1);
   assert.equal(t.stats.shots, 1);
   g.update(0.25);
   assert.ok(t.recoil < 1 && t.recoil > 0);
-  runUntil(g, () => g.state.phase === 'aiming');
-  // Player 1 fires ember: unlimited.
-  const t1 = g.state.tanks[1];
+  runUntil(g, () => st.phase === 'aiming');
+  // Player 1 cannot pick a weapon it no longer has.
+  const t1 = st.tanks[1];
   t1.ammo.singularity = 0;
   g.selectWeapon('singularity');
   assert.equal(t1.weapon, 'ember');
   g.fire();
-  assert.equal(t1.ammo.ember, Infinity);
+  assert.equal(t1.ammo.ember, 0);
+  runUntil(g, () => st.phase === 'aiming');
+  // Player 0's next turn: thunderhead is spent, so the selection moved to the next weapon with a shot.
+  assert.equal(st.activePlayer, 0);
+  assert.ok(t.ammo[t.weapon] > 0);
+  g.selectWeapon('thunderhead');
+  assert.notEqual(t.weapon, 'thunderhead');
+  // Cycling skips spent weapons.
+  for (let k = 0; k < ARSENAL * 2; k++) {
+    g.cycleWeapon(1);
+    assert.ok(t.ammo[t.weapon] > 0, `cycled onto spent ${t.weapon}`);
+  }
 });
 
 test('controls are ignored without control and values are clamped/rounded', () => {
@@ -114,115 +179,218 @@ test('controls are ignored without control and values are clamped/rounded', () =
   g.update(1);
   g.setPaused(false);
   g.cycleWeapon(1);
-  assert.equal(t.weapon, 'thunderhead');
+  assert.equal(t.weapon, WEAPON_ORDER[1]);
   g.cycleWeapon(-1);
-  assert.equal(t.weapon, 'ember');
+  assert.equal(t.weapon, WEAPON_ORDER[0]);
 });
 
-test('blast damage model: direct hit, falloff, outside reach, self-damage, stats', () => {
+// --- Scoring ----------------------------------------------------------------------------------
+
+test('scoring: a direct hit scores its full damage for the shooter', () => {
+  const g = flatScenario();
+  const evs = record(g);
+  const [a, b] = g.state.tanks;
+  const cb = tankCenter(b);
+  internal(g).blast(cb.x, cb.y, 42, 30, 'ember', 'standard', 0, true, 1);
+  assert.equal(a.score, 30);
+  assert.equal(b.score, 0);
+  assert.equal(b.damageTaken, 30);
+  assert.equal(b.alive, true);
+  const d = of(evs, 'damage').at(-1)!;
+  assert.equal(d.direct, true);
+  assert.equal(d.amount, 30);
+  assert.equal(d.absorbed, 0);
+  assert.equal(d.by, 0);
+  assert.equal(d.scorer, 0);
+  assert.equal(d.scoreAfter, 30);
+  assert.equal(a.stats.hits, 1);
+  assert.equal(a.stats.damageDealt, 30);
+});
+
+test('scoring: splash damage falls off with distance; outside the reach scores nothing', () => {
   const g = flatScenario();
   const evs = record(g);
   const st = g.state;
   const [a, b] = st.tanks;
   const cb = tankCenter(b);
-  internal(g).blast(cb.x, cb.y, 42, 30, 'ember', 'standard', 0, true, 1);
-  assert.equal(b.hp, MAX_HP - 30);
-  let d = of(evs, 'damage').at(-1)!;
-  assert.equal(d.direct, true);
-  assert.equal(d.hpAfter, 70);
-  assert.equal(d.by, 0);
-  assert.equal(a.stats.hits, 1);
-  assert.equal(a.stats.damageDealt, 30);
-  // Falloff at distance 40 from the centre.
-  const hp = b.hp;
   internal(g).blast(cb.x + 40, cb.y, 42, 30, 'ember', 'standard', 0, true, -1);
   const expected = Math.round(30 * (0.25 + 0.75 * (1 - (40 - 6) / (42 + TANK_HIT_RADIUS))));
-  assert.equal(hp - b.hp, expected);
-  d = of(evs, 'damage').at(-1)!;
+  assert.equal(a.score, expected);
+  assert.equal(b.damageTaken, expected);
+  const d = of(evs, 'damage').at(-1)!;
   assert.equal(d.direct, false);
-  // Outside the reach: nothing.
+  assert.equal(d.scoreAfter, expected);
   const n = of(evs, 'damage').length;
   internal(g).blast(cb.x + 42 + TANK_HIT_RADIUS + 1, cb.y, 42, 30, 'ember', 'standard', 0, true, -1);
   assert.equal(of(evs, 'damage').length, n);
-  // Self-damage applies and does not count as a hit.
-  const ca = tankCenter(a);
-  internal(g).blast(ca.x, ca.y - 10, 42, 30, 'ember', 'standard', 0, true, -1);
-  assert.ok(a.hp < MAX_HP);
-  assert.equal(of(evs, 'damage').at(-1)!.by, 0);
-  assert.equal(of(evs, 'damage').at(-1)!.target, 0);
+  assert.equal(a.score, expected);
   // Blasts carve terrain.
   assert.equal(st.terrain.isSolid(cb.x + 40, cb.y), false);
 });
 
-test('shields absorb first and break', () => {
+test('scoring: hitting yourself scores for the rival and is not a hit in your stats', () => {
   const g = flatScenario();
   const evs = record(g);
-  const b = g.state.tanks[1];
+  const [a, b] = g.state.tanks;
+  const ca = tankCenter(a);
+  internal(g).blast(ca.x, ca.y - 10, 42, 30, 'ember', 'standard', 0, true, -1);
+  const d = of(evs, 'damage').at(-1)!;
+  assert.equal(d.target, 0);
+  assert.equal(d.by, 0);
+  assert.equal(d.scorer, 1);
+  assert.ok(d.amount > 0);
+  assert.equal(b.score, d.amount);
+  assert.equal(d.scoreAfter, b.score);
+  assert.equal(a.score, 0);
+  assert.equal(a.damageTaken, d.amount);
+  assert.equal(a.stats.hits, 0);
+  assert.equal(a.stats.damageDealt, 0);
+  assert.equal(a.alive, true);
+});
+
+test('scoring: shields absorb first, deny those points, and break', () => {
+  const g = flatScenario();
+  const evs = record(g);
+  const [a, b] = g.state.tanks;
   b.shield = 20;
   const c = tankCenter(b);
   internal(g).blast(c.x, c.y, 42, 30, 'ember', 'standard', 0, true, 1);
   const d = of(evs, 'damage').at(-1)!;
   assert.equal(d.absorbed, 20);
   assert.equal(d.amount, 10);
-  assert.equal(b.hp, 90);
+  assert.equal(d.scoreAfter, 10);
+  assert.equal(a.score, 10);
+  assert.equal(b.damageTaken, 10);
   assert.equal(b.shield, 0);
+  assert.equal(of(evs, 'shieldBreak').length, 1);
+  // A shield that soaks everything gives the shooter nothing.
+  b.shield = 45;
+  internal(g).blast(c.x, c.y, 42, 30, 'ember', 'standard', 0, true, 1);
+  const d2 = of(evs, 'damage').at(-1)!;
+  assert.equal(d2.amount, 0);
+  assert.equal(d2.absorbed, 30);
+  assert.equal(a.score, 10);
+  assert.equal(b.shield, 15);
   assert.equal(of(evs, 'shieldBreak').length, 1);
 });
 
-test('destroying a tank ends the round after the delay; loser starts the next round', () => {
-  const g = flatScenario({ roundsToWin: 2 });
-  const evs = record(g);
-  const st = g.state;
-  st.tanks[1].hp = 5;
-  const c = tankCenter(st.tanks[1]);
-  // Shoot ember straight at player 1 by placing a projectile above it.
-  internal(g).spawnProjectile('ember', 0, c.x, c.y - 60, 0, 200, 'ballistic', false);
-  internal(g).setPhase('flight');
-  runUntil(g, () => st.phase === 'roundOver', 15);
-  assert.equal(of(evs, 'tankDestroyed').length, 1);
-  assert.equal(st.tanks[1].alive, false);
-  assert.equal(st.phase, 'roundOver');
-  assert.deepEqual(st.wins, [1, 0]);
-  assert.equal(st.roundWinner, 0);
-  const destroyedAt = evs.findIndex(e => e.type === 'tankDestroyed');
-  assert.ok(destroyedAt >= 0);
-  assert.equal(of(evs, 'roundOver')[0].winner, 0);
-  g.nextRound();
-  assert.equal(st.round, 2);
-  assert.equal(st.phase, 'intro');
-  assert.ok(st.tanks.every(t => t.alive && t.hp === MAX_HP && t.fuel === FUEL_PER_ROUND));
-  runUntil(g, () => st.phase === 'aiming', 10);
-  assert.equal(st.activePlayer, 1);
-  assert.ok(ROUND_OVER_DELAY > 0);
-});
-
-test('matchOver when roundsToWin is reached', () => {
-  const g = flatScenario({ roundsToWin: 1 });
-  const evs = record(g);
-  const st = g.state;
-  internal(g).damageTank(1, 500, 'ember', true, 0, 0, 0);
-  internal(g).setPhase('settle');
-  runUntil(g, () => st.phase === 'matchOver', 10);
-  assert.equal(st.phase, 'matchOver');
-  assert.equal(st.matchWinner, 0);
-  assert.deepEqual(of(evs, 'matchOver').map(e => e.winner), [0]);
-  g.nextRound();
-  assert.equal(st.phase, 'matchOver');
-});
-
-test('fall damage when the ground disappears', () => {
+test('scoring: fall damage scores for the rival of the faller (also when you knock yourself down)', () => {
   const g = flatScenario({ ground: 600 });
   const evs = record(g);
   const st = g.state;
-  const t = st.tanks[1];
-  st.terrain.carveRect(t.x - 60, 590, t.x + 60, 760);
+  const [a, b] = st.tanks;
+  st.terrain.carveRect(b.x - 60, 590, b.x + 60, 760);
   runUntil(g, () => of(evs, 'tankLanded').length > 0, 5);
   const l = of(evs, 'tankLanded')[0];
   assert.equal(l.intro, false);
   assert.ok(l.fallDistance > FALL_DAMAGE_THRESHOLD);
   assert.ok(l.damage > 0);
-  assert.equal(t.hp, MAX_HP - l.damage);
-  assert.equal(of(evs, 'damage').at(-1)!.weapon, 'fall');
+  const d = of(evs, 'damage').at(-1)!;
+  assert.equal(d.weapon, 'fall');
+  assert.equal(d.scorer, 0);
+  assert.equal(b.damageTaken, l.damage);
+  assert.equal(a.score, l.damage);
+  // Player 0 drops itself during its own shot: the points still go to player 1.
+  const before = b.score;
+  internal(g).setPhase('settle');
+  st.terrain.carveRect(a.x - 60, 590, a.x + 60, 760);
+  runUntil(g, () => of(evs, 'tankLanded').length > 1, 5);
+  const d2 = of(evs, 'damage').at(-1)!;
+  assert.equal(d2.target, 0);
+  assert.equal(d2.scorer, 1);
+  assert.equal(d2.by, 0);
+  assert.equal(b.score, before + d2.amount);
+  assert.equal(a.stats.damageDealt, 0);
+});
+
+test('tank support: a hull wedged in a slot narrower than itself rests there (no softlock, no thuds)', () => {
+  const g = flatScenario({ ground: 600 });
+  const evs = record(g);
+  const st = g.state;
+  const b = st.tanks[1];
+  // A 53 px slot (the tread samples at ±25.5 hang inside it); the tank sits deep in it, hull ends in the walls.
+  st.terrain.carveRect(b.x - 27, 560, b.x + 26, 900);
+  b.y = 820;
+  b.fallStartY = 820;
+  internal(g).setPhase('settle');
+  runUntil(g, () => st.phase !== 'settle', 4);
+  assert.equal(st.phase, 'turnEnd', 'settle ends: the wedged tank is at rest');
+  assert.equal(b.airborne, false);
+  assert.equal(b.y, 820);
+  assert.equal(of(evs, 'tankLanded').length, 0);
+  // A slot carved right under a resting tank is bridged by the hull's ends.
+  const a = st.tanks[0];
+  const ay = a.y;
+  st.terrain.carveRect(a.x - 26, ay - 10, a.x + 26, ay + 200);
+  g.update(1 / 60);
+  runUntil(g, () => false, 2);
+  assert.equal(a.airborne, false);
+  assert.equal(a.y, ay);
+});
+
+test('tank support: a tank tips off a thin spire and the settle waits for the fall, credited to the shooter', () => {
+  const g = flatScenario({ ground: 600 });
+  const evs = record(g);
+  const st = g.state;
+  const b = st.tanks[1];
+  st.terrain.carveRect(b.x - 120, 560, b.x - 5, 800);
+  st.terrain.carveRect(b.x + 5, 560, b.x + 120, 800);
+  internal(g).setPhase('settle');
+  const x0 = b.x;
+  runUntil(g, () => st.phase !== 'settle', 6);
+  const landed = of(evs, 'tankLanded');
+  assert.equal(landed.length, 1, 'it fell once (no jitter)');
+  assert.ok(Math.abs(b.x - x0) > 20, 'it slid off the spire');
+  assert.ok(landed[0].fallDistance > FALL_DAMAGE_THRESHOLD);
+  const turnEnd = evs.findIndex(e => e.type === 'turnEnd');
+  assert.ok(turnEnd > evs.indexOf(landed[0]), 'turnEnd only after the tank came to rest');
+  const fall = of(evs, 'damage').find(d => d.weapon === 'fall')!;
+  assert.equal(fall.by, 0, 'the fall belongs to the shot that caused it');
+});
+
+test('tank support: a tank in a bowl settles quickly and stays put', () => {
+  const g = flatScenario({ ground: 600 });
+  const evs = record(g);
+  const st = g.state;
+  const b = st.tanks[1];
+  st.terrain.carveCircle(b.x + 9, 610, 58, 0);
+  runUntil(g, () => false, 3);
+  const y = b.y, x = b.x, n = of(evs, 'tankLanded').length;
+  assert.ok(n <= 2, `few landings (${n})`);
+  assert.equal(b.airborne, false);
+  runUntil(g, () => false, 4);
+  assert.equal(b.y, y);
+  assert.equal(b.x, x);
+  assert.equal(of(evs, 'tankLanded').length, n);
+});
+
+test('blink never re-forms a tank balanced on a spire', () => {
+  const g = flatScenario({ ground: 600 });
+  const st = g.state;
+  st.terrain.carveRect(790, 560, 895, 800);
+  st.terrain.carveRect(905, 560, 1010, 800);
+  internal(g).teleport(0, 900);
+  const a = st.tanks[0];
+  assert.notEqual(a.x, 900);
+  internal(g).setPhase('settle');
+  const evs = record(g);
+  runUntil(g, () => st.phase !== 'settle', 4);
+  assert.equal(of(evs, 'tankLanded').length, 0, 'it stands where it re-formed');
+});
+
+test('tanks are never destroyed, however much damage they take', () => {
+  const g = flatScenario();
+  const evs = record(g);
+  const st = g.state;
+  internal(g).damageTank(1, 5000, 'thunderhead', true, 0, 0, 0);
+  assert.equal(st.tanks[1].alive, true);
+  assert.equal(st.tanks[0].score, 5000);
+  assert.equal(st.phase, 'aiming');
+  assert.ok(g.canControl());
+  g.fire();
+  runUntil(g, () => st.phase === 'aiming');
+  assert.equal(st.activePlayer, 1);
+  assert.equal(of(evs, 'matchOver').length, 0);
 });
 
 test('driving follows the surface, uses fuel, emits drive start/stop, respects edges and slopes', () => {
@@ -232,7 +400,7 @@ test('driving follows the surface, uses fuel, emits drive start/stop, respects e
   g.setMove(1);
   for (let i = 0; i < 30; i++) g.update(1 / 60);
   assert.ok(t.x > 230 && t.x < 240, `x=${t.x}`);
-  assert.ok(Math.abs(t.fuel - (FUEL_PER_ROUND - (t.x - 200))) < 1e-6);
+  assert.ok(Math.abs(t.fuel - (FUEL_PER_GAME - (t.x - 200))) < 1e-6);
   assert.ok(t.treadPhase > 30);
   assert.equal(t.moveDir, 1);
   g.setMove(0);
@@ -240,7 +408,7 @@ test('driving follows the surface, uses fuel, emits drive start/stop, respects e
   assert.deepEqual(of(evs, 'drive').map(e => e.moving), [true, false]);
   // Run out of fuel.
   g.setMove(1);
-  runUntil(g, () => t.fuel <= 0, 10);
+  runUntil(g, () => t.fuel <= 0, 15);
   assert.equal(t.fuel, 0);
   // A wall blocks.
   const g2 = flatScenario({ x0: 300 });
@@ -265,7 +433,7 @@ test('turn does not end while driving; only firing ends it', () => {
   assert.equal(g.state.activePlayer, 0);
 });
 
-test('crates spawn, parachute down, land and are collected by blasts', () => {
+test('crates spawn, parachute down, land and are collected by blasts for +1 bonus shot', () => {
   const g = flatScenario({ crates: true });
   const evs = record(g);
   const st = g.state;
@@ -273,6 +441,7 @@ test('crates spawn, parachute down, land and are collected by blasts', () => {
   while (st.crates.length === 0 && tries++ < 100) internal(g).maybeSpawnCrate();
   assert.equal(st.crates.length, 1);
   const c = st.crates[0];
+  assert.equal(c.amount, 1);
   assert.ok(Math.abs(c.x - st.tanks[0].x) >= 120 && Math.abs(c.x - st.tanks[1].x) >= 120);
   assert.equal(of(evs, 'crate')[0].phase, 'spawn');
   runUntil(g, () => c.landed, 30);
@@ -282,12 +451,44 @@ test('crates spawn, parachute down, land and are collected by blasts', () => {
   runUntil(g, () => false, 1);
   assert.equal(c.parachute, 0);
   const before = st.tanks[1].ammo[c.weapon];
-  const amount = c.amount;
   internal(g).blast(c.x + 20, c.y - 5, 30, 10, 'ember', 'standard', 1, true, -1);
   assert.equal(st.crates.length, 0);
-  assert.equal(st.tanks[1].ammo[c.weapon], before + amount);
+  assert.equal(st.tanks[1].ammo[c.weapon], before + 1);
+  assert.equal(shotsLeft(st.tanks[1]), ARSENAL + 1);
   const col = of(evs, 'crate').find(e => e.phase === 'collect')!;
   assert.equal(col.by, 1);
+});
+
+test('crates fizzle out once the finale starts, so the announced last shot is final', () => {
+  const g = flatScenario({ crates: true });
+  const evs = record(g);
+  const st = g.state;
+  let tries = 0;
+  while (st.crates.length === 0 && tries++ < 100) internal(g).maybeSpawnCrate();
+  assert.equal(st.crates.length, 1);
+  const c = st.crates[0];
+  runUntil(g, () => c.landed, 30);
+  // Leave 3 shots each (6 in the game: the cutoff) and end the current shot.
+  for (const t of st.tanks) {
+    let keep = 3;
+    for (const id of WEAPON_ORDER) { t.ammo[id] = keep > 0 ? 1 : 0; keep--; }
+  }
+  internal(g).setPhase('settle');
+  runUntil(g, () => st.phase === 'aiming', 5);
+  assert.equal(st.crates.length, 0);
+  const fz = of(evs, 'fizzle');
+  assert.equal(fz.length, 1);
+  assert.equal(fz[0].weapon, c.weapon);
+  // The rest of the game: exactly one lastShot, on the very last shot.
+  let fired = 0;
+  runUntil(g, () => {
+    if (st.phase === 'aiming' && g.canControl()) { fireAway(g); fired++; }
+    return st.phase === 'matchOver';
+  }, 120);
+  assert.equal(st.phase, 'matchOver');
+  assert.equal(fired, 6);
+  assert.equal(of(evs, 'lastShot').length, 1);
+  assert.equal(of(evs, 'crate').filter(e => e.phase === 'spawn').length, 1, 'no new drops in the finale');
 });
 
 test('crates fall again when undermined', () => {
@@ -303,15 +504,149 @@ test('crates fall again when undermined', () => {
   assert.ok(c.y >= 799);
 });
 
-test('attract mode: CPUs play forever, rounds auto-advance, never matchOver', () => {
-  const g = new Game();
-  g.newMatch(cfg({ attract: true, roundsToWin: 1, biome: 'random', crates: true, seed: 5 }));
-  const evs = record(g);
+// --- Game end -----------------------------------------------------------------------------------
+
+/** Plays a whole human game (everything fired away); returns the events and the sim time of each one. */
+function playOut(g: Game, onTurn?: (turn: number) => void): { evs: Ev[]; times: number[] } {
+  const evs: Ev[] = [];
+  const times: number[] = [];
+  let clock = 0;
+  g.events.on(e => { evs.push(e); times.push(clock); });
+  let lastTurn = 0;
+  const dt = 1 / 60;
+  while (clock < 400 && g.state.phase !== 'matchOver') {
+    if (g.state.phase === 'aiming' && g.state.turn !== lastTurn) {
+      lastTurn = g.state.turn;
+      onTurn?.(lastTurn);
+      fireAway(g);
+    }
+    g.update(dt);
+    clock += dt;
+  }
+  return { evs, times };
+}
+
+test('a full game: 34 alternating shots, one lastShot, matchOver after GAME_OVER_DELAY, draw on equal scores', () => {
+  const g = flatScenario();
+  const st = g.state;
+  const { evs, times } = playOut(g);
+  assert.equal(st.phase, 'matchOver');
+  const fires = of(evs, 'fire');
+  assert.equal(fires.length, ARSENAL * 2);
+  assert.deepEqual(fires.map(f => f.player), fires.map((_, i) => i % 2));
+  for (const p of [0, 1] as const) {
+    // Each player fired every weapon exactly once.
+    assert.deepEqual(fires.filter(f => f.player === p).map(f => f.weapon).sort(), [...WEAPON_ORDER].sort());
+    assert.equal(shotsLeft(st.tanks[p]), 0);
+    assert.equal(st.tanks[p].stats.shots, ARSENAL);
+  }
+  assert.equal(of(evs, 'turnStart').length, ARSENAL * 2 - 1); // the first turnStart came before recording
+  assert.equal(of(evs, 'turnSkip').length, 0);
+  // lastShot: once, right after the final fire.
+  const last = of(evs, 'lastShot');
+  assert.equal(last.length, 1);
+  const iLast = evs.findIndex(e => e.type === 'lastShot');
+  assert.equal(evs[iLast - 1], fires.at(-1));
+  assert.equal(last[0].player, 1);
+  assert.equal(last[0].weapon, fires.at(-1)!.weapon);
+  // No turn after the final shot; matchOver once, after the settle + game-over delay.
+  const iEnd = evs.findIndex(e => e.type === 'matchOver');
+  assert.ok(!evs.slice(iLast).some(e => e.type === 'turnEnd' || e.type === 'turnStart'));
+  assert.ok(times[iEnd] - times[iLast] >= GAME_OVER_DELAY + SETTLE_MIN_TIME - 1e-6);
+  const over = of(evs, 'matchOver');
+  assert.equal(over.length, 1);
+  assert.equal(over[0].winner, null);
+  assert.deepEqual(over[0].scores, [0, 0]);
+  assert.equal(st.matchWinner, null);
+  // Over means over.
   assert.equal(g.canControl(), false);
-  runUntil(g, () => g.state.round >= 3, 400);
-  assert.ok(g.state.round >= 3, `round ${g.state.round}`);
+  assert.equal(g.fire(), false);
+  runUntil(g, () => false, 10);
+  assert.equal(st.phase, 'matchOver');
+  assert.equal(of(evs, 'matchOver').length, 1);
+});
+
+test('a full game: the higher score wins', () => {
+  const g = flatScenario();
+  const st = g.state;
+  const { evs } = playOut(g, turn => {
+    if (turn === 10) internal(g).damageTank(0, 12, 'ember', true, 1, 0, 0); // player 1 scores 12
+    if (turn === 20) internal(g).damageTank(1, 7, 'ember', true, 0, 0, 0); // player 0 scores 7
+  });
+  const over = of(evs, 'matchOver');
+  assert.equal(over.length, 1);
+  assert.deepEqual(over[0].scores, [7, 12]);
+  assert.equal(over[0].winner, 1);
+  assert.equal(st.matchWinner, 1);
+});
+
+test('crate bonus shot: the rival is skipped (turnSkip) and the game ends after 35 shots', () => {
+  const g = flatScenario({ crates: true });
+  const st = g.state;
+  while (st.crates.length === 0) internal(g).maybeSpawnCrate();
+  const c = st.crates[0];
+  internal(g).blast(c.x, c.y - 5, 30, 0, 'ember', 'standard', 1, false, -1, false);
+  assert.equal(shotsLeft(st.tanks[1]), ARSENAL + 1);
+  st.config.crates = false;
+  const { evs } = playOut(g);
+  const fires = of(evs, 'fire');
+  assert.equal(fires.length, ARSENAL * 2 + 1);
+  const skips = of(evs, 'turnSkip');
+  assert.deepEqual(skips.map(s => s.player), [0]);
+  const iSkip = evs.findIndex(e => e.type === 'turnSkip');
+  const next = evs.slice(iSkip + 1).find(e => e.type === 'turnStart') as Extract<Ev, { type: 'turnStart' }>;
+  assert.equal(next.player, 1);
+  assert.deepEqual(next.shotsLeft, [0, 1]);
+  assert.deepEqual(fires.slice(-2).map(f => f.player), [1, 1]);
+  assert.equal(of(evs, 'lastShot').length, 1);
+  assert.equal(of(evs, 'matchOver').length, 1);
+});
+
+test('attract mode: CPUs play whole games, never matchOver, and a fresh game starts after the delay', () => {
+  const g = new Game();
+  g.newMatch(cfg({ attract: true, biome: 'random', crates: true, seed: 5 }));
+  const firstSeed = g.state.seed;
+  assert.equal(g.state.config.mode, 'classic');
+  assert.ok(BIOME_IDS.includes(g.state.biome));
+  assert.deepEqual(g.state.bodies, []);
+  const evs: Ev[] = [];
+  const times: number[] = [];
+  let clock = 0;
+  g.events.on(e => { evs.push(e); times.push(clock); });
+  assert.equal(g.canControl(), false);
+  while (clock < 700 && of(evs, 'matchStart').length === 0) {
+    g.update(1 / 30);
+    clock += 1 / 30;
+  }
+  assert.equal(of(evs, 'matchStart').length, 1, 'a new attract game started');
   assert.equal(of(evs, 'matchOver').length, 0);
   assert.equal(g.state.matchWinner, null);
+  const iStart = evs.findIndex(e => e.type === 'matchStart');
+  assert.equal(evs[iStart + 1].type, 'roundStart');
+  // The previous game was played to the end before the restart.
+  const iLast = evs.findIndex(e => e.type === 'lastShot');
+  assert.ok(iLast >= 0 && iLast < iStart);
+  assert.ok(of(evs, 'fire').length >= ARSENAL * 2);
+  assert.ok(times[iStart] - times[iLast] >= ATTRACT_NEXT_GAME_DELAY);
+  // Fresh battlefield and arsenals.
+  const st = g.state;
+  assert.equal(st.phase, 'intro');
+  assert.equal(st.round, 1);
+  assert.notEqual(st.seed, firstSeed);
+  // Attract mode alternates classic and Gravity Well games.
+  assert.equal(st.config.mode, 'gravity');
+  assert.equal((evs[iStart] as Extract<Ev, { type: 'matchStart' }>).config.mode, 'gravity');
+  assert.ok(SPACE_BIOME_IDS.includes(st.biome), st.biome);
+  assert.ok(st.bodies.length >= 2);
+  for (const t of st.tanks) {
+    assert.equal(shotsLeft(t), ARSENAL);
+    assert.equal(t.score, 0);
+    assert.equal(t.damageTaken, 0);
+    assert.equal(t.stats.shots, 0);
+  }
+  runUntil(g, () => st.phase === 'aiming', 10);
+  assert.equal(st.turn, 1);
+  assert.equal(st.activePlayer, 0);
 });
 
 test('lastShotPath records the previous shot', () => {
@@ -384,30 +719,48 @@ test('intro timing respects INTRO_TIME', () => {
   assert.ok(t >= INTRO_TIME - 1e-6);
 });
 
-test('soak: CPU vs CPU on every biome never throws, NaNs or stalls', () => {
+test('soak: CPU vs CPU full games on every biome: no throws, NaNs or stalls; every weapon used; scores add up', () => {
   for (const biome of BIOME_IDS) {
     const g = new Game();
+    const evs = record(g);
     g.newMatch(cfg({
       players: [{ name: 'A', kind: 'cpu', difficulty: 'normal' }, { name: 'B', kind: 'cpu', difficulty: 'hard' }],
-      biome, attract: true, crates: true, seed: 1000 + biome.length,
+      biome, crates: true, seed: 1000 + biome.length,
     }));
     let maxPhase = 0;
     let t = 0;
-    while (g.state.round < 3 && t < 600) {
+    const st = g.state;
+    while (st.phase !== 'matchOver' && t < 700) {
       g.update(1 / 30);
       t += 1 / 30;
-      const st = g.state;
       if (st.phase !== 'aiming') maxPhase = Math.max(maxPhase, st.phaseTime);
       for (const tk of st.tanks) {
-        for (const v of [tk.x, tk.y, tk.vy, tk.tilt, tk.angle, tk.power, tk.hp, tk.fuel, tk.treadPhase]) assert.ok(Number.isFinite(v), `${biome} tank NaN`);
+        for (const v of [tk.x, tk.y, tk.vy, tk.tilt, tk.angle, tk.power, tk.score, tk.fuel, tk.treadPhase]) assert.ok(Number.isFinite(v), `${biome} tank NaN`);
       }
       for (const p of st.projectiles) assert.ok(Number.isFinite(p.x + p.y + p.vx + p.vy + p.rotation), `${biome} projectile NaN`);
       for (const h of st.hazards) assert.ok(Number.isFinite(h.x + h.y + h.radius), `${biome} hazard NaN`);
       assert.ok(st.hazards.length <= 64 && st.projectiles.length <= 64);
       if (st.phase === 'aiming') assert.ok(st.phaseTime < 12, `${biome}: CPU stalled while aiming`);
     }
-    assert.ok(g.state.round >= 3, `${biome} only reached round ${g.state.round}`);
+    assert.equal(st.phase, 'matchOver', `${biome}: game did not finish (${t.toFixed(0)} s)`);
     assert.ok(maxPhase < 25, `${biome} phase stalled ${maxPhase}`);
+    const fires = of(evs, 'fire');
+    for (const p of [0, 1] as const) {
+      const used = new Set(fires.filter(f => f.player === p).map(f => f.weapon));
+      for (const id of WEAPON_ORDER) assert.ok(used.has(id), `${biome}: CPU ${p} never fired ${id}`);
+      assert.equal(shotsLeft(st.tanks[p]), 0);
+      // Score = damage the rival took + skill-shot bonus points.
+      const points = of(evs, 'damage').filter(d => d.scorer === p).reduce((n, d) => n + d.amount, 0);
+      const bonus = of(evs, 'skillShot').filter(e => e.player === p).reduce((n, e) => n + e.points, 0);
+      assert.equal(st.tanks[p].stats.skillPoints, bonus, `${biome}: skill points of ${p}`);
+      assert.equal(st.tanks[p].score, points + bonus, `${biome}: score of ${p}`);
+    }
+    const over = of(evs, 'matchOver');
+    assert.equal(over.length, 1);
+    assert.deepEqual(over[0].scores, [st.tanks[0].score, st.tanks[1].score]);
+    const [s0, s1] = over[0].scores;
+    assert.equal(over[0].winner, s0 === s1 ? null : s0 > s1 ? 0 : 1);
+    assert.equal(of(evs, 'lastShot').length >= 1, true);
   }
 });
 

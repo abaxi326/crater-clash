@@ -1,5 +1,5 @@
 /** Bake-time painters for the turret dome, barrel, wheels and tread band. */
-import { BARREL_LENGTH } from '../../core/constants.ts';
+import { BASE_BARREL_LENGTH as BARREL_LENGTH } from '../../core/constants.ts';
 import { colorAlpha } from './bake.ts';
 import type { DamageTier } from './hull.ts';
 import type { TankPalette } from './palette.ts';
@@ -93,7 +93,7 @@ export function paintDome(ctx: CanvasRenderingContext2D, pal: TankPalette, tier:
   ctx.fillRect(-5.4, DOME_TOP - 0.55, 3.4, 0.4);
   ctx.fillStyle = pal.metalLight;
   ctx.fillRect(-3.2, DOME_TOP - 1.6, 1.2, 0.55);
-  if (tier >= 1) {
+  if (tier >= 2) {
     // Dent on the dome flank.
     ctx.fillStyle = colorAlpha(pal.paintDeep, 0.7);
     ctx.beginPath();

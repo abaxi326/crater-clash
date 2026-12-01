@@ -6,9 +6,9 @@
  {"eval": "__hud.picker(true)"},
  {"wait": 900},
  {"shot": "shots/hud-picker.png"},
- {"eval": "__hud.picker(false); __hud.round(3)"},
+ {"eval": "__hud.picker(false); __hud.start()"},
  {"wait": 700},
- {"shot": "shots/hud-round.png"},
+ {"shot": "shots/hud-intro.png"},
  {"eval": "__hud.turn(0, -7.6)"},
  {"wait": 450},
  {"shot": "shots/hud-turn.png"}

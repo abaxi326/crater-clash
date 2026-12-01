@@ -64,6 +64,10 @@ export class ClassSlot {
     this.last = on;
     this.node.classList.toggle(this.cls, on);
   }
+  /** The class is currently on. */
+  get value(): boolean {
+    return this.last === true;
+  }
 }
 
 /** Restarts a CSS animation class (forces a style flush only on this element, only when triggered). */

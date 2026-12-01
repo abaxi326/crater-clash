@@ -1,0 +1,1493 @@
+<section id="ui-deep" data-title="UI deep dive">
+<h2 id="uix-title">UI deep dive: how the interface works without a framework</h2>
+
+<p class="lead">
+  Crater Clash has no React, no Vue, no state library and no server. Its interface is about 4.7k lines of
+  plain TypeScript that create DOM nodes by hand, plus about 3.8k lines of CSS. This chapter goes through it step by step:
+  what is drawn on a canvas and what is DOM, how data moves between the game and the interface, how the HUD avoids
+  touching the DOM when nothing changed, how menus switch screens and manage focus, how a key press or a drag turns into a game
+  command, how the styling scales from a phone to a 4K screen, and finally one FIRE click followed through every layer.
+</p>
+
+<div class="kpis">
+  <div class="kpi"><b>1</b><span>JavaScript thread runs UI, simulation, rendering and audio scheduling</span></div>
+  <div class="kpi"><b>0</b><span>backend calls: no <code>fetch</code>, WebSocket or Worker in <code>src/</code></span></div>
+  <div class="kpi"><b>3</b><span>sibling layers in <code>#app</code>: <code>#stage</code>, <code>#hud</code>, <code>#overlay</code></span></div>
+  <div class="kpi"><b>3</b><span>channels: state read per frame, <code>GameEvent</code> push, commands (<code>GameApi</code> / <code>UiActions</code>)</span></div>
+  <div class="kpi"><b>3</b><span>tiny cache classes (<code>TextSlot</code>, <code>StyleSlot</code>, <code>ClassSlot</code>) do the HUD's diffing</span></div>
+  <div class="kpi"><b>280 ms</b><span>menu exit animation (<code>EXIT_MS</code>)</span></div>
+</div>
+
+<h3 id="uix-frontend-backend">Is there a frontend and a backend?</h3>
+
+<p>
+  Not in the usual sense. The deployed app is static files: the <code>Dockerfile</code> builds with Vite and copies <code>dist/</code> into
+  <code>nginx:stable-alpine</code>, and <code>docker/nginx.conf</code> only serves files (<code>try_files $uri $uri/ /index.html</code>).
+  After the page loads, nothing goes over the network: settings live in <code>localStorage</code> under the key
+  <code>crater-clash:settings:v1</code> (<code>src/core/settings.ts</code>), and the opponent is the CPU planner running in the same tab.
+</p>
+<p>
+  Inside the page, it still helps to think of a <em>logical</em> client/server split. <code>Game</code> (<code>src/sim/game.ts</code>) behaves like an
+  authoritative server: it owns <code>GameState</code>, checks every request and broadcasts what happened. The HUD, menus, renderer and audio
+  behave like clients: they display state and send requests. The difference is that the "network" is ordinary function calls on one thread.
+</p>
+
+<table class="data">
+  <thead><tr><th>Web-app concept</th><th>Crater Clash equivalent</th><th>Where</th></tr></thead>
+  <tbody>
+    <tr><td>Server-side state / database</td><td><code>GameState</code>, a plain mutable object owned by <code>Game</code></td><td><code>src/core/types.ts</code>, <code>src/sim/game.ts</code></td></tr>
+    <tr><td>API endpoints (POST)</td><td><code>GameApi</code> commands: <code>setAngle</code>, <code>adjustPower</code>, <code>setMove</code>, <code>selectWeapon</code>, <code>fire</code>...</td><td><code>src/contracts.ts</code></td></tr>
+    <tr><td>Server push (WebSocket messages)</td><td><code>GameEvent</code>s on a synchronous <code>EventBus</code></td><td><code>src/core/events.ts</code></td></tr>
+    <tr><td>Client polling / data binding</td><td>Every frame <code>hud.update(state, game, dt)</code> reads <code>GameState</code> directly</td><td><code>src/main.ts</code> <code>tick()</code></td></tr>
+    <tr><td>Router</td><td><code>Menus</code> screen stack (<code>show</code>, <code>push</code>, <code>back</code>)</td><td><code>src/ui/menus.ts</code></td></tr>
+    <tr><td>App controller / composition root</td><td>The shell: builds every module, implements <code>UiActions</code>, runs the frame loop</td><td><code>src/main.ts</code></td></tr>
+    <tr><td>Request validation</td><td><code>Game.canControl()</code> at the start of every command; values clamped and rounded</td><td><code>src/sim/game.ts</code></td></tr>
+  </tbody>
+</table>
+
+<h4 id="uix-process-view">Process-level view: where the UI code actually runs</h4>
+
+<p>
+  The browser is the operating environment. The diagram below shows the standard Chromium process model (Firefox and Safari are similar)
+  and which part of Crater Clash runs where. Everything we wrote runs in <strong>one</strong> place: the renderer process's main thread.
+  The other boxes are browser machinery that our code reaches only through APIs.
+</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph BP["Browser process"]
+    OS["OS input: mouse, touch, keys"]
+  end
+  subgraph RP["Renderer process (one tab)"]
+    subgraph MT["Main thread: all our JavaScript"]
+      direction TB
+      EVQ["task queue: DOM events"] --&gt; HANDLERS["Input, Dock, Menus, picker handlers"]
+      RAF["requestAnimationFrame: loop() then tick()"] --&gt; MODS["Game.update, Renderer.render,&lt;br/&gt;Hud.update, Menus.update"]
+      HANDLERS --&gt; GAME[("GameState")]
+      MODS --&gt; GAME
+      MODS --&gt; SLP["style, layout, paint&lt;br/&gt;(only when DOM changed)"]
+    end
+    CT["Compositor thread:&lt;br/&gt;CSS transform and opacity animations"]
+    AT["WebAudio rendering thread"]
+  end
+  subgraph GP["GPU process"]
+    GL["WebGL2 post-FX and&lt;br/&gt;layer compositing"]
+  end
+  OS -- "input IPC" --&gt; EVQ
+  SLP -- "layer tree" --&gt; CT
+  CT --&gt; GL
+  MODS -- "WebGL2 draw calls" --&gt; GL
+  MODS -- "AudioNode graph changes" --&gt; AT
+</pre>
+<figcaption>Process and thread view. A click travels from the OS through the browser process into the tab's main thread as a DOM event task. Our handlers mutate <code>GameState</code> immediately; the visual result appears when the next <code>requestAnimationFrame</code> callback draws. CSS animations on <code>transform</code>/<code>opacity</code> can run on the compositor thread without our code. WebAudio renders on its own thread from the node graph that <code>AudioEngine</code> builds.</figcaption>
+</figure>
+
+<div class="callout note">
+  <p><strong>One thread means no locks.</strong> A DOM event handler and the frame loop never run at the same time. When <code>Dock.fire()</code> calls
+  <code>game.fire()</code>, the whole chain (state change, event broadcast, all <code>handleEvent</code> reactions) finishes before the browser runs the
+  next frame. That is why the code can share one mutable <code>GameState</code> object without copying it.</p>
+</div>
+
+<!-- ============================================================================== -->
+<h3 id="uix-canvas-vs-dom">1. Canvas and DOM: two ways to put pixels on screen</h3>
+
+<p>A browser offers two very different drawing models, and Crater Clash uses each where it fits.</p>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 id="uix-canvas-model">Canvas: immediate mode</h4>
+    <p>A <code>&lt;canvas&gt;</code> is one bitmap. You issue draw calls (<code>fillRect</code>, <code>drawImage</code>, WebGL triangles); the browser keeps
+    only the resulting pixels, not the shapes. To change anything you redraw. It is ideal for thousands of moving objects, per-pixel terrain
+    and full-screen effects. Text, focus, hit-testing and accessibility are your problem.</p>
+  </div>
+  <div class="card">
+    <h4 id="uix-dom-model">DOM: retained mode</h4>
+    <p>DOM elements are objects the browser remembers. You change a property and the browser works out what to repaint. You get text
+    layout, fonts, buttons, keyboard focus, screen readers, CSS transitions and pointer hit-testing for free. Each change can cost style
+    recalculation, layout and paint, so per-frame changes must be few and cheap.</p>
+  </div>
+</div>
+
+<table class="data">
+  <thead><tr><th>Layer</th><th>Model</th><th>Content</th><th>Why this model</th></tr></thead>
+  <tbody>
+    <tr><td><code>#stage</code></td><td>Canvas</td><td>Sky, terrain bitmap, tanks, projectiles, particles, post-FX</td><td>Thousands of draws per frame, a 1920&times;1080 destructible bitmap, shaders. DOM would be far too slow.</td></tr>
+    <tr><td><code>#hud</code></td><td>DOM</td><td>Player cards, wind gauge, dock, weapon picker, banners, toasts, pause button, FPS</td><td>Crisp text at any zoom, real <code>&lt;button&gt;</code>s, <code>aria-*</code>, CSS animations. Values change rarely compared with 60 fps.</td></tr>
+    <tr><td><code>#overlay</code></td><td>DOM</td><td>Menu screens (main, setup, pause, settings, help, results)</td><td>Forms, inputs, scrolling, focus navigation: exactly what the DOM is built for.</td></tr>
+  </tbody>
+</table>
+
+<p>
+  The renderer keeps exactly <strong>one</strong> canvas in <code>#stage</code> at a time (<code>updateCanvasMode()</code> in
+  <code>src/render/core/rendererCore.ts</code>). It always draws the scene into a 2D canvas (class <code>cc-scene</code>, created with
+  <code>{ alpha: false }</code>). When post-processing is on and quality is not <code>low</code>, the WebGL2 output canvas from
+  <code>createPostFx()</code> is shown instead, and the 2D canvas is used as its source texture. The canvas backing size is the CSS size times
+  the device pixel ratio, capped by quality: <code>DPR_CAP = { high: 2, medium: 1.5, low: 1 }</code>.
+</p>
+
+<h4 id="uix-stacking">The stacking and pointer-events rules</h4>
+
+<p>The whole layout is decided by a few lines of inline CSS in <code>index.html</code>:</p>
+
+<pre><code class="language-css">#app { position: fixed; inset: 0; overflow: hidden; }
+#stage, #hud, #overlay { position: absolute; inset: 0; }
+#stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#hud, #overlay { pointer-events: none; }</code></pre>
+
+<p>
+  The three layers are <strong>siblings</strong> covering the same rectangle. With no <code>z-index</code> on the layers themselves, later siblings
+  paint on top: <code>#overlay</code> over <code>#hud</code> over <code>#stage</code>. Inside them, <code>.mn-root</code> adds <code>z-index: var(--z-overlay)</code> (20).
+  Hit-testing follows <code>pointer-events</code>: the browser picks the topmost element under the pointer that does <em>not</em> have
+  <code>pointer-events: none</code>. Containers switch it off, and only real controls switch it back on.
+</p>
+
+<figure>
+<svg viewBox="0 0 760 360" role="img" aria-labelledby="uix-stack-t" style="max-width:100%;height:auto">
+  <title id="uix-stack-t">Side cross-section of the three layers with three pointer rays and where each one is caught</title>
+  <defs>
+    <marker id="uixArrowDown" viewBox="0 0 10 10" refX="5" refY="9" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 0 L5 10 z" fill="#ffc457"/></marker>
+  </defs>
+  <rect x="0" y="0" width="760" height="360" fill="#0b1020" rx="10"/>
+  <text x="16" y="30" font-size="12" font-weight="700" fill="#e6edf7">Viewer (top)</text>
+  <g font-size="11" fill="#cdd6f4">
+    <text x="16" y="92" font-weight="700" fill="#ffc457">#overlay</text><text x="16" y="106" fill="#8b95b5">.mn-root, z-index 20</text><text x="16" y="120" fill="#8b95b5">pointer-events: none</text>
+    <text x="16" y="172" font-weight="700" fill="#3fc1ff">#hud</text><text x="16" y="186" fill="#8b95b5">.cc-hud</text><text x="16" y="200" fill="#8b95b5">pointer-events: none</text>
+    <text x="16" y="252" font-weight="700" fill="#ff7448">#stage</text><text x="16" y="266" fill="#8b95b5">one canvas</text><text x="16" y="280" fill="#8b95b5">listeners from Input</text>
+  </g>
+  <rect x="200" y="96" width="545" height="20" rx="4" fill="#ffc457" fill-opacity="0.06" stroke="#ffc457" stroke-dasharray="5 4"/>
+  <rect x="595" y="96" width="130" height="20" rx="4" fill="#ffc457" fill-opacity="0.4" stroke="#ffc457"/>
+  <text x="660" y="110" font-size="10.5" fill="#0b1020" text-anchor="middle" font-weight="700">screen.is-in: auto</text>
+  <rect x="200" y="176" width="545" height="20" rx="4" fill="#3fc1ff" fill-opacity="0.06" stroke="#3fc1ff" stroke-dasharray="5 4"/>
+  <rect x="415" y="176" width="130" height="20" rx="4" fill="#3fc1ff" fill-opacity="0.45" stroke="#3fc1ff"/>
+  <text x="480" y="190" font-size="10.5" fill="#0b1020" text-anchor="middle" font-weight="700">dock panel: auto</text>
+  <rect x="200" y="256" width="545" height="20" rx="4" fill="#ff7448" fill-opacity="0.35" stroke="#ff7448"/>
+  <text x="560" y="270" font-size="10.5" fill="#0b1020" text-anchor="middle" font-weight="700">canvas: pointer, wheel, touch</text>
+  <line x1="300" y1="44" x2="300" y2="250" stroke="#ffc457" stroke-width="2" marker-end="url(#uixArrowDown)"/>
+  <text x="300" y="38" font-size="11.5" fill="#e6edf7" text-anchor="middle">A: drag on the sky</text>
+  <line x1="480" y1="44" x2="480" y2="170" stroke="#ffc457" stroke-width="2" marker-end="url(#uixArrowDown)"/>
+  <text x="480" y="38" font-size="11.5" fill="#e6edf7" text-anchor="middle">B: click FIRE</text>
+  <line x1="660" y1="44" x2="660" y2="90" stroke="#ffc457" stroke-width="2" marker-end="url(#uixArrowDown)"/>
+  <text x="660" y="38" font-size="11.5" fill="#e6edf7" text-anchor="middle">C: pause menu open</text>
+  <g font-size="11" text-anchor="middle">
+    <text x="300" y="304" fill="#cdd6f4">caught by #stage</text><text x="300" y="319" fill="#8b95b5">Input.onPointerDown</text>
+    <text x="480" y="304" fill="#cdd6f4">caught in #hud</text><text x="480" y="319" fill="#8b95b5">Dock.fire()</text>
+    <text x="660" y="304" fill="#cdd6f4">caught in #overlay</text><text x="660" y="319" fill="#8b95b5">isBlocked() is true too</text>
+  </g>
+  <text x="380" y="347" font-size="10.5" fill="#8b95b5" text-anchor="middle">The three layers are siblings, so an event caught in #hud never bubbles into #stage.</text>
+</svg>
+<figcaption>Cross-section, viewer at the top. Ray A passes through two transparent, non-interactive layers and lands on the canvas, where <code>Input</code> turns it into aiming. Ray B is caught by the dock panel, which has <code>pointer-events: auto</code>. Ray C is caught by an open menu screen. Because the layers are siblings and not nested, a click on a HUD button never bubbles to <code>#stage</code>'s listeners. This is what keeps "click FIRE" from also counting as "start an aim drag".</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Selector</th><th><code>pointer-events</code></th><th>File</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>#hud</code>, <code>#overlay</code></td><td><code>none</code></td><td><code>index.html</code></td><td>Layers are transparent to the pointer by default.</td></tr>
+    <tr><td><code>.cc-hud</code></td><td><code>none</code></td><td><code>hud.css</code></td><td>The HUD root covers the screen but does not catch anything.</td></tr>
+    <tr><td><code>.cc-card</code>, <code>.cc-pausebtn</code>, <code>.cc-dock__panel</code></td><td><code>auto</code></td><td><code>hud.css</code></td><td>Only the visible panels catch input. The space around the dock (<code>.cc-dock</code>: <code>none</code>) stays draggable.</td></tr>
+    <tr><td><code>.cc-banner</code>, <code>.cc-toasts</code></td><td><code>none</code></td><td><code>hud.css</code></td><td>Banners and toasts never block an aim drag, even while they cover the battlefield.</td></tr>
+    <tr><td><code>.cc-picker</code> / <code>.cc-picker.is-open .cc-picker__panel</code>, <code>.cc-picker__scrim</code></td><td><code>none</code> / <code>auto</code></td><td><code>hud.css</code></td><td>The weapon picker catches input only while open. A <code>pointerdown</code> on its scrim closes it.</td></tr>
+    <tr><td><code>.mn-root</code>, <code>.mn-screen</code>, <code>.mn-backdrop</code></td><td><code>none</code></td><td><code>menus.css</code></td><td>Closed and hidden menus are inert.</td></tr>
+    <tr><td><code>.mn-screen.is-in</code> / <code>.mn-screen.is-out</code></td><td><code>auto</code> / <code>none</code></td><td><code>menus.css</code></td><td>The entering screen becomes interactive immediately. A leaving screen cannot be clicked during its 280 ms exit.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <p><strong>Try it.</strong> Start a match, press <kbd>F12</kbd>, select <code>.cc-hud</code> in the Elements panel and add <code>pointer-events: auto</code>. Dragging on the sky no longer aims: the full-screen HUD root now catches every pointer event before it can reach the canvas below. Remove the rule and aiming works again.</p>
+</div>
+
+<!-- ============================================================================== -->
+<h3 id="uix-dataflow">2. Unidirectional data flow: state down, commands up</h3>
+
+<p>
+  Frameworks such as React teach "data flows down, actions flow up". Crater Clash follows the same idea without a framework, using three
+  channels defined in <code>src/contracts.ts</code> and wired in <code>src/main.ts</code>:
+</p>
+
+<ol>
+  <li><strong>State, pulled every frame.</strong> <code>GameState</code> is the single source of truth. The HUD never keeps its own copy of
+  "the angle" or "the score". It reads <code>state.tanks[i]</code> in <code>update(state, game, dt)</code> and shows what it finds.</li>
+  <li><strong>Events, pushed when something happens.</strong> <code>Game</code> emits <code>GameEvent</code>s (<code>fire</code>, <code>damage</code>,
+  <code>turnStart</code>...) on its <code>EventBus</code>. <code>main.ts</code> subscribes once with <code>game.events.on(onEvent)</code> and forwards
+  each event, in order, to <code>renderer.handleEvent</code>, <code>audio.handleEvent</code>, <code>hud.handleEvent</code> and <code>menus.handleEvent</code>.</li>
+  <li><strong>Commands, sent upward.</strong> The HUD and <code>Input</code> change the game only by calling <code>GameApi</code> methods.
+  Menus and the HUD's pause button talk to the app shell through <code>UiActions</code> callbacks (<code>startMatch</code>, <code>pause</code>,
+  <code>resume</code>, <code>applySettings</code>...), and <code>Input</code> reaches the shell through <code>InputDeps</code> (<code>onPause</code>,
+  <code>onToggleWeapons</code>, <code>isBlocked</code>).</li>
+</ol>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph UI["UI layer (src/ui)"]
+    direction TB
+    INP["Input"]
+    HUD["Hud and its widgets"]
+    MEN["Menus and screens"]
+  end
+  subgraph SHELL["App shell (src/main.ts)"]
+    direction TB
+    ACT["actions: UiActions&lt;br/&gt;+ InputDeps callbacks"]
+    TICK["tick(): per-frame pull"]
+    ONEV["onEvent(e): broadcast"]
+  end
+  subgraph SIM["Simulation (src/sim)"]
+    direction TB
+    GAME["Game implements GameApi"]
+    ST[("GameState&lt;br/&gt;single source of truth")]
+    BUS(["EventBus"])
+  end
+  OUT["Renderer and AudioEngine"]
+  INP == "commands: adjustAngle, setPower,&lt;br/&gt;setMove, cycleWeapon, fire" ==&gt; GAME
+  HUD == "commands: same set + selectWeapon" ==&gt; GAME
+  MEN -- "startMatch, rematch, pause,&lt;br/&gt;resume, applySettings" --&gt; ACT
+  HUD -- "pause, uiSound" --&gt; ACT
+  INP -- "onPause, onToggleWeapons,&lt;br/&gt;isBlocked" --&gt; ACT
+  ACT -- "newMatch, setPaused" --&gt; GAME
+  GAME --&gt; ST
+  GAME -- "emit(e)" --&gt; BUS
+  BUS --&gt; ONEV
+  ONEV -. "handleEvent(e, state)" .-&gt; HUD
+  ONEV -.-&gt; MEN
+  ONEV -.-&gt; OUT
+  ST -. "read by reference" .-&gt; TICK
+  TICK -- "update(state, game, dt)" --&gt; HUD
+  TICK --&gt; MEN
+  TICK --&gt; INP
+  TICK -- "render, update" --&gt; OUT
+</pre>
+<figcaption>The three channels. Thick arrows into <code>Game</code> are commands. Dotted arrows out of <code>onEvent</code> are the broadcast of each <code>GameEvent</code> to all four presentation modules. Arrows out of <code>tick</code> are the per-frame pull. <code>Input</code> also asks the renderer for <code>screenToWorld()</code> on pointer events (not drawn). The UI never writes <code>GameState</code> fields directly, and the simulation never imports anything from <code>src/ui</code>.</figcaption>
+</figure>
+
+<h4 id="uix-why-pull">Why pull values but push events?</h4>
+
+<div class="cards">
+  <div class="card"><h4 id="uix-pull">Continuous values are pulled</h4><p>Angle, power, fuel, wind and score change at arbitrary times (keys, drags, CPU aiming, physics). If the HUD learned them through events, every code path that touches them would need to emit one, and a missed event would leave the HUD wrong until the next one. Reading the state every frame cannot drift: the display is always a function of the current state.</p></div>
+  <div class="card"><h4 id="uix-push">Moments are pushed</h4><p>"A shot was fired" or "a tank took 40 damage" are not values you can read later. They are edges. Comparing frames to rediscover them would be fragile. Events carry exactly the data of the moment (<code>e.amount</code>, <code>e.scorer</code>, <code>e.power</code>), and the HUD answers with a one-off animation such as a shake, a <code>+40</code> chip or the FIRE button's recoil.</p></div>
+  <div class="card"><h4 id="uix-cmd">Writes are requests</h4><p>A command can be refused. <code>Game.setAngle</code> returns silently unless <code>canControl()</code> holds (phase <code>aiming</code>, not paused, active player human), then clamps to 0..180 and rounds to 0.1. <code>fire()</code> returns <code>false</code> when refused, and the callers play the <code>'error'</code> UI sound.</p></div>
+</div>
+
+<pre><code class="language-ts">// src/sim/game.ts: the gate in front of every command (comments added)
+canControl(): boolean {
+  const st = this.state;
+  return st.phase === 'aiming' &amp;&amp; !st.paused &amp;&amp; !this.isCpu(st.activePlayer);
+}
+setAngle(deg: number): void {
+  if (!this.canControl() || !(deg === deg)) return;          // deg === deg rejects NaN
+  this.active().angle = round1(clamp(deg, 0, 180));
+}</code></pre>
+
+<div class="callout warn">
+  <p><strong>Two honest exceptions.</strong> The rule "the UI never writes state" has two deliberate QA exceptions in <code>main.ts</code>, neither of them in <code>src/ui</code>.
+  <code>onRoundStart</code> gives each tank at least 9 rounds of the <code>?weapon=</code> URL weapon. The <code>window.__cc.fire(angle, power, weapon?)</code> hook writes
+  <code>t.angle</code>/<code>t.power</code> before firing. Both exist only for scripted testing.</p>
+</div>
+
+<h4 id="uix-frame-order">One frame, in order</h4>
+
+<p>
+  <code>loop(now)</code> is the <code>requestAnimationFrame</code> callback. It clamps the wall-clock delta to at most 0.1 s, asks
+  <code>TimeControl</code> for the simulation delta (which applies hit-stop and slow motion), then calls <code>tick()</code>. Here is the
+  body of <code>tick()</code> as it is in <code>src/main.ts</code>, shortened only by omitting the results-screen countdown:
+</p>
+
+<pre><code class="language-ts">function tick(realDt: number, simDt: number, draw: boolean): void {
+  const st0 = game.state;
+  const running = !st0.paused;
+  const worldDt = running ? realDt : 0;     // presentation clock: frozen while paused
+  clock += worldDt;
+  input.update(realDt);                     // 1. held keys become commands
+  game.update(running ? simDt : 0);         // 2. physics and rules; may emit events
+  const st = game.state;
+  const dt = running ? simDt : 0;
+  // ... pendingScreen countdown (results screen after MATCH_SCREEN_DELAY = 1.4 s) ...
+  if (draw) {
+    // ... fill frameInfo (time, realDt, dt, settings, attract, showAimGuide) ...
+    renderer.render(st, game, frameInfo);   // 3. canvas
+    audio.update(dt, st, running ? time.scale : 1);
+  }
+  hud.update(st, game, worldDt);            // 4. DOM diff, runs after the sim so it shows this frame's state
+  menus.update(realDt, st);                 // 5. menus keep wall time (they animate while paused)
+}</code></pre>
+
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-labelledby="uix-frame-t" style="max-width:100%;height:auto">
+  <title id="uix-frame-t">Main-thread timeline of two frames with a click task between them</title>
+  <rect x="0" y="0" width="760" height="250" fill="#0b1020" rx="10"/>
+  <!-- time axis -->
+  <line x1="40" y1="200" x2="740" y2="200" stroke="#5b6585"/>
+  <g font-size="10.5" fill="#8b95b5" text-anchor="middle">
+    <line x1="60" y1="196" x2="60" y2="204" stroke="#5b6585"/><text x="60" y="218">0 ms (vsync)</text>
+    <line x1="390" y1="196" x2="390" y2="204" stroke="#5b6585"/><text x="390" y="218">16.7 ms (vsync)</text>
+    <line x1="720" y1="196" x2="720" y2="204" stroke="#5b6585"/><text x="720" y="218">33.3 ms</text>
+  </g>
+  <text x="40" y="238" font-size="11" fill="#8b95b5">main thread, 60 Hz display; widths are illustrative</text>
+  <!-- frame N -->
+  <g font-size="10" text-anchor="middle" fill="#0b1020" font-weight="700">
+    <rect x="60" y="120" width="22" height="40" fill="#a6ff6e"/><text x="71" y="144" transform="rotate(-90 71 140)">input</text>
+    <rect x="82" y="120" width="40" height="40" fill="#3fc1ff"/><text x="102" y="144">game</text>
+    <rect x="122" y="120" width="70" height="40" fill="#ff7448"/><text x="157" y="144">render</text>
+    <rect x="192" y="120" width="14" height="40" fill="#c79bff"/>
+    <rect x="206" y="120" width="22" height="40" fill="#ffc457"/><text x="217" y="144" transform="rotate(-90 217 140)">hud</text>
+    <rect x="228" y="120" width="12" height="40" fill="#ff9fd2"/>
+    <rect x="244" y="120" width="48" height="40" fill="#5b6585"/><text x="268" y="138" fill="#e6edf7">style</text><text x="268" y="151" fill="#e6edf7">paint</text>
+  </g>
+  <text x="176" y="112" font-size="11" fill="#e6edf7" text-anchor="middle">rAF: loop() then tick()</text>
+  <text x="268" y="112" font-size="11" fill="#8b95b5" text-anchor="middle">browser</text>
+  <!-- click task -->
+  <rect x="305" y="60" width="62" height="40" fill="#ffd36e" stroke="#ffc457"/>
+  <text x="336" y="78" font-size="10" text-anchor="middle" fill="#0b1020" font-weight="700">click</text>
+  <text x="336" y="91" font-size="10" text-anchor="middle" fill="#0b1020">task</text>
+  <text x="336" y="34" font-size="11" fill="#e6edf7" text-anchor="middle">Dock.fire() then game.fire()</text>
+  <text x="336" y="48" font-size="11" fill="#8b95b5" text-anchor="middle">emit 'fire', all handleEvent()s</text>
+  <line x1="336" y1="100" x2="336" y2="196" stroke="#ffc457" stroke-dasharray="3 3"/>
+  <!-- frame N+1 -->
+  <g font-size="10" text-anchor="middle" fill="#0b1020" font-weight="700">
+    <rect x="390" y="120" width="22" height="40" fill="#a6ff6e"/>
+    <rect x="412" y="120" width="44" height="40" fill="#3fc1ff"/><text x="434" y="144">game</text>
+    <rect x="456" y="120" width="82" height="40" fill="#ff7448"/><text x="497" y="144">render</text>
+    <rect x="538" y="120" width="14" height="40" fill="#c79bff"/>
+    <rect x="552" y="120" width="30" height="40" fill="#ffc457"/><text x="567" y="144" transform="rotate(-90 567 140)">hud</text>
+    <rect x="582" y="120" width="12" height="40" fill="#ff9fd2"/>
+    <rect x="598" y="120" width="60" height="40" fill="#5b6585"/><text x="628" y="138" fill="#e6edf7">style</text><text x="628" y="151" fill="#e6edf7">paint</text>
+  </g>
+  <text x="520" y="112" font-size="11" fill="#e6edf7" text-anchor="middle">first frame that shows the shot</text>
+  <text x="530" y="180" font-size="10.5" fill="#cdd6f4" text-anchor="middle">projectile moves, muzzle particles drawn, dock locks</text>
+  <!-- legend -->
+  <g font-size="10.5" fill="#cdd6f4">
+    <rect x="470" y="18" width="10" height="10" fill="#a6ff6e"/><text x="484" y="27">input.update</text>
+    <rect x="560" y="18" width="10" height="10" fill="#3fc1ff"/><text x="574" y="27">game.update</text>
+    <rect x="650" y="18" width="10" height="10" fill="#ff7448"/><text x="664" y="27">renderer</text>
+    <rect x="470" y="36" width="10" height="10" fill="#c79bff"/><text x="484" y="45">audio.update</text>
+    <rect x="560" y="36" width="10" height="10" fill="#ffc457"/><text x="574" y="45">hud.update</text>
+    <rect x="650" y="36" width="10" height="10" fill="#ff9fd2"/><text x="664" y="45">menus.update</text>
+  </g>
+</svg>
+<figcaption>Event handlers and the frame loop take turns on one thread. A click is handled between two frames, so the game state already holds the fired shot when frame N+1 starts. That frame draws the projectile and lets the HUD notice that <code>canControl()</code> is now false. On a 60 Hz screen, the visible response therefore arrives within one frame (at most about 16.7 ms) of the click being dispatched.</figcaption>
+</figure>
+
+<!-- ============================================================================== -->
+<h3 id="uix-hud">3. HUD internals</h3>
+
+<p>
+  <code>Hud</code> (<code>src/ui/hud.ts</code>) is a coordinator. <code>mount(root)</code> builds <code>.cc-hud</code> inside <code>#hud</code> once, creates one
+  object per widget and keeps references to them. After that it never rebuilds the tree. It only (a) calls each widget's
+  <code>update()</code> every frame and (b) routes events to the widget methods that animate.
+</p>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction TB
+  class Hud {
+    -cards PlayerCard x2
+    -wind WindGauge
+    -dock Dock
+    -picker WeaponPicker
+    -banner Banner
+    -toasts Toasts
+    -rotate RotateHint
+    -visibleSlot ClassSlot
+    -dockShown ClassSlot
+    -phaseSlot string
+    -finalInFlight boolean
+    +mount(root)
+    +setVisible(visible)
+    +reset(state)
+    +update(state, game, dt)
+    +handleEvent(e, state)
+    +toggleWeaponPicker(open)
+    -updateFps(dt)
+    -pick(id)
+  }
+  class PlayerCard {
+    +root HTMLElement
+    +shownScore number
+    +counting boolean
+    +reset(state)
+    +update(state, dt)
+    +hit(heavy)
+    +scored(points)
+    +hurry()
+    +setLead(leader, margin, tied, settled)
+  }
+  class WindGauge {
+    +root HTMLElement
+    +reset(state)
+    +changed(wind, previous, state)
+    +update(state, dt)
+  }
+  class Dock {
+    +root HTMLElement
+    -repeats HoldRepeat list
+    -controls HTMLButtonElement list
+    -lastPower number pair
+    +reset()
+    +update(state, game, dt)
+    +onFire(player, power)
+    +onWeaponSelect()
+    -fire()
+    -adjust(angle, steps)
+    -setDrive(dir)
+  }
+  class WeaponPicker {
+    +isOpen() boolean
+    +open(tank)
+    +close()
+    +sync(tank)
+  }
+  class Banner {
+    +showIntro(title, sub)
+    +showTurn(player, title, sub)
+    +showFinal(sub)
+    +showFinalPill(weapon)
+    +clearFinalPill()
+    +clearTurn()
+    +update(dt)
+  }
+  class Toasts {
+    +show(side, icon, html, tone, accent)
+    +clear()
+    +update(dt)
+  }
+  class RotateHint {
+    +isShown boolean
+    +update(state, game, active)
+    +reset()
+  }
+  class HoldRepeat {
+    +active boolean
+    +update(dt)
+    +cancel()
+  }
+  class TextSlot {
+    +set(v)
+  }
+  class StyleSlot {
+    +set(v)
+  }
+  class ClassSlot {
+    +set(on)
+  }
+  Hud *-- "2" PlayerCard
+  Hud *-- WindGauge
+  Hud *-- Dock
+  Hud *-- WeaponPicker
+  Hud *-- Banner
+  Hud *-- Toasts
+  Hud *-- RotateHint
+  Dock *-- "4" HoldRepeat
+  PlayerCard ..&gt; TextSlot
+  PlayerCard ..&gt; ClassSlot
+  WindGauge ..&gt; StyleSlot
+  Dock ..&gt; TextSlot
+  Dock ..&gt; StyleSlot
+  Dock ..&gt; ClassSlot
+</pre>
+<figcaption>HUD classes with their real public methods (<code>src/ui/hud.ts</code>, <code>src/ui/hud/*.ts</code>). <code>Dock</code> owns four <code>HoldRepeat</code>s, for angle &minus;/+ and power &minus;/+. The <code>*Slot</code> classes in <code>hud/dom.ts</code> are the diffing primitives every widget uses. Composition is fixed at mount time, and nothing is created or destroyed per frame except toast nodes, score chips and pips.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Widget</th><th>File</th><th>DOM root</th><th>Reads from state each frame</th><th>Sends commands</th></tr></thead>
+  <tbody>
+    <tr><td>Player / score cards</td><td><code>hud/playerCard.ts</code></td><td><code>.cc-card</code> &times;2 in <code>.cc-hud__top</code></td><td><code>t.score</code>, <code>shotsLeft(t)</code>, <code>t.shield</code>, <code>t.fuel</code>, <code>phase</code>, <code>activePlayer</code></td><td>none</td></tr>
+    <tr><td>Wind / gravity gauge and turn counter</td><td><code>hud/wind.ts</code></td><td>centre of <code>.cc-hud__top</code></td><td><code>state.wind</code>, <code>config.mode</code>, biome, <code>state.bodies</code>, <code>gameProgress(state)</code></td><td>none</td></tr>
+    <tr><td>Dock: weapon, angle, power, drive, fire</td><td><code>hud/dock.ts</code></td><td><code>.cc-dock</code></td><td>active tank's <code>weapon</code>, <code>ammo</code>, <code>angle</code>, <code>power</code>, <code>fuel</code>, <code>moveDir</code>; <code>game.canControl()</code></td><td><code>cycleWeapon</code>, <code>adjustAngle</code>, <code>adjustPower</code>, <code>setPower</code>, <code>setMove</code>, <code>fire</code></td></tr>
+    <tr><td>Weapon picker</td><td><code>hud/picker.ts</code></td><td><code>.cc-picker</code> (dialog)</td><td><code>sync(tank)</code> only while open; cards rebuilt from <code>arsenalFor(mode)</code> when the mode changes, with gravity-weight tags in Gravity Well</td><td><code>selectWeapon</code> through <code>Hud.pick</code></td></tr>
+    <tr><td>Banners</td><td><code>hud/overlays.ts</code></td><td><code>.cc-banner</code></td><td>timers only (turn 1.35 s, intro 2.3 s, final 2.2 s, final-shot pill fallback 6 s)</td><td>none</td></tr>
+    <tr><td>Toasts</td><td><code>hud/overlays.ts</code></td><td><code>.cc-toasts</code>: 3 stacks (p0, p1, mid)</td><td>lifetimes (<code>TOAST_LIFE = 2.6</code> s, <code>MAX_TOASTS = 4</code> per stack)</td><td>none</td></tr>
+    <tr><td>Pause button and FPS</td><td><code>hud.ts</code></td><td><code>.cc-hud__corner</code></td><td><code>getSettings().showFps</code>; FPS averaged over 0.5 s</td><td><code>UiActions.pause()</code></td></tr>
+  </tbody>
+</table>
+
+<h4 id="uix-diff">The diff-based update, step by step</h4>
+
+<p>
+  A framework with a virtual DOM builds a new tree on every render and diffs it against the old one. The HUD does something much smaller.
+  It diffs <strong>each displayed value</strong> against the last value it wrote, using three tiny classes from <code>src/ui/hud/dom.ts</code>.
+  Each slot binds one DOM node to one property and remembers the last string or boolean it wrote.
+</p>
+
+<pre><code class="language-ts">// src/ui/hud/dom.ts (verbatim)
+export class StyleSlot {
+  private last = '\u0000';          // a value no real CSS string equals, so the first set() always writes
+  private node: HTMLElement;
+  private prop: string;
+  constructor(node: HTMLElement, prop: string) {
+    this.node = node;
+    this.prop = prop;
+  }
+  set(v: string): void {
+    if (v === this.last) return;
+    this.last = v;
+    this.node.style.setProperty(this.prop, v);
+  }
+}
+/** 3-decimal string for CSS numbers so tiny float noise does not cause DOM writes. */
+export const f3 = (v: number): string =&gt; (Math.round(v * 1000) / 1000).toString();</code></pre>
+
+<p>Here is how the dock uses the slots. This is the angle and power part of <code>Dock.update()</code>, verbatim:</p>
+
+<pre><code class="language-ts">// src/ui/hud/dock.ts, Dock.update()
+this.angleTxt.set(`${tank.angle.toFixed(1)}°`);              // TextSlot: textContent
+this.needle.set(`rotate(${f3(-tank.angle)}deg)`);           // StyleSlot: transform
+const p = clamp(tank.power, 0, 100);
+this.powerTxt.set(p % 1 === 0 ? String(p) : p.toFixed(1));
+this.powerFill.set(`scaleX(${f3(1 - p / 100)})`);           // dark cover shrinks from the right
+const pr = Math.round(p);
+if (pr !== this.ariaPower) {                                // hand-rolled slot for an attribute
+  this.ariaPower = pr;
+  this.powerBar.setAttribute('aria-valuenow', String(pr));
+}
+this.powerKnob.set(`translateX(${f3(p)}%)`);</code></pre>
+
+<p>Three techniques work together here:</p>
+<ol>
+  <li><strong>Compare strings, not numbers.</strong> The slot compares the final CSS string. Two angles that print the same, such as 45.00001 and 45, produce no write. <code>f3()</code> rounds to three decimals for exactly that reason.</li>
+  <li><strong>Animate with <code>transform</code>.</strong> The power fill is not resized with <code>width</code>. A static gradient sits under a dark <code>.cc-pbar__cover</code> with <code>transform-origin: 100% 50%</code>, and only the cover's <code>scaleX</code> changes. The knob moves with <code>translateX(p%)</code> on a full-width rail, so its percentage is relative to the rail. The dial needle rotates. None of these changes geometry, so the browser skips layout.</li>
+  <li><strong>Gate expensive writes behind identity checks.</strong> <code>innerHTML</code> (the weapon icon), team colour variables (<code>--tc</code>, <code>--tc-light</code>, <code>--tc-dark</code>) and <code>disabled</code> on every button are written only when <code>tank.weapon</code>, <code>activePlayer</code> or <code>canControl()</code> actually change.</li>
+</ol>
+
+<figure>
+<svg viewBox="0 0 760 210" role="img" aria-labelledby="uix-pipe-t" style="max-width:100%;height:auto">
+  <title id="uix-pipe-t">Browser rendering pipeline and which stages each kind of HUD write triggers</title>
+  <rect x="0" y="0" width="760" height="210" fill="#0b1020" rx="10"/>
+  <g font-size="12" text-anchor="middle" font-weight="700">
+    <rect x="150" y="20" width="110" height="34" rx="6" fill="#3fc1ff" fill-opacity="0.25" stroke="#3fc1ff"/><text x="205" y="42" fill="#e6edf7">Style</text>
+    <rect x="290" y="20" width="110" height="34" rx="6" fill="#ff7448" fill-opacity="0.25" stroke="#ff7448"/><text x="345" y="42" fill="#e6edf7">Layout</text>
+    <rect x="430" y="20" width="110" height="34" rx="6" fill="#ffc457" fill-opacity="0.25" stroke="#ffc457"/><text x="485" y="42" fill="#e6edf7">Paint</text>
+    <rect x="570" y="20" width="110" height="34" rx="6" fill="#a6ff6e" fill-opacity="0.25" stroke="#a6ff6e"/><text x="625" y="42" fill="#e6edf7">Composite</text>
+  </g>
+  <g fill="#8b95b5"><path d="M262 37 l22 0" stroke="#8b95b5"/><path d="M402 37 l22 0" stroke="#8b95b5"/><path d="M542 37 l22 0" stroke="#8b95b5"/></g>
+  <g font-size="11.5" fill="#cdd6f4">
+    <text x="16" y="88">no change</text>
+    <text x="16" y="122">transform, opacity</text>
+    <text x="16" y="156">textContent</text>
+    <text x="16" y="190">width, innerHTML</text>
+  </g>
+  <!-- row 0: nothing -->
+  <text x="415" y="88" font-size="11" fill="#a6ff6e" text-anchor="middle">slot returns early: zero DOM work</text>
+  <!-- row 1 -->
+  <rect x="150" y="108" width="110" height="20" rx="4" fill="#3fc1ff" fill-opacity="0.55"/>
+  <rect x="570" y="108" width="110" height="20" rx="4" fill="#a6ff6e" fill-opacity="0.55"/>
+  <text x="415" y="122" font-size="11" fill="#8b95b5" text-anchor="middle">skips layout and paint</text>
+  <!-- row 2 -->
+  <rect x="150" y="142" width="110" height="20" rx="4" fill="#3fc1ff" fill-opacity="0.55"/>
+  <rect x="290" y="142" width="110" height="20" rx="4" fill="#ff7448" fill-opacity="0.3"/>
+  <rect x="430" y="142" width="110" height="20" rx="4" fill="#ffc457" fill-opacity="0.55"/>
+  <rect x="570" y="142" width="110" height="20" rx="4" fill="#a6ff6e" fill-opacity="0.55"/>
+  <text x="345" y="156" font-size="10" fill="#e6edf7" text-anchor="middle">small, local</text>
+  <!-- row 3 -->
+  <rect x="150" y="176" width="110" height="20" rx="4" fill="#3fc1ff" fill-opacity="0.55"/>
+  <rect x="290" y="176" width="110" height="20" rx="4" fill="#ff7448" fill-opacity="0.55"/>
+  <rect x="430" y="176" width="110" height="20" rx="4" fill="#ffc457" fill-opacity="0.55"/>
+  <rect x="570" y="176" width="110" height="20" rx="4" fill="#a6ff6e" fill-opacity="0.55"/>
+  <text x="720" y="190" font-size="10" fill="#ff7448" text-anchor="middle">avoid per frame</text>
+</svg>
+<figcaption>What each kind of write costs. A <code>transform</code> write still needs a style recalculation for that element, but on an element promoted to its own layer (the needle, power cover, knob rail and wind streaks are <code>will-change: transform</code>), the browser goes straight to compositing. Text changes cause a layout, but a small one: readouts use <code>.tabular</code> (<code>font-variant-numeric: tabular-nums</code>), so all digits have equal widths and the box rarely changes size. Rebuilding markup is reserved for rare moments.</figcaption>
+</figure>
+
+<h4 id="uix-diff-example">Worked example: the DOM writes of three frames</h4>
+
+<table class="data">
+  <thead><tr><th>Frame</th><th>What happened</th><th>DOM writes in <code>Dock.update()</code></th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>The player is idle at angle 45.0, power 50</td><td><strong>0</strong>. Every slot compares and returns.</td></tr>
+    <tr><td>2</td><td><kbd>ArrowLeft</kbd> pressed: <code>Input.pressStep</code> calls <code>adjustAngle(+1)</code></td><td><strong>2</strong>: angle text <code>46.0°</code>, needle <code>rotate(-46deg)</code></td></tr>
+    <tr><td>3</td><td><kbd>Shift</kbd>+<kbd>ArrowUp</kbd> pressed: <code>adjustPower(+0.1)</code></td><td><strong>3</strong>: power text <code>50.1</code>, cover <code>scaleX(0.499)</code>, knob <code>translateX(50.1%)</code>. <code>aria-valuenow</code> stays at <code>50</code>, so it is not written.</td></tr>
+  </tbody>
+</table>
+
+<h4 id="uix-hud-events">Event-driven animations</h4>
+
+<p>
+  Some visuals are not values but moments: a card shakes when its tank is hit, the score pops, the FIRE button recoils, the wind pill flashes.
+  These come from <code>Hud.handleEvent(e, state)</code>, a <code>switch (e.type)</code> that calls widget methods. The widgets do not animate
+  in JavaScript. They add a CSS class whose <code>@keyframes</code> animation plays on <code>transform</code>/<code>opacity</code>. The only trick is
+  restarting an animation that is already applied:
+</p>
+
+<pre><code class="language-ts">// src/ui/hud/dom.ts (verbatim)
+/** Restarts a CSS animation class (forces a style flush only on this element, only when triggered). */
+export function retrigger(node: HTMLElement, cls: string): void {
+  node.classList.remove(cls);
+  void node.offsetWidth;      // reading layout makes the browser apply the removal now
+  node.classList.add(cls);    // so this add is seen as a new animation, not a no-op
+}</code></pre>
+
+<p>
+  Without the <code>offsetWidth</code> read, the browser would merge "remove then add" into "no change" and the second hit in a row would not
+  shake. The read forces a synchronous style and layout flush, so it is only ever called from event handlers, never from per-frame code.
+</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant G as Game (sim/game.ts)
+  participant B as EventBus
+  participant M as main.ts onEvent
+  participant H as Hud.handleEvent
+  participant CT as PlayerCard (target)
+  participant CS as PlayerCard (scorer)
+  participant CSS as CSS engine
+  participant L as next frames: Hud.update
+  G-&gt;&gt;G: applies the blast and adds the points to the scorer t.score
+  G-&gt;&gt;B: emit damage, amount 40, scorer 1, target 0
+  B-&gt;&gt;M: handler(e), synchronous
+  M-&gt;&gt;H: after renderer and audio handlers
+  H-&gt;&gt;CT: hit(heavy = amount &gt;= 25)
+  CT-&gt;&gt;CSS: retrigger(root, is-hit-heavy)
+  Note over CSS: cc-shake-heavy 520 ms on transform
+  H-&gt;&gt;CS: scored(40)
+  alt last chip younger than CHIP_MERGE 0.7 s
+    CS-&gt;&gt;CS: add to chip value, reset its age, retrigger is-bump
+  else
+    CS-&gt;&gt;CSS: new span.cc-plus with text +40
+  end
+  CS-&gt;&gt;CSS: retrigger(scoreEl, is-pop-big)
+  loop every frame until the count lands
+    L-&gt;&gt;CS: update(state, dt): tween shown toward t.score
+    L-&gt;&gt;L: setLead() from both shownScore values
+  end
+  Note over L: chips are removed after CHIP_LIFE 1.5 s
+</pre>
+<figcaption>A <code>damage</code> event (fields <code>target</code>, <code>scorer</code>, <code>amount</code>, <code>absorbed</code>...). The event triggers the moment-like effects: shake, chip, pop. The <em>number</em> on the card is not set by the event at all. It is pulled from <code>t.score</code> by <code>PlayerCard.update()</code> on later frames and tweened, so the crown (<code>setLead</code>) follows the number the player can see, never the true score that is still counting up.</figcaption>
+</figure>
+
+<p>The count-up is a cubic ease-out whose duration depends on the size of the jump (<code>src/ui/hud/playerCard.ts</code>):</p>
+
+<div class="formula">dur = min(COUNT_MAX, COUNT_MIN + |target &minus; from| &middot; 0.0025) with COUNT_MIN = 0.32 s, COUNT_MAX = 0.62 s<br/>
+k = min(1, t / dur) &nbsp;&nbsp; shown = from + (target &minus; from) &middot; (1 &minus; (1 &minus; k)<sup>3</sup>) &nbsp;&nbsp; displayed = floor(shown)</div>
+
+<p>
+  <strong>Worked example.</strong> A card shows 100 and the player scores 40. Then dur = min(0.62, 0.32 + 40 &times; 0.0025) = 0.42 s.
+  At t = 0.105 s, k = 0.25 and the card shows floor(100 + 40 &times; 0.578) = 123. At t = 0.21 s, k = 0.5, shown = 135.0, and it displays 135.
+  At t = 0.42 s it lands on 140. If the next <code>turnStart</code> arrives first, <code>hurry()</code> shortens the remaining tween to at most
+  <code>COUNT_HURRY</code> = 0.12 s.
+</p>
+
+<figure>
+<svg viewBox="0 0 760 230" role="img" aria-labelledby="uix-count-t" style="max-width:100%;height:auto">
+  <title id="uix-count-t">Plot of the score count-up from 100 to 140 over 0.42 seconds, cubic ease-out compared with linear</title>
+  <rect x="0" y="0" width="760" height="230" fill="#0b1020" rx="10"/>
+  <g stroke="#2a3150">
+    <line x1="60" y1="40" x2="700" y2="40"/><line x1="60" y1="75" x2="700" y2="75"/><line x1="60" y1="110" x2="700" y2="110"/><line x1="60" y1="145" x2="700" y2="145"/>
+  </g>
+  <line x1="60" y1="180" x2="700" y2="180" stroke="#5b6585"/>
+  <line x1="60" y1="30" x2="60" y2="180" stroke="#5b6585"/>
+  <g font-size="10.5" fill="#8b95b5" text-anchor="end">
+    <text x="54" y="44">140</text><text x="54" y="79">130</text><text x="54" y="114">120</text><text x="54" y="149">110</text><text x="54" y="184">100</text>
+  </g>
+  <g font-size="10.5" fill="#8b95b5" text-anchor="middle">
+    <text x="60" y="198">0</text><text x="188" y="198">0.1</text><text x="316" y="198">0.2</text><text x="444" y="198">0.3</text><text x="572" y="198">0.4</text><text x="700" y="198">0.5 s</text>
+  </g>
+  <line x1="597.6" y1="30" x2="597.6" y2="180" stroke="#ffc457" stroke-dasharray="4 4"/>
+  <text x="604" y="172" font-size="10.5" fill="#ffc457">dur = 0.42 s</text>
+  <polyline fill="none" stroke="#8b95b5" stroke-width="1.5" stroke-dasharray="5 4" points="60.0,180.0 597.6,40.0 700.0,40.0"/>
+  <polyline fill="none" stroke="#3fc1ff" stroke-width="2.5" points="60.0,180.0 72.8,170.2 85.6,160.9 98.4,152.1 111.2,143.7 124.0,135.7 136.8,128.2 149.6,121.0 162.4,114.3 175.2,107.9 188.0,101.9 200.8,96.3 213.6,91.0 226.4,86.1 239.2,81.5 252.0,77.2 264.8,73.2 277.6,69.5 290.4,66.1 303.2,63.0 316.0,60.1 328.8,57.5 341.6,55.1 354.4,53.0 367.2,51.0 380.0,49.3 392.8,47.7 405.6,46.4 418.4,45.2 431.2,44.2 444.0,43.3 456.8,42.5 469.6,41.9 482.4,41.4 495.2,41.0 508.0,40.6 520.8,40.4 533.6,40.2 546.4,40.1 559.2,40.1 572.0,40.0 597.6,40.0 700.0,40.0"/>
+  <circle cx="194.4" cy="99.1" r="4" fill="#ffc457"/><text x="200" y="118" font-size="10.5" fill="#e6edf7">t 0.105 s: 123</text>
+  <circle cx="328.8" cy="57.5" r="4" fill="#ffc457"/><text x="336" y="76" font-size="10.5" fill="#e6edf7">t 0.21 s: 135</text>
+  <g font-size="11" fill="#cdd6f4">
+    <line x1="470" y1="120" x2="494" y2="120" stroke="#3fc1ff" stroke-width="2.5"/><text x="500" y="124">PlayerCard ease-out cubic</text>
+    <line x1="470" y1="140" x2="494" y2="140" stroke="#8b95b5" stroke-dasharray="5 4"/><text x="500" y="144">linear, for comparison</text>
+  </g>
+  <text x="380" y="220" font-size="10.5" fill="#8b95b5" text-anchor="middle">Most of the change happens early, so the number "lands" and then settles: 87.5 % of the points show at half the duration.</text>
+</svg>
+<figcaption>The score count-up for a 40-point hit. Points are computed from the formula above. It advances on <code>worldDt</code>, so it freezes while the game is paused.</figcaption>
+</figure>
+
+<!-- ============================================================================== -->
+<h3 id="uix-menus">4. Menus internals</h3>
+
+<h4 id="uix-screens">Screen objects and the context they receive</h4>
+
+<p>
+  Each menu screen is a class in <code>src/ui/menus/</code> that implements the small <code>Screen</code> interface from <code>menus/dom.ts</code>
+  (<code>id</code>, <code>el</code>, <code>enter(state)</code>, optional <code>leave</code>/<code>update</code>/<code>back</code>, and <code>initialFocus()</code>). A screen never imports
+  <code>Menus</code> or <code>main.ts</code>. It gets a <code>ScreenCtx</code> object instead, which is a narrow set of services handed to it in the constructor.
+  This is dependency inversion: screens can only do what the context allows.
+</p>
+
+<pre><code class="language-ts">// src/ui/menus.ts, Menus.mount() (verbatim, abridged)
+const ctx: ScreenCtx = {
+  actions: this.actions,                                  // UiActions from main.ts
+  sound: s =&gt; this.sound(s),
+  push: s =&gt; this.push(s),                                // open on top (Settings, Help)
+  go: (s, st) =&gt; this.show(s, st ?? this.lastState ?? undefined),  // replace the stack
+  back: () =&gt; { this.back(); },
+  hideAll: () =&gt; this.show('none'),
+  state: () =&gt; this.lastState,
+  current: () =&gt; this.current(),
+};
+const main = new MainScreen(ctx);
+const setup = new SetupScreen(ctx);
+main.onMode = (m, g) =&gt; setup.setMode(m, g);             // the only screen-to-screen link
+this.matchOver = new MatchOverScreen(ctx);
+const list: Screen[] = [main, setup, new PauseScreen(ctx), new SettingsScreen(ctx), new HelpScreen(ctx), this.matchOver];
+for (const s of list) {
+  s.el.hidden = true;                                     // all six are built once, then hidden
+  this.screens.set(s.id, s);
+  layer.append(s.el);
+}</code></pre>
+
+<p>
+  Building every screen up front costs a little at boot, but navigating never creates DOM except where content really changes. The results
+  screen rebuilds its body in <code>enter(state)</code>, and Setup creates biome thumbnails through <code>actions.thumbnail(id, w, h)</code>.
+  Focus targets also survive navigation, which the "return focus on back" feature relies on.
+</p>
+
+<h4 id="uix-shell-states">The app shell's state machine</h4>
+
+<p>
+  The menu stack is only half the picture. <code>main.ts</code> keeps its own <code>mode: AppMode</code> (<code>'boot' | 'menu' | 'match'</code>), plus
+  <code>game.state.paused</code> and a <code>pendingScreen</code> countdown. Together they decide what is on screen and whether <code>Input</code> may reach the game.
+</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Boot
+  Boot --&gt; Menu : startAttract() and show(main)
+  Boot --&gt; Match : URL play=cpu or play=duel
+  state Menu {
+    state "Main" as MainScr
+    state "Setup" as SetupScr
+    state "Settings or Help" as Overlay1
+    [*] --&gt; MainScr
+    MainScr --&gt; SetupScr : go(setup)
+    SetupScr --&gt; MainScr : back
+    MainScr --&gt; Overlay1 : push(settings or help)
+    Overlay1 --&gt; MainScr : back
+  }
+  note right of Menu
+    mode = menu: a CPU vs CPU attract game runs behind,
+    HUD hidden, audio ducked, Input blocked
+  end note
+  Menu --&gt; Match : Start Battle, actions.startMatch(config)
+  state Match {
+    state "Settings or Help" as Overlay2
+    [*] --&gt; Playing
+    Playing --&gt; Paused : Esc, P, pause button, tab hidden
+    Paused --&gt; Playing : Resume or Esc, actions.resume()
+    Paused --&gt; Overlay2 : push(settings or help)
+    Overlay2 --&gt; Paused : back
+    Playing --&gt; Beat : matchOver event, pendingScreen 1.4 s
+    Beat --&gt; Results : countdown reaches 0, show(matchOver)
+    Results --&gt; Playing : Rematch, new seed
+  }
+  Match --&gt; Menu : Quit (confirmed) or Main Menu, quitToMenu()
+</pre>
+<figcaption>Shell-level states (<code>src/main.ts</code>). Inside <code>Match</code>, <code>Paused</code> means <code>game.setPaused(true)</code> plus <code>menus.show('pause')</code>. <code>Beat</code> is the 1.4 s real-time pause (<code>MATCH_SCREEN_DELAY</code>) while the camera pushes in on the winner (<code>WINNER_FOCUS_ZOOM</code> = 1.28). <code>Input</code> is blocked by <code>isBlocked()</code> whenever <code>mode !== 'match'</code>, a menu is showing or the game is paused.</figcaption>
+</figure>
+
+<h4 id="uix-screen-lifecycle">One screen's DOM lifecycle</h4>
+
+<p>
+  <code>Menus.activate(next, dir)</code> is the single function that switches screens. It is worth reading slowly, because it handles the hard cases:
+  interrupting an exit that is still running, remembering focus, and restarting the entrance animation.
+</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Hidden : mount(), el.hidden = true
+  Hidden --&gt; Entering : activate(this), enter(state), hidden = false
+  Entering --&gt; Shown : CSS mn-in finishes (640 ms per item, staggered)
+  Shown --&gt; Leaving : activate(other), leave(), class is-out, aria-hidden
+  Entering --&gt; Leaving : activate(other) mid-entrance
+  Leaving --&gt; Hidden : setTimeout EXIT_MS = 280 ms and still not active
+  Leaving --&gt; Entering : re-activated within 280 ms, clearTimeout(exit timer)
+  note right of Entering
+    void el.offsetWidth, then class is-in
+    restarts the staggered entrance
+  end note
+</pre>
+<figcaption>Lifecycle of one <code>.mn-screen</code>. The <code>exitTimers</code> map is what makes rapid back-and-forth safe: if the player opens Settings and presses Esc within 280 ms, the pending "hide" timer of the screen being re-entered is cancelled, so it does not disappear right after coming back.</figcaption>
+</figure>
+
+<h4 id="uix-transitions">Transitions and staggered entrances</h4>
+
+<p>
+  <code>activate()</code> writes the direction of travel to <code>data-dir</code> on both screens (<code>forward</code> for push, <code>back</code> for back,
+  <code>replace</code> for show/go/hideAll), and CSS picks the keyframes. Forward exits shrink, lift and blur slightly (the new screen comes "on top").
+  Back exits grow and drop (the screen "falls away" toward the viewer). Entering items rise into place with a spring curve.
+</p>
+
+<table class="data">
+  <thead><tr><th>Element and direction</th><th>Keyframes (<code>menus.css</code>)</th><th>Motion</th><th>Duration and easing</th></tr></thead>
+  <tbody>
+    <tr><td>Entering <code>.st</code> item, forward or replace</td><td><code>mn-in</code></td><td>from <code>opacity 0; translateY(1.1rem) scale(0.965)</code></td><td>640 ms, <code>--ease-spring</code></td></tr>
+    <tr><td>Entering <code>.st</code> item, back</td><td><code>mn-in-back</code></td><td>from <code>opacity 0; translateY(-0.8rem) scale(1.02)</code></td><td>640 ms, <code>--ease-spring</code></td></tr>
+    <tr><td>Leaving screen, replace</td><td><code>mn-out</code></td><td>to <code>opacity 0; scale(0.985)</code></td><td><code>--t-med</code> 260 ms, <code>--ease-in-out</code></td></tr>
+    <tr><td>Leaving screen, forward</td><td><code>mn-out-fwd</code></td><td>to <code>scale(0.96) translateY(-0.5rem)</code>, <code>blur(2px)</code></td><td>260 ms</td></tr>
+    <tr><td>Leaving screen, back</td><td><code>mn-out-back</code></td><td>to <code>scale(1.03) translateY(0.5rem)</code></td><td>260 ms</td></tr>
+  </tbody>
+</table>
+
+<p>
+  The JavaScript side of the stagger is a single loop in <code>menus/dom.ts</code>. <code>stagger(root)</code> gives every <code>.st</code> element a
+  <code>--i</code> custom property equal to its document-order index. CSS turns that index into a delay, capped so dense screens finish quickly:
+</p>
+
+<pre><code class="language-css">/* src/ui/menus.css (final rule, later in the file than the 34 ms version it overrides) */
+.mn-screen.is-in .st,
+.mn-page.is-anim .st { animation-delay: min(calc(var(--i, 0) * 30ms + 40ms), 460ms); }</code></pre>
+
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-labelledby="uix-stagger-t" style="max-width:100%;height:auto">
+  <title id="uix-stagger-t">Timeline of staggered entrances: each item starts 30 ms after the previous one, capped at 460 ms</title>
+  <rect x="0" y="0" width="760" height="250" fill="#0b1020" rx="10"/>
+  <line x1="90" y1="214" x2="740" y2="214" stroke="#5b6585"/>
+  <g font-size="10.5" fill="#8b95b5" text-anchor="middle">
+    <text x="90" y="230">0</text><text x="190" y="230">200</text><text x="290" y="230">400</text><text x="390" y="230">600</text><text x="490" y="230">800</text><text x="590" y="230">1000</text><text x="690" y="230">1200 ms</text>
+  </g>
+  <line x1="320" y1="20" x2="320" y2="214" stroke="#ffc457" stroke-dasharray="4 4"/>
+  <text x="326" y="30" font-size="10.5" fill="#ffc457">cap 460 ms</text>
+  <g font-size="10.5" fill="#cdd6f4" text-anchor="end">
+    <text x="84" y="47">--i 0</text><text x="84" y="67">--i 1</text><text x="84" y="87">--i 2</text><text x="84" y="107">--i 3</text><text x="84" y="127">--i 5</text><text x="84" y="147">--i 10</text><text x="84" y="167">--i 14</text><text x="84" y="187">--i 20</text>
+  </g>
+  <!-- bars: x = 90 + delay/2, width = 640/2 = 320 -->
+  <g fill="#3fc1ff" fill-opacity="0.55">
+    <rect x="110" y="37" width="320" height="13" rx="3"/>
+    <rect x="125" y="57" width="320" height="13" rx="3"/>
+    <rect x="140" y="77" width="320" height="13" rx="3"/>
+    <rect x="155" y="97" width="320" height="13" rx="3"/>
+    <rect x="185" y="117" width="320" height="13" rx="3"/>
+    <rect x="260" y="137" width="320" height="13" rx="3"/>
+    <rect x="320" y="157" width="320" height="13" rx="3" fill="#ffc457"/>
+    <rect x="320" y="177" width="320" height="13" rx="3" fill="#ffc457"/>
+  </g>
+  <g font-size="10" fill="#0b1020" font-weight="700">
+    <text x="116" y="47">40 ms</text><text x="131" y="67">70</text><text x="146" y="87">100</text><text x="161" y="107">130</text><text x="191" y="127">190</text><text x="266" y="147">340</text><text x="326" y="167">460 (cap reached: 14 &#215; 30 + 40)</text><text x="326" y="187">460 (would be 640)</text>
+  </g>
+  <text x="650" y="200" font-size="10.5" fill="#cdd6f4" text-anchor="end">each bar is one 640 ms mn-in animation</text>
+</svg>
+<figcaption>Staggered entrance on a 0.5 px-per-ms scale. Item <em>i</em> starts at 30&middot;i + 40 ms, so the eye reads the screen top to bottom. From index 14 on, every item starts at 460 ms, which bounds the whole entrance of even the densest screen (Setup, the arsenal page of Help) to about 460 + 640 = 1100 ms.</figcaption>
+</figure>
+
+<h4 id="uix-focus">The keyboard focus model</h4>
+
+<p>Every menu can be driven with the keyboard alone: Tab, the arrow keys, Enter/Space and Esc. Four mechanisms make that work:</p>
+
+<table class="data">
+  <thead><tr><th>Mechanism</th><th>Code</th><th>Behaviour</th></tr></thead>
+  <tbody>
+    <tr><td>Initial focus</td><td><code>Screen.initialFocus()</code>, applied in a <code>requestAnimationFrame</code> after <code>activate()</code></td><td>Main: "Play vs CPU". Setup: "Start Battle". Pause: "Resume". Settings: the master volume slider. Help: the first tab. Results: "Rematch".</td></tr>
+    <tr><td>Return focus on back</td><td><code>lastFocus: Map&lt;Screen, HTMLElement&gt;</code></td><td>When a screen leaves, the focused element inside it is remembered. Coming back with <code>dir === 'back'</code> restores it if it is still connected and visible (<code>getClientRects().length</code>). Esc from Settings lands on the Settings button that opened it.</td></tr>
+    <tr><td>Tab trap</td><td><code>trapTab(e, scr)</code></td><td>Tab on the last focusable wraps to the first; Shift+Tab on the first wraps to the last. Focus never escapes into the hidden HUD behind the menu.</td></tr>
+    <tr><td>Spatial arrows</td><td><code>moveFocus(scr, dir)</code></td><td>Arrow keys move to the geometrically nearest control in that direction (below). Left/Right are left alone inside text inputs and range sliders.</td></tr>
+  </tbody>
+</table>
+
+<p>
+  <code>focusables(scr)</code> queries <code>button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])</code> and drops anything
+  without client rects, inside <code>[hidden]</code>, or on the wrong side of the pause screen's inline Quit confirmation. Spatial navigation then scores every candidate:
+</p>
+
+<div class="formula">For ArrowDown: skip if centre<sub>b</sub>.y &le; centre<sub>a</sub>.y or the vertical overlap &gt; 50 % of the shorter height (same row)<br/>
+primary = b.top &minus; a.bottom &nbsp;&nbsp; cross = max(0, horizontal gap) + 0.25 &middot; |centre<sub>b</sub>.x &minus; centre<sub>a</sub>.x|<br/>
+score = max(0, primary) + 2.2 &middot; cross &nbsp;&nbsp; &rarr; focus the lowest score</div>
+
+<p>
+  <strong>Worked example.</strong> Focus is on a 200&times;48 px button A at x 100..300, y 100..148. Candidate B sits directly below at x 100..300,
+  y 170..218: primary = 170 &minus; 148 = 22, cross = 0 + 0.25 &times; 0 = 0, score = 22. Candidate C is below and to the right at x 340..540, y 160..208:
+  primary = 12, horizontal gap = 40, centre offset = 240, cross = 40 + 60 = 100, score = 12 + 220 = 232. B wins although C is vertically closer,
+  because the 2.2 weight on misalignment keeps ArrowDown going "straight down" the way players expect.
+</p>
+
+<h4 id="uix-esc">Back and Esc: who handles the key?</h4>
+
+<p>
+  Esc is the most contested key in the app: the menus, the weapon picker, the rotate hint and the battlefield all want it. The conflict is
+  resolved purely by <strong>DOM event propagation order</strong>. A <code>keydown</code> travels from <code>window</code> down to the focused element
+  (capture phase) and back up to <code>window</code> (bubble phase). <code>Menus</code> listens on <code>window</code> in the <em>capture</em> phase
+  (<code>addEventListener('keydown', this.onKey, true)</code>), so it hears every key first. <code>Input</code> listens on <code>window</code> in the
+  <em>bubble</em> phase, so it hears a key last, and only if nobody stopped it.
+</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  K(["keydown Escape"]) --&gt; CAP["1. capture phase on window:&lt;br/&gt;Menus.onKey"]
+  CAP --&gt; Q1{"menu screen&lt;br/&gt;showing?"}
+  Q1 -- yes --&gt; Q2{"typing in a&lt;br/&gt;text input?"}
+  Q2 -- yes --&gt; BLUR["blur the input"]
+  Q2 -- no --&gt; BACK["Menus.back()&lt;br/&gt;(next diagram)"]
+  Q1 -- no --&gt; Q3{"2. target phase:&lt;br/&gt;focus in picker or&lt;br/&gt;rotate hint?"}
+  Q3 -- yes --&gt; WSTOP["picker: onClose()&lt;br/&gt;rotate hint: hide()"]
+  Q3 -- no --&gt; BUB["3. bubble phase on window:&lt;br/&gt;Input.onKeyDown,&lt;br/&gt;releaseAll(), onPause()"]
+  BUB --&gt; Q4{"main.ts&lt;br/&gt;onPause"}
+  Q4 -- "picker open" --&gt; CLOSE["toggleWeaponPicker(false)"]
+  Q4 -- "menu showing" --&gt; BACK
+  Q4 -- otherwise --&gt; PAUSE["pause(): setPaused(true),&lt;br/&gt;duck audio, show(pause)"]
+</pre>
+<figcaption>Who gets Esc (<code>src/ui/menus.ts</code>, <code>src/ui/hud/picker.ts</code>, <code>src/ui/hud/rotateHint.ts</code>, <code>src/ui/input.ts</code>, <code>src/main.ts</code>). Every handler that consumes the key calls <code>stopPropagation()</code>. When <code>Menus</code> does that in its capture listener on <code>window</code>, the event never travels down to the target, so <code>Input</code> never sees an Esc that a menu used.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  BACK(["Menus.back()"]) --&gt; G{"Esc already handled&lt;br/&gt;less than 120 ms ago?"}
+  G -- yes --&gt; T["return true"]
+  G -- no --&gt; B1{"top screen's&lt;br/&gt;own back()"}
+  B1 -- "Pause, confirm open" --&gt; B1a["close the Quit confirm"]
+  B1 -- "Pause" --&gt; B1b["hideAll(), actions.resume()"]
+  B1 -- "MatchOver" --&gt; B1c["swallow: returns true"]
+  B1 -- "not handled" --&gt; B2{"stack&lt;br/&gt;depth &gt; 1?"}
+  B2 -- yes --&gt; POP["pop, activate(previous, back)"]
+  B2 -- no --&gt; B3{"top is setup,&lt;br/&gt;settings or help?"}
+  B3 -- yes --&gt; FALL["stack = [pause] in a real match,&lt;br/&gt;else [main], setup always to main"]
+  B3 -- "no: main" --&gt; NOP["return false"]
+</pre>
+<figcaption>The decision inside <code>Menus.back()</code>. A screen gets the first chance through its optional <code>back()</code>; then the stack is popped; then the three "sub-screens" fall back to a sensible parent. The <code>keyBackAt</code> guard ignores a <code>back()</code> call arriving within 120 ms of an Esc the menus already handled, in case the shell forwards the same key.</figcaption>
+</figure>
+
+<div class="callout note">
+  <p><strong><kbd>P</kbd> mirrors Esc.</strong> In <code>Input</code>, <kbd>P</kbd> takes the same pause path as Esc, except that it is ignored while typing or while input is blocked. In <code>Menus.onKey</code>, <kbd>P</kbd> on the pause screen calls <code>back()</code>, which resumes. So <kbd>P</kbd> toggles pause from both sides.</p>
+</div>
+
+<!-- ============================================================================== -->
+<h3 id="uix-input">5. The input pipeline</h3>
+
+<p>
+  <code>Input</code> (<code>src/ui/input.ts</code>) handles input on the battlefield itself. HUD widgets have their own listeners for their own buttons.
+  <code>Input.attach(stageEl)</code> registers keyboard listeners on <code>window</code>, and pointer, wheel and touch listeners on <code>#stage</code>.
+  It also sets <code>touch-action: none</code> so the browser does not turn a drag into scrolling or pinch-zoom.
+</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph DOMEV["DOM events"]
+    KD["keydown / keyup&lt;br/&gt;on window, bubble"]
+    PD["pointerdown / move / up / cancel,&lt;br/&gt;lostpointercapture on #stage"]
+    WH["wheel on #stage&lt;br/&gt;passive: false"]
+    TC["touchstart, touchmove, gesturestart,&lt;br/&gt;dblclick, contextmenu on #stage"]
+    BL["window blur,&lt;br/&gt;visibilitychange"]
+  end
+  subgraph INP["Input (src/ui/input.ts)"]
+    GATE{"gates"}
+    KEYS[("keys Set&lt;br/&gt;angle, power axes")]
+    PRESS["pressStep: one step now"]
+    UPD["update(dt): stepAxis x2,&lt;br/&gt;drive intent"]
+    AIM["aimAt(clientX, clientY)"]
+    WHL["onWheel"]
+    PREV["prevent(): preventDefault"]
+    REL["releaseAll()"]
+  end
+  subgraph API["GameApi (src/sim/game.ts)"]
+    ADJ["adjustAngle, adjustPower"]
+    SET["setAngle, setPower"]
+    MOV["setMove"]
+    CYC["cycleWeapon"]
+    FIRE["fire"]
+  end
+  SH["InputDeps in main.ts:&lt;br/&gt;onPause, onToggleWeapons"]
+  KD --&gt; GATE
+  PD --&gt; GATE
+  WH --&gt; GATE
+  TC --&gt; PREV
+  BL --&gt; REL
+  GATE -- "arrows" --&gt; KEYS
+  KEYS --&gt; PRESS
+  PRESS --&gt; ADJ
+  KEYS --&gt; UPD
+  UPD --&gt; ADJ
+  UPD --&gt; MOV
+  GATE -- "Q / E" --&gt; CYC
+  GATE -- "Space / Enter" --&gt; FIRE
+  GATE -- "Esc / P, Tab / W" --&gt; SH
+  GATE -- "primary pointer" --&gt; AIM
+  AIM --&gt; SET
+  GATE -- wheel --&gt; WHL
+  WHL --&gt; CYC
+  WHL -- "Shift" --&gt; ADJ
+</pre>
+<figcaption>From DOM event to game command. Discrete actions (fire, weapon cycling, pause) are executed inside the event handler. Continuous ones (held arrows, held A/D) are recorded as <em>state</em> in the <code>keys</code> set and converted to commands in <code>update(dt)</code> every frame, which makes the repeat rate independent of the OS key-repeat setting and of the frame rate.</figcaption>
+</figure>
+
+<h4 id="uix-bindings">Bindings</h4>
+
+<table class="data">
+  <thead><tr><th>Input</th><th>Handler</th><th>Command</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><kbd>&larr;</kbd> / <kbd>&rarr;</kbd></td><td><code>onKeyDown</code>, <code>stepAxis</code></td><td><code>adjustAngle(&plusmn;step)</code></td><td><kbd>&larr;</kbd> increases the angle (barrel swings left toward 180&deg;). If both are held, the last pressed wins.</td></tr>
+    <tr><td><kbd>&uarr;</kbd> / <kbd>&darr;</kbd></td><td>same</td><td><code>adjustPower(&plusmn;step)</code></td><td>step = 1, or 0.1 with <kbd>Shift</kbd> (fine mode)</td></tr>
+    <tr><td><kbd>A</kbd> / <kbd>D</kbd></td><td><code>update</code></td><td><code>setMove(-1 | 0 | 1)</code></td><td>Sent only when the intent changes (<code>moveSent</code>). Driving consumes fuel.</td></tr>
+    <tr><td><kbd>Q</kbd> / <kbd>E</kbd></td><td><code>onKeyDown</code></td><td><code>cycleWeapon(-1 | 1)</code></td><td>Plays <code>'select'</code>. Key repeat is ignored.</td></tr>
+    <tr><td><kbd>Space</kbd>, <kbd>Enter</kbd>, <kbd>NumpadEnter</kbd></td><td><code>onKeyDown</code></td><td><code>setMove(0)</code>, then <code>fire()</code></td><td>Skipped when focus is on a button, <code>[role=button]</code> or <code>[role=option]</code>, so that the focused control activates instead. <code>'error'</code> sound if refused.</td></tr>
+    <tr><td><kbd>Tab</kbd> / <kbd>W</kbd></td><td><code>onKeyDown</code></td><td><code>deps.onToggleWeapons()</code></td><td>Tab opens the picker only while nothing is focused. With a focused control, or with Shift, Tab moves focus normally.</td></tr>
+    <tr><td><kbd>Esc</kbd> / <kbd>P</kbd></td><td><code>onKeyDown</code></td><td><code>deps.onPause()</code></td><td>See the Esc routing diagram above.</td></tr>
+    <tr><td>Drag on the battlefield</td><td><code>onPointerDown</code> / <code>onPointerMove</code></td><td><code>setAngle</code>, <code>setPower</code></td><td>Primary pointer, left button for a mouse. Pointer capture keeps the drag going off-canvas. <strong>Releasing never fires.</strong></td></tr>
+    <tr><td>Wheel</td><td><code>onWheel</code></td><td><code>cycleWeapon(&plusmn;1)</code></td><td>At most one weapon per <code>WHEEL_CYCLE_INTERVAL</code> = 0.14 s, so a trackpad fling does not spin through the arsenal</td></tr>
+    <tr><td><kbd>Shift</kbd> + wheel</td><td><code>onWheel</code></td><td><code>adjustPower(delta)</code></td><td>One 100 px notch = <code>WHEEL_POWER_STEP</code> = 2 power, clamped to &plusmn;10 per event</td></tr>
+  </tbody>
+</table>
+
+<h4 id="uix-gates">Blocking rules: three gates in a row</h4>
+
+<p>An input reaches the game only if it passes three independent checks. Each layer would be enough alone in the common case, and together they cover the edge cases:</p>
+
+<ol>
+  <li><strong>Shell gate</strong>: <code>deps.isBlocked()</code> = <code>mode !== 'match' || menus.current() !== 'none' || game.state.paused</code>. No battlefield input while a menu, the attract demo or a pause is up.</li>
+  <li><strong>Input gate</strong>: <code>isTextTarget(e.target)</code> (typing in a name field), modifier keys (Ctrl, Meta and Alt combinations are left to the browser), <code>e.defaultPrevented</code> (a HUD widget already consumed the key), and <code>game.canControl()</code> before stepping.</li>
+  <li><strong>Game gate</strong>: every <code>GameApi</code> command re-checks <code>canControl()</code> and clamps its value. Even a buggy caller cannot aim during a CPU turn or fire twice.</li>
+</ol>
+
+<p>
+  When control is lost in the middle of a hold (the shot was fired, a menu opened, the turn passed), <code>update()</code> sees
+  <code>!control</code>, resets <code>held</code>/<code>acc</code> on both axes and forgets the drive intent. It also sends <code>setMove(0)</code> when the game would still accept commands, which is the case when only a menu blocks input. When the game itself took control away, <code>Game</code> has already cleared its <code>moveIntent</code>: <code>setPaused(true)</code> and <code>fireActive()</code> both do that. A window <code>blur</code> or a hidden tab
+  calls <code>releaseAll()</code>, because the browser will never deliver the <code>keyup</code> for a key released while the window was in the background.
+</p>
+
+<h4 id="uix-repeat">Hold-to-repeat with acceleration</h4>
+
+<p>
+  Holding an arrow key must give a precise single step on a tap, and then speed up so that a 90&deg; sweep does not take forever.
+  <code>Input</code> does not use the operating system's key repeat (repeated <code>keydown</code>s with <code>e.repeat</code> are ignored). It integrates
+  its own rate every frame:
+</p>
+
+<div class="formula">on press: 1 step immediately (<code>pressStep</code>; sets held = 1e&minus;6 so <code>stepAxis</code> does not count a second "first" step)<br/>
+held &gt; REPEAT_DELAY (0.24 s): ramp = clamp((held &minus; 0.24) / RAMP_TIME, 0, 1), RAMP_TIME = 1.4 s<br/>
+rate = r0 + (r1 &minus; r0) &middot; ramp<sup>2</sup> &nbsp; with (r0, r1) = (9, 46) steps/s, or (7, 22) with Shift<br/>
+acc += rate &middot; dt; &nbsp; steps = floor(acc); &nbsp; acc &minus;= steps; &nbsp; command delta = dir &middot; steps &middot; (1 or 0.1)</div>
+
+<p>
+  The fractional accumulator <code>acc</code> is what makes it frame-rate independent. At 30 fps or 144 fps the same number of steps happens per
+  second; only how they are grouped per frame differs. The dock's &plusmn; buttons use the same pattern in <code>HoldRepeat</code>
+  (<code>hud/dom.ts</code>) with slightly different constants: a 0.3 s delay, then 10 + 34&middot;ramp<sup>2</sup> steps/s with the ramp reaching 1 after 1.3 s.
+  A key tick sound plays at most every <code>TICK_INTERVAL</code> = 0.065 s, so a fast ramp does not machine-gun the audio.
+</p>
+
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-labelledby="uix-rate-t" style="max-width:100%;height:auto">
+  <title id="uix-rate-t">Repeat rate over hold time for arrow keys and for dock buttons</title>
+  <rect x="0" y="0" width="760" height="250" fill="#0b1020" rx="10"/>
+  <g stroke="#2a3150"><line x1="70" y1="30" x2="710" y2="30"/><line x1="70" y1="62" x2="710" y2="62"/><line x1="70" y1="94" x2="710" y2="94"/><line x1="70" y1="126" x2="710" y2="126"/><line x1="70" y1="158" x2="710" y2="158"/></g>
+  <line x1="70" y1="190" x2="710" y2="190" stroke="#5b6585"/><line x1="70" y1="24" x2="70" y2="190" stroke="#5b6585"/>
+  <g font-size="10.5" fill="#8b95b5" text-anchor="end"><text x="64" y="34">50</text><text x="64" y="66">40</text><text x="64" y="98">30</text><text x="64" y="130">20</text><text x="64" y="162">10</text><text x="64" y="194">0</text></g>
+  <text x="20" y="110" font-size="10.5" fill="#8b95b5" transform="rotate(-90 20 110)" text-anchor="middle">steps per second</text>
+  <g font-size="10.5" fill="#8b95b5" text-anchor="middle"><text x="70" y="208">0</text><text x="176.7" y="208">0.5</text><text x="283.3" y="208">1.0</text><text x="390" y="208">1.5</text><text x="496.7" y="208">2.0</text><text x="603.3" y="208">2.5</text><text x="710" y="208">3.0 s held</text></g>
+  <polyline fill="none" stroke="#3fc1ff" stroke-width="2.5" points="70,190 121.2,190 121.2,161.2 131.9,161.0 142.5,160.6 153.2,159.8 163.9,158.8 174.5,157.4 185.2,155.8 195.9,153.8 206.5,151.5 217.2,149.0 227.9,146.1 238.5,142.9 249.2,139.5 259.9,135.7 270.5,131.6 281.2,127.2 291.9,122.5 302.5,117.6 313.2,112.3 323.9,106.7 334.5,100.8 345.2,94.6 355.9,88.1 366.5,81.3 377.2,74.2 387.9,66.8 398.5,59.1 409.2,51.1 419.9,42.8 710,42.8"/>
+  <polyline fill="none" stroke="#ffc457" stroke-width="2" stroke-dasharray="6 4" points="70,190 134.0,190 134.0,158.0 144.7,157.8 155.3,157.4 166.0,156.6 176.7,155.4 187.3,154.0 198.0,152.2 208.7,150.1 219.3,147.7 230.0,145.0 240.7,141.9 251.3,138.5 262.0,134.8 272.7,130.8 283.3,126.5 294.0,121.8 304.7,116.8 315.3,111.5 326.0,105.9 336.7,99.9 347.3,93.6 358.0,87.0 368.7,80.1 379.3,72.9 390.0,65.3 400.7,57.4 411.3,49.2 710,49.2"/>
+  <circle cx="70" cy="190" r="4" fill="#3fc1ff"/><text x="78" y="182" font-size="10" fill="#cdd6f4">1 step on press</text>
+  <g font-size="11" fill="#cdd6f4">
+    <line x1="440" y1="140" x2="464" y2="140" stroke="#3fc1ff" stroke-width="2.5"/><text x="470" y="144">arrow keys (Input): 0.24 s delay, 9 to 46 /s over 1.4 s</text>
+    <line x1="440" y1="160" x2="464" y2="160" stroke="#ffc457" stroke-width="2" stroke-dasharray="6 4"/><text x="470" y="164">dock buttons (HoldRepeat): 0.3 s, 10 to 44 /s over 1.3 s</text>
+  </g>
+  <text x="390" y="236" font-size="10.5" fill="#8b95b5" text-anchor="middle">Quadratic ramp: gentle at first (fine control), steep later (fast sweeps).</text>
+</svg>
+<figcaption>Repeat rate as a function of hold time, plotted from the constants in <code>src/ui/input.ts</code> and <code>src/ui/hud/dom.ts</code>.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Arrow held for</th><th>Angle change (normal)</th><th>Angle change (Shift, 0.1&deg; steps)</th><th>Dock &plusmn; button held</th></tr></thead>
+  <tbody>
+    <tr><td>tap</td><td>1&deg;</td><td>0.1&deg;</td><td>1 step</td></tr>
+    <tr><td>0.5 s</td><td>3&deg;</td><td>0.2&deg;</td><td>3 steps</td></tr>
+    <tr><td>1 s</td><td>10&deg;</td><td>0.7&deg;</td><td>10 steps</td></tr>
+    <tr><td>2 s</td><td>47&deg;</td><td>2.5&deg;</td><td>46 steps</td></tr>
+    <tr><td>3 s</td><td>93&deg; (<code>setAngle</code> still clamps the result to 0..180)</td><td>4.7&deg;</td><td>90 steps</td></tr>
+  </tbody>
+</table>
+<p class="muted">Values from stepping the formulas at a fixed 60 fps. Other frame rates give the same totals within one step.</p>
+
+<h4 id="uix-drag-aim">Drag-to-aim maths</h4>
+
+<p>
+  Dragging anywhere on the battlefield aims like a slingshot in reverse. The barrel points <em>toward</em> the pointer, and the distance from the
+  turret sets the power. This takes two coordinate conversions and a little trigonometry.
+</p>
+
+<p><strong>Step 1: client pixels to world units</strong> (<code>RendererCore.screenToWorld</code> in <code>src/render/core/rendererCore.ts</code>, then <code>Camera.deviceToWorld</code> in <code>src/render/camera.ts</code>):</p>
+
+<div class="formula">r = stage.getBoundingClientRect(); &nbsp; s<sub>x</sub> = cw / r.width; &nbsp; s<sub>y</sub> = ch / r.height &nbsp;&nbsp; (CSS px &rarr; device px)<br/>
+p<sub>x</sub> = (clientX &minus; r.left) &middot; s<sub>x</sub>; &nbsp; p<sub>y</sub> = (clientY &minus; r.top) &middot; s<sub>y</sub><br/>
+d<sub>x</sub> = p<sub>x</sub> &minus; cw/2; &nbsp; d<sub>y</sub> = p<sub>y</sub> &minus; ch/2 &nbsp;&nbsp; (relative to the screen centre)<br/>
+world.x = cx + (cos&theta;/s)&middot;d<sub>x</sub> + (sin&theta;/s)&middot;d<sub>y</sub>; &nbsp; world.y = cy &minus; (sin&theta;/s)&middot;d<sub>x</sub> + (cos&theta;/s)&middot;d<sub>y</sub></div>
+
+<p>
+  Here (cx, cy) is the camera centre in world units, s the camera scale in device pixels per world unit, and &theta; the camera roll (a small shake
+  rotation). This is the exact inverse of <code>worldToDevice</code>. Because the camera moves, zooms and shakes, the same screen point maps to a different
+  world point every frame, which is why <code>Input</code> asks the renderer on every pointer event instead of caching anything.
+</p>
+
+<p><strong>Step 2: world point to angle and power</strong> (<code>Input.aimAt</code>):</p>
+
+<pre><code class="language-ts">// src/ui/input.ts (verbatim; the first comment is added)
+const p = turretPivot(tank);                  // 27.3 units (21 * TANK_SCALE 1.3) above the ground contact point, along the tilted hull
+const w = this.deps.screenToWorld(clientX, clientY);
+const dx = w.x - p.x;
+const dy = p.y - w.y; // up is positive
+const d = Math.hypot(dx, dy);
+const beforeA = tank.angle, beforeP = tank.power;
+if (d &gt; DRAG_DEADZONE) {
+  let deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+  // Below the pivot: pin to the nearest horizontal so the barrel never flips through the ground.
+  if (deg &lt; 0) deg = deg &lt; -90 ? 180 : 0;
+  game.setAngle(Math.round(deg * 10) / 10);
+}
+game.setPower(Math.round(clamp((d / DRAG_FULL_POWER) * 100, 0, 100) * 10) / 10);</code></pre>
+
+<figure>
+<svg viewBox="0 0 760 330" role="img" aria-labelledby="uix-aim-t" style="max-width:100%;height:auto">
+  <title id="uix-aim-t">World-space geometry of drag-to-aim: pivot, pointer, angle, distance, dead zone and the pinned region below the pivot</title>
+  <defs>
+    <marker id="uixArrowAim" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ffc457"/></marker>
+  </defs>
+  <rect x="0" y="0" width="760" height="330" fill="#0b1020" rx="10"/>
+  <rect x="20" y="230" width="500" height="80" fill="#ff7448" fill-opacity="0.08"/>
+  <text x="30" y="300" font-size="10.5" fill="#ff7448">below the pivot: atan2 &lt; 0, so the angle is pinned to 0&#176; (right half) or 180&#176; (left half)</text>
+  <line x1="20" y1="230" x2="520" y2="230" stroke="#5b6585" stroke-dasharray="4 4"/>
+  <line x1="270" y1="20" x2="270" y2="310" stroke="#5b6585" stroke-dasharray="4 4"/>
+  <text x="508" y="224" font-size="10.5" fill="#8b95b5">+x</text>
+  <text x="276" y="30" font-size="10.5" fill="#8b95b5">dy &gt; 0 is up (world y grows downward)</text>
+  <circle cx="270" cy="230" r="14" fill="none" stroke="#c79bff" stroke-dasharray="2 2"/>
+  <text x="120" y="262" font-size="10" fill="#c79bff">dead zone 10 units: power only</text>
+  <rect x="244" y="236" width="52" height="16" rx="5" fill="#3fc1ff" fill-opacity="0.85"/>
+  <circle cx="270" cy="230" r="4" fill="#e6edf7"/><text x="214" y="222" font-size="11" fill="#e6edf7">P pivot</text>
+  <line x1="270" y1="230" x2="420" y2="80" stroke="#ffc457" stroke-width="2" marker-end="url(#uixArrowAim)"/>
+  <circle cx="420" cy="80" r="6" fill="#ffc457"/><text x="408" y="66" font-size="11" fill="#e6edf7" text-anchor="end">W: pointer in world space</text>
+  <line x1="270" y1="230" x2="420" y2="230" stroke="#3fc1ff" stroke-width="1.5"/><text x="330" y="246" font-size="11" fill="#3fc1ff">dx = 200</text>
+  <line x1="420" y1="230" x2="420" y2="80" stroke="#3fc1ff" stroke-width="1.5"/><text x="426" y="160" font-size="11" fill="#3fc1ff">dy = 200</text>
+  <path d="M 310 230 A 40 40 0 0 0 298.3 201.7" fill="none" stroke="#a6ff6e" stroke-width="2"/><text x="316" y="214" font-size="11" fill="#a6ff6e">45.0&#176;</text>
+  <text x="318" y="160" font-size="11" fill="#ffc457" transform="rotate(-45 318 160)">d = 282.8</text>
+  <path d="M 585 230 A 315 315 0 0 0 492.7 7.3" fill="none" stroke="#ff7448" stroke-dasharray="6 5"/>
+  <text x="596" y="160" font-size="10.5" fill="#ff7448">d = 420:</text><text x="596" y="174" font-size="10.5" fill="#ff7448">100 % power</text>
+  <g font-size="11.5" fill="#cdd6f4">
+    <text x="560" y="250">angle = atan2(200, 200) = 45.0&#176;</text>
+    <text x="560" y="270">power = 282.8 / 420 &#183; 100</text>
+    <text x="560" y="286">= 67.3</text>
+  </g>
+</svg>
+<figcaption>Drag-to-aim in world space, drawn at 0.75 scale. The vector from the turret pivot to the pointer gives the angle (<code>atan2</code>, with y flipped so that up is positive), and its length gives the power (<code>DRAG_FULL_POWER</code> = 420 world units for 100 %). Inside the 10-unit dead zone (<code>DRAG_DEADZONE</code>) only power changes, so tiny movements near the pivot cannot spin the barrel.</figcaption>
+</figure>
+
+<p><strong>Worked examples.</strong></p>
+<ol>
+  <li>Pointer 200 units right of and 200 units above the pivot: <code>dx</code> = 200, <code>dy</code> = 200, <code>d</code> = &radic;80000 = 282.84.
+  The angle is atan2(200, 200) = 45&deg;, so <code>setAngle(45)</code>. Power is 282.84 / 420 &times; 100 = 67.34, rounded to one decimal: <code>setPower(67.3)</code>.</li>
+  <li>Pointer 150 units left of and 30 units <em>below</em> the pivot: atan2(&minus;30, &minus;150) = &minus;168.7&deg;. That is below &minus;90&deg;, so it is pinned to 180&deg;, a barrel flat to the left.
+  <code>d</code> = 152.97, so power is 36.4.</li>
+  <li>Pointer 600 units away in any direction: power = clamp(142.9, 0, 100) = 100.</li>
+  <li>The screen-to-world step on its own, assuming for illustration a 1600&times;900 CSS viewport at DPR 1, a camera centred on (960, 540) with scale 0.8333 and no roll: a click at
+  client (1000, 300) gives device (1000, 300), offset (200, &minus;150) from the centre, so world (960 + 200 / 0.8333, 540 &minus; 150 / 0.8333) = (1200, 360).</li>
+</ol>
+
+<div class="callout tip">
+  <p><strong>Pointer capture.</strong> <code>onPointerDown</code> calls <code>setPointerCapture(e.pointerId)</code> on <code>#stage</code>. From then on, every move and up event of that pointer
+  goes to the stage, even when the finger slides over the dock or off the window. The drag stays consistent, and <code>lostpointercapture</code> ends it cleanly.
+  Only the primary pointer aims (<code>e.isPrimary</code>), so a second finger cannot hijack the drag.</p>
+</div>
+
+<h4 id="uix-wheel">The wheel</h4>
+<p>
+  <code>onWheel</code> is registered with <code>{ passive: false }</code>, so it may call <code>preventDefault()</code> and stop the page from zooming or scrolling. It reads the dominant axis,
+  because many browsers report Shift+wheel as horizontal scroll. Without Shift, one notch cycles one weapon, and a 0.14 s cooldown stops trackpad bursts.
+  With Shift, <code>deltaMode</code> is first normalised to pixels (lines &times; 33, pages &times; 400). The power delta is then &minus;px / 100 &times; 2, clamped to &plusmn;10 and rounded to 0.1,
+  with a minimum magnitude of 0.1. A standard 100 px notch toward the user lowers the power by 2. Smooth trackpads give proportionally finer steps.
+</p>
+
+<h4 id="uix-hud-input">HUD controls: the same commands, different listeners</h4>
+<p>
+  The dock does not go through <code>Input</code>. Its buttons call <code>GameApi</code> directly from their own listeners, with the same gate (<code>canAct()</code> = <code>game.canControl()</code>).
+  A few details make the two input paths cooperate:
+</p>
+<ul>
+  <li><code>.cc-dock__panel</code> calls <code>preventDefault()</code> on <code>mousedown</code>, which stops a click from moving keyboard focus onto a dock button. Without it, the next
+  <kbd>Space</kbd> would re-activate the focused button instead of firing, because <code>Input</code> leaves Space alone when focus is on a button.</li>
+  <li>The power bar is a real <code>role="slider"</code> with <code>tabIndex = 0</code>. Its <code>keydown</code> handler calls <code>stopPropagation()</code> and <code>preventDefault()</code> for arrows, PageUp/PageDown and Home/End, so
+  arrow keys adjust the slider and do not also reach <code>Input</code>'s window listener. Dragging it reads <code>getBoundingClientRect()</code> once on <code>pointerdown</code> and then maps
+  <code>clientX</code> linearly to 0..100.</li>
+  <li>The drive buttons send <code>setMove(dir)</code> on <code>pointerdown</code> (with pointer capture) and <code>setMove(0)</code> on <code>pointerup</code>, <code>pointercancel</code>, <code>lostpointercapture</code> and <code>blur</code>.
+  A drive can therefore never get stuck "on".</li>
+</ul>
+
+<!-- ============================================================================== -->
+<h3 id="uix-styling">6. The styling system</h3>
+
+<p>
+  There is no CSS framework and no CSS-in-JS. Three plain stylesheets are imported by <code>main.ts</code> (and again by the modules themselves, which Vite
+  de-duplicates): <code>base.css</code> holds the design tokens and global rules, <code>hud.css</code> uses the <code>cc-</code> prefix, and
+  <code>menus.css</code> uses <code>mn-</code>. The prefixes are a manual form of scoping: no HUD rule can accidentally match a menu element.
+</p>
+
+<h4 id="uix-tokens">Design tokens</h4>
+
+<p>All shared values are CSS custom properties on <code>:root</code> in <code>src/ui/base.css</code>. Components read them with <code>var(--name)</code>, and a few are re-bound per element at runtime, for example the dock's <code>--tc</code> team colour.</p>
+
+<table class="data">
+  <thead><tr><th>Swatch</th><th>Token</th><th>Value</th><th>Used for</th></tr></thead>
+  <tbody>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:rgba(11,15,27,0.58);border:1px solid rgba(255,255,255,0.22)"></span></td><td><code>--glass</code></td><td><code>rgba(11, 15, 27, 0.58)</code></td><td>Panel fill (the HUD overrides it to <code>rgba(9, 13, 25, 0.7)</code> for legibility over bright skies)</td></tr>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:rgba(8,11,21,0.84);border:1px solid rgba(255,255,255,0.22)"></span></td><td><code>--glass-strong</code></td><td><code>rgba(8, 11, 21, 0.84)</code></td><td>Hover and dense panels</td></tr>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:#f3f6fc"></span></td><td><code>--text</code></td><td><code>#f3f6fc</code></td><td>Body text; <code>--text-dim</code> and <code>--text-faint</code> are the same hue at 0.68 and 0.4 alpha</td></tr>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:#ffc457"></span></td><td><code>--accent</code></td><td><code>#ffc457</code></td><td>Focus ring, primary buttons, final-shot gold</td></tr>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:#ff8a3d"></span></td><td><code>--accent-2</code></td><td><code>#ff8a3d</code></td><td>Gradient partner of the accent</td></tr>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:#ff4d5e"></span></td><td><code>--danger</code></td><td><code>#ff4d5e</code></td><td>Bad toasts, quit</td></tr>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:#5dff9b"></span></td><td><code>--heal</code></td><td><code>#5dff9b</code></td><td>Good toasts</td></tr>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:#6ee7ff"></span></td><td><code>--shield</code></td><td><code>#6ee7ff</code></td><td>Shield toasts and readouts</td></tr>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:#3fc1ff"></span></td><td><code>--c-p0</code> (+ <code>-light</code>, <code>-dark</code>, <code>-glow</code>)</td><td><code>#3fc1ff</code> (<code>#b5ecff</code>, <code>#14527a</code>, <code>#59d5ff</code>)</td><td>Player 1, Azure. Mirrors <code>TEAMS[0]</code> in <code>src/core/teams.ts</code></td></tr>
+    <tr><td><span style="display:inline-block;width:2.2em;height:1.2em;border-radius:4px;background:#ff7448"></span></td><td><code>--c-p1</code> (+ variants)</td><td><code>#ff7448</code> (<code>#ffc6a8</code>, <code>#8a2a14</code>, <code>#ff8f5e</code>)</td><td>Player 2, Blaze. Mirrors <code>TEAMS[1]</code></td></tr>
+  </tbody>
+</table>
+
+<table class="data">
+  <thead><tr><th>Group</th><th>Tokens</th></tr></thead>
+  <tbody>
+    <tr><td>Type</td><td><code>--font-display</code>: Outfit (variable, 100..900); <code>--font-ui</code>: DM Sans (variable, 100..1000). Both are self-hosted <code>woff2</code> files, preloaded in <code>index.html</code>, with <code>font-display: swap</code>.</td></tr>
+    <tr><td>Radii</td><td><code>--r-s</code> 0.5rem, <code>--r-m</code> 0.875rem, <code>--r-l</code> 1.375rem, <code>--r-pill</code> 999px</td></tr>
+    <tr><td>Motion</td><td><code>--ease-out</code> <code>cubic-bezier(0.22, 1, 0.36, 1)</code>, <code>--ease-in-out</code> <code>(0.65, 0, 0.35, 1)</code>, <code>--ease-spring</code> <code>(0.34, 1.56, 0.64, 1)</code> (its y1 &gt; 1 overshoots); <code>--t-fast</code> 140ms, <code>--t-med</code> 260ms, <code>--t-slow</code> 520ms</td></tr>
+    <tr><td>Depth</td><td><code>--z-hud</code> 10, <code>--z-overlay</code> 20, <code>--z-toast</code> 30; <code>--shadow</code>, <code>--shadow-lift</code>; <code>--blur</code> 16px</td></tr>
+    <tr><td>Safe areas</td><td><code>--safe-top|bottom|left|right: env(safe-area-inset-*, 0px)</code></td></tr>
+  </tbody>
+</table>
+
+<h4 id="uix-rem">rem-based scaling with breakpoints</h4>
+
+<p>
+  Every HUD and menu size is in <code>rem</code>, that is, a multiple of the root font size. The root font size itself changes at breakpoints, so the whole
+  UI scales by changing <strong>one number</strong>:
+</p>
+
+<pre><code class="language-css">/* src/ui/base.css (verbatim) */
+html { font-size: 16px; }
+@media (max-width: 1280px), (max-height: 720px) { html { font-size: 14.5px; } }
+@media (max-width: 1000px), (max-height: 600px) { html { font-size: 13px; } }
+@media (max-width: 720px), (max-height: 460px) { html { font-size: 11.5px; } }
+@media (min-width: 2200px) and (min-height: 1200px) { html { font-size: 19px; } }</code></pre>
+
+<p>
+  A comma in a media query means OR, and later rules win, so the <em>smallest</em> matching tier applies. The HUD and dock also have their own breakpoints
+  (<code>max-width: 1100px</code>, <code>max-height: 640px</code>, <code>max-height: 520px</code>, <code>max-width: 760px</code>) that tighten paddings and hide decorative parts.
+</p>
+
+<table class="data">
+  <thead><tr><th>Viewport (CSS px)</th><th>Matching tiers</th><th>1rem</th><th>A player card, <code>min(21rem, 100%)</code></th></tr></thead>
+  <tbody>
+    <tr><td>1920&times;1080 desktop</td><td>none</td><td>16px</td><td>336px</td></tr>
+    <tr><td>2560&times;1440</td><td>large</td><td>19px</td><td>399px</td></tr>
+    <tr><td>1366&times;768 laptop</td><td>none (1366 &gt; 1280, 768 &gt; 720)</td><td>16px</td><td>336px</td></tr>
+    <tr><td>1280&times;720</td><td>14.5</td><td>14.5px</td><td>304.5px</td></tr>
+    <tr><td>844&times;390 phone, landscape</td><td>14.5 (height), 13 (height), 11.5 (height &le; 460)</td><td>11.5px</td><td>the card rule becomes <code>min(17rem, 100%)</code> = 195.5px at that size</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <p><strong>Touch targets use px on purpose.</strong> With the root shrinking to 11.5px, a 2.7rem button would be only 31px, which is too small for a finger. Under
+  <code>@media (pointer: coarse)</code>, <code>hud.css</code> sets <code>--touch: 44px</code> and gives every dock control, the pause button and the picker cells a 44 CSS px minimum.
+  Phones then free the width those targets need by hiding the angle dial and the dock's fuel gauge (fuel also shows on the card).</p>
+</div>
+
+<h4 id="uix-safe-areas">Safe areas</h4>
+
+<p>
+  On phones with notches and rounded corners, <code>&lt;meta name="viewport" content="..., viewport-fit=cover"&gt;</code> in <code>index.html</code> asks the browser to draw
+  edge to edge, behind the notch. In exchange, <code>env(safe-area-inset-*)</code> reports how much of each edge is obscured. The tokens wrap those values with a
+  <code>0px</code> fallback, and the HUD folds them into its own insets:
+</p>
+
+<pre><code class="language-css">/* src/ui/hud.css, .cc-hud (verbatim) */
+--pad-x: 1rem;
+--pad-y: 0.85rem;
+--hud-l: calc(var(--safe-left) + var(--pad-x));
+--hud-r: calc(var(--safe-right) + var(--pad-x));
+--hud-t: calc(var(--safe-top) + var(--pad-y));
+--hud-b: calc(var(--safe-bottom) + var(--pad-y));</code></pre>
+
+<p>
+  The top bar is placed at <code>top: var(--hud-t)</code>, <code>left: var(--hud-l)</code>, <code>right: var(--hud-r)</code>, and the dock at <code>bottom: var(--hud-b)</code>.
+  Menus use <code>--mn-pad: max(1.5rem, var(--safe-left), var(--safe-right))</code>. The canvas deliberately ignores safe areas and fills the whole screen. Only
+  the interactive DOM avoids the notch.
+</p>
+
+<h4 id="uix-glass">Glass panels and what they cost</h4>
+
+<pre><code class="language-css">/* src/ui/base.css (verbatim) */
+.glass {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.35);
+  backdrop-filter: blur(var(--blur)) saturate(1.35);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--shadow);
+}</code></pre>
+
+<p>
+  <code>backdrop-filter</code> blurs whatever is <em>behind</em> the element. That looks great over the battlefield, but it is the most expensive CSS in the app.
+  To draw a blurred panel, the compositor must take the pixels under the panel's area, run a blur with a 16px radius over them and then draw the panel on top.
+  That work repeats on every frame in which the content below changes. Over a live canvas, the content below changes on every frame.
+</p>
+
+<div class="cards">
+  <div class="card"><h4 id="uix-glass-hud">HUD: few, large panels</h4><p>The two cards (<code>.cc-card</code> declares its own blur), the wind gauge, the dock panel, the pause button, the CPU status pill, live toasts and the open picker panel all use <code>.glass</code>. These are a handful of rectangles, and the blur stays on because it is what keeps the HUD readable over snow and lava alike.</p></div>
+  <div class="card"><h4 id="uix-glass-menus">Menus: blur removed where it multiplies</h4><p><code>menus.css</code> turns <code>backdrop-filter</code> off for the many small Help cards (<code>.mn-tip</code>, <code>.mn-controls</code>, <code>.mn-weapon</code>) and uses near-opaque fills instead. The results scrim is "plain gradient, no backdrop-filter: a blur would be re-rendered every frame over the live scene."</p></div>
+  <div class="card"><h4 id="uix-glass-pause">Pause: one big blur instead of many</h4><p>When the pause screen (or Settings/Help opened from it) is up, the backdrop itself gets <code>blur(7px) saturate(0.7)</code>. That is one full-screen pass, and the HUD underneath stops competing with the menu.</p></div>
+</div>
+
+<h4 id="uix-reduced-motion">Reduced motion</h4>
+
+<p>
+  The <strong>Reduced motion</strong> setting is the single source of truth. The operating system preference only seeds it: <code>loadSettings()</code> sets
+  <code>reducedMotion = true</code> when nothing is stored yet and <code>(prefers-reduced-motion: reduce)</code> matches. After that, <code>pushSettings()</code> in
+  <code>main.ts</code> toggles the <code>reduced-motion</code> class on <code>&lt;html&gt;</code>, and one rule in <code>base.css</code> shortens every CSS animation and transition:
+</p>
+
+<pre><code class="language-css">html.reduced-motion *,
+html.reduced-motion *::before,
+html.reduced-motion *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}</code></pre>
+
+<p>
+  The duration is 0.001ms rather than 0 on purpose: animations still run and reach their final keyframe, and every element ends in its correct final
+  state. The setting also travels to the canvas side through <code>renderer.applySettings(settings)</code>. For example, shockwave strength is
+  multiplied by 0.35 and full-screen flashes by 0.3 (<code>rendererCore.ts</code>).
+</p>
+
+<!-- ============================================================================== -->
+<h3 id="uix-walkthrough">7. Walkthrough: one click on FIRE, through every layer</h3>
+
+<p>
+  Everything above comes together in one interaction. The player is aiming in a solo match against the CPU and clicks the FIRE button with the mouse.
+  Here is what runs, in order, with the real function names. Steps 2 to 13 run inside the event tasks of that one click (<code>pointerdown</code>, <code>mousedown</code>,
+  <code>click</code>). Steps 14 onward run in the next <code>requestAnimationFrame</code> callback.
+</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as Player
+  participant BR as Browser
+  participant D as Dock
+  participant G as Game
+  participant SH as main.ts
+  participant R as Renderer
+  participant A as AudioEngine
+  participant H as Hud
+  participant M as Menus
+  U-&gt;&gt;BR: click on FIRE
+  BR-&gt;&gt;A: pointerdown, window capture: unlockAudio (first gesture only)
+  BR-&gt;&gt;D: mousedown on the panel: preventDefault
+  BR-&gt;&gt;D: click on button.cc-fire
+  D-&gt;&gt;D: fire(): canAct() true, setDrive(0)
+  D-&gt;&gt;G: game.fire()
+  G-&gt;&gt;G: fireActive(): ammo, stats, muzzlePoint
+  G-&gt;&gt;SH: EventBus.emit(fire), onEvent(e)
+  SH-&gt;&gt;R: handleEvent: muzzle blast, camera kick
+  SH-&gt;&gt;A: handleEvent: sfx.fire
+  SH-&gt;&gt;H: handleEvent: dock.onFire, close picker, clearTurn
+  SH-&gt;&gt;M: handleEvent: matchOver.track(e)
+  Note over G: lastShot if no shots remain, then spawnProjectile, setPhase(flight)
+  G--&gt;&gt;D: true, so no error sound
+  Note over BR,M: click task ends
+  BR-&gt;&gt;SH: requestAnimationFrame: loop(), tick()
+  SH-&gt;&gt;G: input.update, game.update(simDt)
+  SH-&gt;&gt;R: render(), aim guide off
+  SH-&gt;&gt;H: update(state, game, worldDt)
+  H-&gt;&gt;D: update(): is-locked, buttons disabled
+  H-&gt;&gt;H: cards: pip is-spent, wind: turn label
+  SH-&gt;&gt;M: update(realDt, state)
+</pre>
+<figcaption>One FIRE click (<code>src/main.ts</code>, <code>src/ui/hud/dock.ts</code>, <code>src/sim/game.ts</code>, <code>src/core/events.ts</code>, <code>src/render/core/rendererCore.ts</code>, <code>src/render/fx/events.ts</code>, <code>src/audio/audio.ts</code>, <code>src/ui/hud.ts</code>, <code>src/ui/menus.ts</code>). The event broadcast is depth-first and synchronous: every subscriber has reacted before <code>game.fire()</code> even returns to the dock.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>#</th><th>File and function</th><th>What it does</th><th>Visible effect</th></tr></thead>
+  <tbody>
+    <tr><td>2</td><td><code>main.ts</code> <code>unlockAudio</code></td><td>Browsers only allow audio after a user gesture. A capture listener on <code>window</code> calls <code>audio.unlock()</code> on the first <code>pointerdown</code> or <code>keydown</code>, then removes itself.</td><td>Sound works from now on.</td></tr>
+    <tr><td>3</td><td><code>dock.ts</code> constructor</td><td><code>panel.addEventListener('mousedown', e =&gt; e.preventDefault())</code></td><td>Focus does not jump to FIRE, so <kbd>Space</kbd> keeps meaning "fire" for the next turn.</td></tr>
+    <tr><td>5</td><td><code>Dock.fire()</code></td><td>Plays <code>'error'</code> and returns if <code>!canAct()</code>.</td><td>Clicking during the CPU's turn gives an error blip. The button is also <code>disabled</code> then.</td></tr>
+    <tr><td>7</td><td><code>Game.fireActive()</code></td><td>Decrements ammo, stops driving, stops the CPU planner, resets per-shot bookkeeping, computes the muzzle point.</td><td>&ndash;</td></tr>
+    <tr><td>8</td><td><code>EventBus.emit</code></td><td>Calls each handler from a copy of the handler list, inside <code>try/catch</code>. A throwing handler is logged and cannot break the shot.</td><td>&ndash;</td></tr>
+    <tr><td>9</td><td><code>RendererCore.handleEvent</code>, <code>fx/events.ts</code></td><td>Muzzle flashes, a cone of <code>P_FIRE</code> particles plus two side jets, and a camera recoil kick of (5 + power / 10) &times; a per-weapon weight.</td><td>Muzzle blast and camera jolt on the next frame.</td></tr>
+    <tr><td>10</td><td><code>AudioEngine.handleEvent</code></td><td><code>sfx.fire(def.sound, e.weapon, e.x, e.power)</code>. Instant utilities are voiced by their own events instead.</td><td>Cannon sound, placed in the stereo field by <code>x</code>.</td></tr>
+    <tr><td>11</td><td><code>Hud.handleEvent</code> &rarr; <code>Dock.onFire</code></td><td>Stores <code>lastPower[player]</code>, calls <code>retrigger(fireBtn, 'is-fired')</code>, closes the picker, clears turn banners.</td><td>FIRE button recoils (<code>cc-fired</code>, 480 ms). The ribbon leaves so it does not hide the shell's climb.</td></tr>
+    <tr><td>12</td><td><code>Menus.handleEvent</code></td><td><code>MatchOverScreen.track(e)</code> feeds best-shot statistics.</td><td>Shown later on the results screen.</td></tr>
+    <tr><td>15</td><td><code>tick()</code> &rarr; <code>input.update</code>, <code>game.update</code></td><td>Phase is <code>flight</code>: <code>Input</code> drops held axes. The sim integrates the projectile in fixed substeps.</td><td>The shell moves.</td></tr>
+    <tr><td>16</td><td><code>renderer.render</code></td><td><code>frameInfo.showAimGuide</code> is false because <code>canControl()</code> is false.</td><td>The aim guide disappears; projectile, trail and particles are drawn.</td></tr>
+    <tr><td>17&ndash;19</td><td><code>Hud.update</code> &rarr; widgets</td><td>The dock's <code>ClassSlot</code>s flip <code>is-locked</code> on and <code>is-ready</code> off, all controls become <code>disabled</code>, <code>aria-disabled="true"</code> is set and <code>HoldRepeat</code>s are cancelled. The ammo label typically becomes "Used", because score mode gives each weapon one shot. Also, the power bar's "last shot" mark appears at the fired power. The card's pips toggle and the spent pip plays <code>is-spent</code>. The wind gauge's turn label follows <code>gameProgress()</code>.</td><td>Dock dims, pip drains, counter ticks.</td></tr>
+  </tbody>
+</table>
+
+<div class="callout note">
+  <p><strong>Keyboard and touch take the same road.</strong> <kbd>Space</kbd> goes through <code>Input.onKeyDown</code> &rarr; <code>setMoveNow(0)</code> &rarr; <code>game.fire()</code>, and a tap on FIRE produces the same <code>click</code> as a mouse.
+  From <code>Game.fireActive()</code> on, the three paths are identical. The CPU fires through <code>fireActive()</code> directly from the sim's own update, which is why the HUD, audio and renderer
+  react the same way to a CPU shot: they only ever see the <code>fire</code> event, never who caused it.</p>
+</div>
+
+<h4 id="uix-events-lab">Live lab: watch the events the UI reacts to</h4>
+
+<p>
+  The lab below runs the real <code>Game</code> headless (CPU against CPU) and lists every <code>GameEvent</code> as it is emitted. This is the same stream that
+  <code>main.ts</code> forwards to <code>hud.handleEvent</code>. Find a <code>fire</code> row: when the last shot of the game is fired, a <code>lastShot</code> row follows it directly. Then come the
+  flight events and, at impact, <code>explosion</code> followed by <code>damage</code> rows, which are exactly what shakes the cards and pops the scores.
+</p>
+
+<div class="lab" data-lab="events"></div>
+
+<!-- ============================================================================== -->
+<h3 id="uix-a11y-perf">8. Accessibility and performance notes</h3>
+
+<h4 id="uix-a11y">Accessibility: what the DOM gives us, and what the code adds</h4>
+
+<p>
+  Keeping the HUD and menus in the DOM is the main accessibility decision: real <code>&lt;button&gt;</code>s are focusable, activate with Enter and Space, and
+  have accessible names. On top of that the code adds the following, all verified in <code>src/ui</code>:
+</p>
+
+<table class="data">
+  <thead><tr><th>Element</th><th>Semantics</th><th>File</th></tr></thead>
+  <tbody>
+    <tr><td>All icon buttons</td><td><code>button(cls, html, label)</code> always sets <code>type="button"</code>, <code>aria-label</code> and a matching <code>title</code>, with the shortcut in the label (for example "Fire (Space)"). Inline SVG icons are <code>aria-hidden="true"</code>.</td><td><code>hud/dom.ts</code>, <code>hud/dock.ts</code></td></tr>
+    <tr><td>Power bar</td><td><code>role="slider"</code>, <code>aria-valuemin</code> 0, <code>aria-valuemax</code> 100, <code>aria-valuenow</code> (written only when the rounded value changes), <code>aria-disabled</code> while locked; arrows, Shift for 0.1 steps, PageUp/PageDown &plusmn;10, Home/End</td><td><code>hud/dock.ts</code></td></tr>
+    <tr><td>Weapon picker</td><td>Panel <code>role="dialog"</code> with <code>aria-label</code> "Choose weapon"; grid <code>role="listbox"</code>; cells <code>role="option"</code> with <code>aria-selected</code>, <code>aria-disabled</code> and labels such as "Trident, used". Focus returns to where it was when the picker closes.</td><td><code>hud/picker.ts</code></td></tr>
+    <tr><td>Toasts and wind</td><td>The per-player toast stacks are <code>aria-live="polite"</code>. The wind gauge has a <code>role="status"</code> region that announces the settled value once per turn ("Wind 3.2 to the left").</td><td><code>hud/overlays.ts</code>, <code>hud/wind.ts</code></td></tr>
+    <tr><td>Pause and Quit confirm</td><td>Pause is <code>role="dialog"</code> with <code>aria-modal="true"</code>. The confirmation is an <code>alertdialog</code> labelled and described by its title and text.</td><td><code>menus/pauseScreen.ts</code></td></tr>
+    <tr><td>Form widgets</td><td>Segmented controls are <code>radiogroup</code>/<code>radio</code> with <code>aria-checked</code>. Switches are <code>role="switch"</code>. Sliders are native <code>&lt;input type="range"&gt;</code> with <code>aria-valuetext</code> "NN%". Help uses <code>tablist</code>/<code>tab</code>/<code>tabpanel</code>, and the controls reference is a <code>role="table"</code>.</td><td><code>menus/dom.ts</code>, <code>menus/helpScreen.ts</code></td></tr>
+    <tr><td>Rotate hint (portrait phones)</td><td><code>role="dialog"</code>, <code>aria-modal</code>, <code>aria-labelledby</code>; Esc dismisses it; it pauses only a game it paused itself</td><td><code>hud/rotateHint.ts</code></td></tr>
+    <tr><td>Focus ring</td><td><code>:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }</code> shows the ring for keyboard focus but not for mouse clicks</td><td><code>base.css</code></td></tr>
+    <tr><td>Reading order</td><td>The wind gauge is inserted between the two cards (<code>insertBefore</code>), so DOM order, Tab order and screen-reader order all read left, centre, right.</td><td><code>hud.ts</code></td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <p><strong>Known limits.</strong> The battlefield canvas itself has no text alternative. The game is announced through the HUD's live regions (turn banners are visual only). Aiming is
+  fully keyboard-operable, but judging a shot still depends on seeing the trajectory guide.</p>
+</div>
+
+<h4 id="uix-perf">Performance: the rules the UI code follows</h4>
+
+<div class="cards">
+  <div class="card"><h4 id="uix-perf-reads">No layout reads per frame</h4><p>Nothing in any <code>update()</code> calls <code>getBoundingClientRect</code>, <code>offsetWidth</code> or <code>getComputedStyle</code>. A read after a write forces the browser to recompute layout immediately (layout thrash). The only reads are event-driven: <code>retrigger()</code> (one element, on an event), <code>Dock.barDown</code> (once per drag), <code>WeaponPicker.onKey</code> (grid columns, on arrow keys), <code>Menus.moveFocus</code>/<code>navRect</code> (on arrow keys), and <code>screenToWorld</code> (per pointer event).</p></div>
+  <div class="card"><h4 id="uix-perf-writes">Writes only on change</h4><p>Every per-frame value goes through a <code>TextSlot</code>, <code>StyleSlot</code> or <code>ClassSlot</code>, or through a hand-rolled equivalent (<code>phaseSlot</code>, <code>ariaPower</code>, <code>team</code>, <code>weapon</code>, <code>statusKind</code>, <code>leadKey</code>). An idle frame writes nothing.</p></div>
+  <div class="card"><h4 id="uix-perf-compositor">Compositor-friendly motion</h4><p>Continuous bars and needles move with <code>transform</code>. All one-off animations are CSS <code>@keyframes</code> on <code>transform</code>/<code>opacity</code>, which the compositor can run without any JavaScript.</p></div>
+  <div class="card"><h4 id="uix-perf-alloc">No per-frame allocation churn</h4><p>DOM trees are built once in <code>mount()</code>. Per frame, only small strings for the slots are created, and they are compared and dropped. <code>innerHTML</code> is used only on rare transitions: a weapon change, a pip-count change, a status-icon change.</p></div>
+  <div class="card"><h4 id="uix-perf-blur">Bounded blur</h4><p>The blurred surfaces are counted and kept few. Small repeated cards in menus drop <code>backdrop-filter</code>, and pause uses one full-screen blur instead of many small ones.</p></div>
+  <div class="card"><h4 id="uix-perf-observe">Observe, do not poll</h4><p>The renderer's <code>SafeArea</code> (<code>src/render/core/safeArea.ts</code>) learns how far the HUD's top bar and dock reach with a <code>ResizeObserver</code> that only marks itself dirty. It measures on resize, never per frame. <code>RotateHint</code> listens to a <code>matchMedia</code> change event instead of checking orientation each frame.</p></div>
+</div>
+
+<div class="callout tip">
+  <p><strong>Measure it yourself.</strong> Open the game with <code>?fps</code> to show the HUD's FPS readout (<code>is-bad</code> under 50 fps). Then, in DevTools &rarr; Performance, record a few seconds while
+  holding an arrow key. Over the frames you should see a tiny "Recalculate Style" and almost no "Layout". Enable <em>Rendering &rarr; Paint flashing</em> to see that only the angle readout repaints.</p>
+</div>
+
+<h4 id="uix-summary">Summary: the whole UI on one card</h4>
+
+<table class="data">
+  <thead><tr><th>Question</th><th>Answer in this codebase</th></tr></thead>
+  <tbody>
+    <tr><td>Frontend or backend?</td><td>Frontend only. Static files from nginx, then everything runs in one tab on one thread. <code>Game</code> plays the "server" role in-process.</td></tr>
+    <tr><td>What draws the battlefield?</td><td>A Canvas2D scene canvas, optionally post-processed into a WebGL2 canvas, alone in <code>#stage</code>.</td></tr>
+    <tr><td>What draws the interface?</td><td>Hand-built DOM in <code>#hud</code> (<code>Hud</code>) and <code>#overlay</code> (<code>Menus</code>), layered over the canvas with <code>pointer-events</code> rules.</td></tr>
+    <tr><td>How does the UI learn about the game?</td><td>It pulls <code>GameState</code> every frame for values, and receives <code>GameEvent</code>s for moments.</td></tr>
+    <tr><td>How does the UI change the game?</td><td><code>GameApi</code> commands, each guarded by <code>canControl()</code>. Shell-level actions go through <code>UiActions</code> and <code>InputDeps</code>.</td></tr>
+    <tr><td>How does it stay fast without a virtual DOM?</td><td>Per-value diffing with slots, transform-only animation, no layout reads per frame, and blur kept on a few panels.</td></tr>
+  </tbody>
+</table>
+
+</section>

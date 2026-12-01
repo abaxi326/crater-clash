@@ -22,6 +22,8 @@ const DRAG_FULL_POWER = 420;
 const DRAG_DEADZONE = 10;
 const TICK_INTERVAL = 0.065;
 const WHEEL_CYCLE_INTERVAL = 0.14;
+/** Power per wheel notch with Shift held. */
+const WHEEL_POWER_STEP = 2;
 
 interface Axis {
   /** -1, 0, +1 from the held keys (last pressed wins). */
@@ -29,6 +31,10 @@ interface Axis {
   held: number;
   acc: number;
 }
+
+/** A real focus target (anything but the page itself or the battlefield stage). */
+const hasFocusedControl = (t: EventTarget | null): boolean =>
+  t instanceof HTMLElement && t !== document.body && t !== document.documentElement && t.id !== 'stage' && t.tabIndex >= 0;
 
 const isTextTarget = (t: EventTarget | null): boolean => {
   if (!(t instanceof HTMLElement)) return false;
@@ -246,6 +252,9 @@ export class Input implements InputApi {
       }
       case 'Tab':
       case 'KeyW': {
+        // Tab is the picker key only while nothing is focused; with focus on a control (or with Shift,
+        // which walks back into the HUD) it moves focus normally so the dock stays keyboard-reachable.
+        if (code === 'Tab' && (e.shiftKey || hasFocusedControl(e.target))) return;
         e.preventDefault();
         if (e.repeat) return;
         this.deps.onToggleWeapons();
@@ -363,23 +372,25 @@ export class Input implements InputApi {
   }
 
   // ------------------------------------------------------------------------------------------
-  // Wheel: power; Shift+wheel cycles weapons.
+  // Wheel (DESIGN §4): cycles weapons; Shift+wheel nudges power.
 
   private onWheel = (e: WheelEvent): void => {
     e.preventDefault();
     if (this.deps.isBlocked() || !this.deps.game.canControl()) return;
+    // Shift+wheel arrives as horizontal scroll in most browsers: take the dominant axis.
     const raw = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
     if (raw === 0) return;
-    if (e.shiftKey) {
+    if (!e.shiftKey) {
+      // One weapon per notch; a trackpad fling is debounced so it does not spin through the arsenal.
       if (this.wheelCooldown > 0) return;
       this.wheelCooldown = WHEEL_CYCLE_INTERVAL;
       this.deps.game.cycleWeapon(raw > 0 ? 1 : -1);
       this.deps.uiSound('select');
       return;
     }
-    // One notch (≈100 px) = 1 power; trackpads give smaller deltas and scroll proportionally.
+    // One notch (≈100 px) = WHEEL_POWER_STEP power; trackpads give smaller deltas and scroll proportionally.
     const px = e.deltaMode === 1 ? raw * 33 : e.deltaMode === 2 ? raw * 400 : raw;
-    const delta = clamp(-px / 100, -5, 5);
+    const delta = clamp((-px / 100) * WHEEL_POWER_STEP, -10, 10);
     this.nudge(false, Math.abs(delta) < 0.1 ? Math.sign(delta) * 0.1 : Math.round(delta * 10) / 10);
   };
 }

@@ -1,8 +1,9 @@
 /** Battlefield themes: palette, terrain shape, physics modifiers, ambience and colour grade. */
 
-export type BiomeId = 'dunes' | 'frost' | 'lunar' | 'verdant' | 'cinder';
+export type BiomeId = 'dunes' | 'frost' | 'lunar' | 'verdant' | 'cinder' | 'nebula' | 'galaxy';
 
-export type TerrainStyle = 'dunes' | 'peaks' | 'craters' | 'hills' | 'rift';
+/** 'islands' = interspace: floating asteroids (one per tank) with open void below (src/sim/islands.ts). */
+export type TerrainStyle = 'dunes' | 'peaks' | 'craters' | 'hills' | 'rift' | 'islands';
 export type AmbientKind = 'dust' | 'snow' | 'stardust' | 'pollen' | 'embers';
 
 /** Post-processing grade (applied by PostFx; approximated by the 2D fallback). */
@@ -48,7 +49,12 @@ export interface BiomeDef {
   name: string;
   tagline: string;
   timeOfDay: 'day' | 'sunset' | 'night';
-  celestial: 'sun' | 'planet' | 'moon';
+  /** Background sky body; 'none' for the deep-space biomes (their bodies are gameplay objects). */
+  celestial: 'sun' | 'planet' | 'moon' | 'none';
+  /** Deep-space battlefield used by Gravity Well mode. */
+  space?: boolean;
+  /** Space biomes: black holes among the celestial bodies (exactly this many; omitted = left to chance). */
+  blackHoles?: 0 | 1;
   /** Multiplies GRAVITY. */
   gravityScale: number;
   /** Multiplies rolled wind (0 = no wind, e.g. on the Moon). */
@@ -178,6 +184,64 @@ export const BIOMES: Record<BiomeId, BiomeDef> = {
     },
     grade: { lift: [0, 0, 0], gamma: [1, 1, 1], gain: [1.02, 1.02, 0.98], saturation: 1.12, contrast: 1.05, vignette: 0.25, bloom: 0.5, bloomThreshold: 0.8 },
   },
+  nebula: {
+    id: 'nebula',
+    name: 'Nebula Drift',
+    tagline: 'Two asteroids adrift in a violet nebula. Planets bend every shot.',
+    timeOfDay: 'night',
+    celestial: 'none',
+    space: true,
+    blackHoles: 0,
+    gravityScale: 0.2,
+    windScale: 0,
+    terrain: { style: 'islands', base: 0.7, amplitude: 95, roughness: 0.45, surfaceDepth: 8 },
+    ambient: 'stardust',
+    palette: {
+      sky: ['#05030d', '#160a2e', '#2a1550'],
+      celestial: '#c9a8ff',
+      celestialGlow: '#8f5cff',
+      far: ['#2a1c4a', '#211640', '#180f30'],
+      haze: '#6b3fd1',
+      surface: '#8c8aa6',
+      surfaceDark: '#6f6c8a',
+      strata: ['#5d5a78', '#4a4763', '#3a3850', '#2c2a3e'],
+      bedrock: '#1b1a26',
+      rim: '#d6ccff',
+      scorch: '#120f1c',
+      accent: '#5ef2ff',
+      ambientLight: '#cbb8ff',
+    },
+    grade: { lift: [0.01, 0, 0.03], gamma: [1, 1, 1], gain: [1, 0.97, 1.06], saturation: 1.08, contrast: 1.1, vignette: 0.5, bloom: 0.95, bloomThreshold: 0.58 },
+  },
+  galaxy: {
+    id: 'galaxy',
+    name: 'Galactic Core',
+    tagline: 'Duel in the glow of a galactic core, between worlds and a black hole.',
+    timeOfDay: 'night',
+    celestial: 'none',
+    space: true,
+    blackHoles: 1,
+    gravityScale: 0.2,
+    windScale: 0,
+    terrain: { style: 'islands', base: 0.7, amplitude: 115, roughness: 0.45, surfaceDepth: 8 },
+    ambient: 'stardust',
+    palette: {
+      sky: ['#070308', '#24081c', '#4a1630'],
+      celestial: '#ffe2b0',
+      celestialGlow: '#ffb35c',
+      far: ['#3a1626', '#2b111e', '#1e0b15'],
+      haze: '#ff7a4d',
+      surface: '#9b8f86',
+      surfaceDark: '#7d726a',
+      strata: ['#685d57', '#544a45', '#423a36', '#322b28'],
+      bedrock: '#1c1715',
+      rim: '#ffd9b0',
+      scorch: '#140d0b',
+      accent: '#ffcf5e',
+      ambientLight: '#ffd0b0',
+    },
+    grade: { lift: [0.02, 0, 0.01], gamma: [1, 1, 1], gain: [1.06, 0.98, 0.94], saturation: 1.1, contrast: 1.1, vignette: 0.5, bloom: 1, bloomThreshold: 0.55 },
+  },
   cinder: {
     id: 'cinder',
     name: 'Cinder Rift',
@@ -207,4 +271,7 @@ export const BIOMES: Record<BiomeId, BiomeDef> = {
   },
 };
 
+/** Classic-mode battlefields ('random' picks from these). */
 export const BIOME_IDS: readonly BiomeId[] = ['verdant', 'dunes', 'frost', 'cinder', 'lunar'];
+/** Gravity Well battlefields ('random' picks from these). */
+export const SPACE_BIOME_IDS: readonly BiomeId[] = ['nebula', 'galaxy'];

@@ -1,0 +1,467 @@
+<section id="extending" data-title="Extending the game">
+<h2 id="ext-title">Extending Crater Clash: recipes</h2>
+
+<p class="lead">Most features in Crater Clash are <b>data first</b>. A new weapon, biome, event or screen starts as a new member of a string-literal
+union in <code>src/core/*</code> or <code>src/contracts.ts</code>. Exhaustive <code>Record&lt;Id, ...&gt;</code> tables and <code>never</code> checks
+then make <code>tsc</code> list every file that must handle it. Each recipe below names the files to touch, in order, and shows them as a
+diagram. The compiler finds the rest.</p>
+
+<div class="callout note"><b>Worked examples in the code.</b> The Comet weapon, skill-shot bonuses (<code>skillShot</code> and
+<code>nearMiss</code> events), Gravity Well "interspace" asteroids (<code>src/sim/islands.ts</code>) and gravity flow lines
+(<code>src/render/flowLines*</code>) were all added with these recipes. Arsenals are per mode: count from <code>arsenalFor(mode)</code> (17
+weapons in each mode today, so 34 shots per game) rather than hard-coding 17 or 34. A new weapon also needs a gravity weight
+(<code>bodyPull</code>) and must be added to <code>WEAPON_ORDER</code>, <code>GRAVITY_WEAPON_ORDER</code> or both (and to
+<code>ALL_WEAPON_IDS</code>).</div>
+
+<h3 id="ext-contracts">Contract discipline</h3>
+
+<p><code>DESIGN.md</code> §2 sets the rules that keep the modules decoupled. <code>src/contracts.ts</code> holds every module interface.
+<code>src/core/*</code> holds shared data and helpers that are DOM-free and deterministic. Both are <b>shared contracts</b>: agree on a change
+before you make it, because every module compiles against them.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  subgraph CORE["src/core/* : shared, DOM-free, deterministic"]
+    T["types.ts, events.ts, constants.ts"]
+    W["weapons.ts, biomes.ts, rules.ts, gravity.ts"]
+    U["rng.ts, math.ts, geometry.ts, color.ts, time.ts, settings.ts, teams.ts"]
+  end
+  CON["src/contracts.ts : GameApi, RendererApi, AudioApi, HudApi, MenusApi, InputApi, FxApi ..."]
+  SIM["src/sim : Game implements GameApi"]
+  REN["src/render : Renderer, Fx, Background, TankRenderer, EntityRenderer, PostFx"]
+  AUD["src/audio : AudioEngine"]
+  UI["src/ui : Hud, Menus, Input"]
+  MAIN["src/main.ts : the only file that wires modules together"]
+  SIM --> CORE
+  REN --> CORE
+  AUD --> CORE
+  UI --> CORE
+  SIM -.-> CON
+  REN -.-> CON
+  AUD -.-> CON
+  UI -.-> CON
+  REN -. "import type Terrain, stepFlight (pure)" .-> SIM
+  MAIN --> SIM
+  MAIN --> REN
+  MAIN --> AUD
+  MAIN --> UI
+</pre>
+<figcaption>Import directions. Presentation modules read <code>GameState</code> and receive <code>GameEvent</code>s, and they never mutate the
+state. Their imports from <code>src/sim</code> are type-only (<code>import type { Terrain }</code>), with one exception:
+<code>render/fx/space.ts</code> reuses the pure <code>stepFlight</code> integrator. <code>src/sim</code> never imports render, audio or UI.
+Dashed arrows mean "implements".</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Rule</th><th>Enforced by</th><th>Breaks if ignored</th></tr></thead>
+<tbody>
+<tr><td>Explicit <code>.ts</code> import specifiers; <code>import type</code> for types</td><td><code>verbatimModuleSyntax</code>, <code>allowImportingTsExtensions</code></td><td><code>npm test</code> (Node cannot resolve or strip the file)</td></tr>
+<tr><td>No <code>enum</code>, <code>namespace</code>, parameter properties</td><td><code>erasableSyntaxOnly</code></td><td>Node type stripping</td></tr>
+<tr><td>No <code>Math.random</code>, <code>Date.now</code>, <code>window</code> in <code>src/sim</code> and <code>src/core</code>; use <code>Rng</code></td><td>Convention and the determinism tests</td><td>Replays, CPU planning, "aim guide equals the real path"</td></tr>
+<tr><td>Sim talks outward only through <code>GameState</code> and <code>GameEvent</code></td><td>Convention; <code>main.ts</code> fans out events</td><td>Headless tests and the portal's events lab</td></tr>
+<tr><td>Implement your interface exactly (<code>implements XApi</code>)</td><td><code>tsc</code></td><td><code>npm run build</code></td></tr>
+<tr><td>No per-frame allocation, no per-item <code>shadowBlur</code>/<code>filter</code></td><td>Review, <code>qa-perf-*</code> probes</td><td>Frame-time p95/p99</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  NEED["Feature needs a new id, field or method"] --> Q{"Where does it live?"}
+  Q -- "local to one module" --> LOCAL["change it in that module, no coordination needed"]
+  Q -- "src/core/* or src/contracts.ts" --> AGREE["agree the change with the module owners (DESIGN.md section 2)"]
+  AGREE --> EDIT["edit the union, interface or table"]
+  EDIT --> TSC["npm run typecheck"]
+  TSC --> LIST["compiler lists every Record and never switch to update"]
+  LIST --> FIX["update each owner module"]
+  FIX --> TEST["npm test, sandboxes, harnesses"]
+</pre>
+<figcaption>The contract-change loop. The type system is the to-do list: <code>Record&lt;WeaponId, number&gt;</code> (<code>POTENTIAL</code>),
+<code>Record&lt;WeaponId, string&gt;</code> (<code>WEAPON_PATHS</code>), <code>Record&lt;BiomeId, MoodDef&gt;</code> (<code>BATTLE</code>) and the
+<code>const unhandled: never = e</code> in <code>AudioEngine.handleEvent</code> all fail to compile until the new id is handled.</figcaption>
+</figure>
+
+<h3 id="ext-weapon">Recipe: add a weapon</h3>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph S1["1 data (required)"]
+    W1["src/core/weapons.ts: WeaponId union, WEAPONS entry, WEAPON_ORDER"]
+  end
+  subgraph S2["2 behaviour (required)"]
+    W2["src/sim/weapons.ts: updateProjectile, onApex, onContact, impact, or applyUtility"]
+  end
+  subgraph S3["3 compiler-forced"]
+    W3["src/sim/ai.ts: POTENTIAL, expectedDamage()"]
+    W4["src/ui/icons.ts: WEAPON_PATHS"]
+  end
+  subgraph S4["4 presentation (optional)"]
+    W5["render/entities/bodies.ts ProjectileStyle"]
+    W6["render/entities/trailDraw.ts TrailStyle"]
+    W7["render/fx/explosions.ts ExplosionKind recipe"]
+    W8["audio/sfx.ts FIRE_EXTRA layer"]
+  end
+  subgraph S5["5 tests and harnesses"]
+    W9["tests/weapons.test.ts behaviour test"]
+    W10["tests/game.test.ts counts, scripts/playtest.mjs ALL, scripts/score-game.mjs ORDER and TURN x / 34, README"]
+  end
+  W1 --> W2 --> W3
+  W1 --> W4
+  W2 --> W5
+  W2 --> W9
+  W3 --> W10
+</pre>
+<figcaption>Files to touch for a weapon. Only steps 1-3 are required; the picker, the help screen's Arsenal tab and
+<code>CRATE_WEAPONS</code> (derived from <code>inCrates</code>) iterate the data automatically. Adding a weapon adds one shot per player,
+so the full-game counts in tests and harnesses change from 34.</figcaption>
+</figure>
+
+<ol>
+<li><b><code>src/core/weapons.ts</code></b>: add the id to <code>WeaponId</code>; add a <code>WEAPONS</code> entry with every <code>WeaponDef</code>
+field (<code>name</code>, <code>tagline</code>, <code>description</code>, <code>category</code>, <code>ammo: 1</code>, <code>damage</code>, <code>radius</code>,
+<code>color</code>, <code>glow</code>, <code>projectile: { style, size, trail }</code>, <code>gravityScale</code>, <code>windScale</code>,
+<code>explosion</code>, <code>sound</code>, <code>instant</code>, <code>inCrates</code>, <code>aiWeight</code>, <code>params</code>) and a behaviour-spec
+comment; insert the id into <code>WEAPON_ORDER</code>.</li>
+<li><b><code>src/sim/weapons.ts</code></b>: reuse a projectile <code>mode</code> or add a branch. Use the <code>SimCtx</code> services
+(<code>blast</code>, <code>damageTank</code>, <code>spawnProjectile</code>, <code>spawnHazard</code>, <code>teleport</code>, <code>pushTank</code>,
+<code>raiseMound</code>, <code>fillBasalt</code>, <code>collectCratesRect</code>) and emit existing events where they fit. Use <code>ctx.rng</code>,
+never <code>Math.random</code>.</li>
+<li><b><code>src/sim/ai.ts</code></b>: add to <code>POTENTIAL</code> and special-case <code>expectedDamage()</code> if the damage model is unusual.</li>
+<li><b><code>src/ui/icons.ts</code></b>: add an SVG path to <code>WEAPON_PATHS</code>.</li>
+<li><b>Presentation</b>: usually the existing <code>ProjectileStyle</code>, <code>TrailStyle</code> and <code>ExplosionKind</code> suffice; optionally
+add a <code>FIRE_EXTRA</code> layer in <code>src/audio/sfx.ts</code>.</li>
+<li><b>Verify</b>: <code>npm run typecheck &amp;&amp; npm test</code>, <code>node scripts/playtest.mjs --weapons &lt;id&gt;</code>,
+<code>/sandbox/fx.html</code>, <code>/sandbox/entities.html</code>, and <code>/?play=duel&amp;weapon=&lt;id&gt;</code> (9 ammo of it each round).</li>
+</ol>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant G as Game.fire()
+  participant U as updateProjectile(ctx, p, dt)
+  participant A as onApex
+  participant C as onContact
+  participant I as impact
+  participant X as SimCtx services
+  G->>U: spawnProjectile(weapon, owner, x, y, vx, vy, mode, fragment)
+  loop each fixed substep
+    alt mode drill
+      U->>U: updateDrill (burrower tunnels)
+    else mode homing
+      U->>U: steerHoming, then stepFlight(p, 0, 0, bodies, dt)
+    else default
+      U->>U: stepFlight(p, windAccel(w, wind), gravityAccel(w, gravity), bodies, dt)
+    end
+    alt sweep hits terrain or a tank
+      U->>C: onContact (skips, ricochet, burrow, or detonate)
+      C->>I: impact(ctx, p, x, y, hitTank, ...)
+      I->>X: blast, spawnHazard, raiseMound, teleport ...
+      X-->>G: emit explosion, damage, mound ...
+    else sweep hits a body
+      U-->>G: kill, emit bodyImpact (no crater, no damage)
+    else free flight
+      U->>U: checkSlingshot (once per body)
+      opt not a fragment and vy turns from rising to falling
+        U->>A: onApex (trident split, starfall burst, seeker lock-on)
+      end
+    end
+    U->>U: outOfWorld then outOfBounds, max age then fizzle
+  end
+</pre>
+<figcaption>The behaviour hooks inside <code>updateProjectile</code> (<code>src/sim/weapons.ts</code>). Most weapons only need <code>impact</code>;
+trick weapons hook <code>onApex</code> or <code>onContact</code> or add a projectile <code>mode</code>; utilities such as Aegis resolve in
+<code>applyUtility</code> without flying. A weapon's <code>gravityScale</code> and <code>windScale</code> are applied through
+<code>gravityAccel</code> and <code>windAccel</code>, so "lighter" or "wind-proof" projectiles are pure data.</figcaption>
+</figure>
+
+<h3 id="ext-biome">Recipe: add a biome (battlefield)</h3>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  B1["src/core/biomes.ts: BiomeId, BIOMES entry, BIOME_IDS or SPACE_BIOME_IDS"]
+  B2["src/sim/terrainGen.ts: profile + painter (only for a new TerrainStyle)"]
+  B3["src/audio/music.ts: BATTLE mood (Record, required)"]
+  subgraph BG["background, per-biome branches"]
+    B4["render/bg/sky.ts gradient, celestial"]
+    B5["render/bg/layers.ts, bg/shapes.ts silhouettes"]
+    B6["render/bg/clouds.ts, bg/ambient.ts"]
+    B7["render/bg/space.ts (space biomes)"]
+  end
+  B8["render/decor.ts: recipe() case"]
+  subgraph REV["review for biome-specific code"]
+    B9["render/fx/kit.ts, core/rendererCore.ts, tanks/palette.ts"]
+    B10["audio/audio.ts, sim/scenario.ts"]
+  end
+  B11["ui/menus/setupScreen.ts: biomeModifiers(), thumbnail fallback"]
+  B1 --> B2
+  B1 --> B3
+  B1 --> BG
+  B1 --> B8
+  B1 --> REV
+  B1 --> B11
+</pre>
+<figcaption>Files to touch for a biome. Only <code>biomes.ts</code> and the <code>BATTLE</code> mood are compiler-forced; the rest are visual
+branches you will notice in <code>/sandbox/background.html?biome=&lt;id&gt;</code>. The setup grid and the CPU soak test iterate
+<code>BIOME_IDS</code> / <code>SPACE_BIOME_IDS</code> automatically, so a new biome is covered by <code>npm test</code> on day one.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th><code>BiomeDef</code> field</th><th>Drives</th></tr></thead>
+<tbody>
+<tr><td><code>gravityScale</code>, <code>windScale</code></td><td>Sim: <code>GRAVITY</code> multiplier and rolled-wind multiplier (0 = windless)</td></tr>
+<tr><td><code>terrain: { style, base, amplitude, roughness, surfaceDepth }</code></td><td>Sim: <code>terrainGen.ts</code> profile (<code>hills</code>, <code>dunes</code>, <code>peaks</code>, <code>craters</code>, <code>rift</code>) and surface layer</td></tr>
+<tr><td><code>timeOfDay</code>, <code>celestial</code></td><td>Render: sky gradient and the sun, planet or moon sprite (<code>'none'</code> for space)</td></tr>
+<tr><td><code>ambient</code></td><td>Render: weather particles (<code>dust</code>, <code>snow</code>, <code>stardust</code>, <code>pollen</code>, <code>embers</code>)</td></tr>
+<tr><td><code>palette</code>, <code>grade</code></td><td>Render: terrain and sky colours; post-FX colour grade</td></tr>
+<tr><td><code>space: true</code></td><td>Gravity Well only: celestial bodies are generated, setup lists it under Gravity Well</td></tr>
+</tbody>
+</table>
+<p>Verify with <code>npm test</code>, <code>/sandbox/background.html?biome=&lt;id&gt;</code>, <code>/sandbox/terrain.html</code> and
+<code>/?play=cpu&amp;biome=&lt;id&gt;</code>.</p>
+
+<h3 id="ext-event">Recipe: add a game event</h3>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  E1["src/core/events.ts: new GameEvent variant + doc comment"]
+  E2["src/sim/game.ts this.emit(...) or sim/weapons.ts ctx.emit(...)"]
+  E3["src/audio/audio.ts handleEvent: case (required by never check)"]
+  subgraph OPT["optional consumers"]
+    E4["render/fx/events.ts effects"]
+    E5["render/entities.ts trails"]
+    E6["render/bodies.ts"]
+    E7["render/core/rendererCore.ts camera, hit-stop"]
+    E8["ui/hud.ts"]
+    E9["ui/menus/resultScreens.ts stats"]
+  end
+  E10["tests: collect with game.events.on"]
+  E11["ARCHITECTURE.md event catalog"]
+  E1 --> E2
+  E1 --> E3
+  E2 --> OPT
+  E2 --> E10
+  E1 --> E11
+</pre>
+<figcaption>Files to touch for an event. You do not touch <code>main.ts</code>: its <code>onEvent</code> already forwards every event to
+<code>renderer</code>, <code>audio</code>, <code>hud</code> and <code>menus</code>. Keep the emission order deterministic; the determinism test
+compares serialized event streams.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant G as Game.update(dt)
+  participant B as EventBus
+  participant M as main.ts onEvent
+  participant R as renderer
+  participant A as audio
+  participant H as hud
+  participant N as menus
+  G->>B: emit(e), synchronous, inside update
+  B->>M: handler(e)
+  M->>R: handleEvent(e, state)
+  M->>A: handleEvent(e, state), compile-time exhaustive
+  M->>H: handleEvent(e, state)
+  M->>N: handleEvent(e, state)
+  Note over G,N: all consumers react before game.update returns
+</pre>
+<figcaption>Event dispatch is synchronous and ordered. A consumer sees the <code>GameState</code> exactly as it was when the event was emitted,
+which is why handlers receive <code>state</code> alongside the event.</figcaption>
+</figure>
+
+<pre><code class="language-ts">// 1. src/core/events.ts
+export type GameEvent =
+  | /* ...existing variants... */
+  /** A shot's path earned a skill bonus on this damage instance (the real event, as it was added). */
+  | { type: 'skillShot'; player: PlayerIndex; kinds: SkillKind[]; bonus: number; points: number; x: number; y: number };
+
+// 2. src/sim/game.ts, damageTank(): right after the rival damage event, when the shot's skill record has a bonus
+this.emit({ type: 'skillShot', player, kinds: list, bonus, points: extra, x, y }); // x, y = the damaged tank
+
+// 3. src/audio/audio.ts: required, or tsc fails on `const unhandled: never = e`
+case 'skillShot':
+  this.queueSkill(e.player, e.kinds, e.points, e.x); // gathered per player for 110 ms into one fanfare
+  break;
+
+// 4. consumers: Fx callout (src/render/fx/skill.ts), HUD chip (hud/playerCard.ts), results (resultScreens.ts)
+
+// 5. tests (tests/skill.test.ts)
+const evs: GameEvent[] = [];
+game.events.on(e =&gt; evs.push(e));
+assert.equal(evs.filter(e =&gt; e.type === 'skillShot').length, 1);</code></pre>
+<p class="small">This is the shape of the real <code>skillShot</code> event (simplified); read <code>src/core/events.ts</code> and
+<code>Game.damageTank</code> for the exact code. <code>nearMiss</code> was added the same way.</p>
+
+<h3 id="ext-screen">Recipe: add a UI (menu) screen</h3>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  S1["src/contracts.ts: add id to MenuScreen (contract change)"]
+  S2["src/ui/menus/nameScreen.ts: class implements Screen"]
+  S3["src/ui/menus.ts: add instance to the list array in the Menus constructor, review back()"]
+  S4["src/ui/menus.css: mn- prefixed styles, base.css tokens, html.reduced-motion"]
+  S5["entry point: ctx.push(id), ctx.go(id) or menus.show(id)"]
+  S6["src/contracts.ts UiActions + src/main.ts actions literal (only if it needs app actions)"]
+  S7["sandbox/menus.ts: screen=id support"]
+  S1 --> S2 --> S3 --> S4
+  S2 --> S5
+  S5 -.-> S6
+  S3 --> S7
+</pre>
+<figcaption>Files to touch for a screen. The dashed step is only needed if the screen must ask the app shell to do something new (start a
+match, change settings); otherwise <code>ScreenCtx</code> already offers navigation and sounds.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  class Screen {
+    &lt;&lt;interface&gt;&gt;
+    +id MenuScreen
+    +el HTMLElement
+    +enter(state)
+    +leave()
+    +update(dt, state)
+    +back() bool
+    +initialFocus() HTMLElement
+  }
+  class ScreenCtx {
+    &lt;&lt;interface&gt;&gt;
+    +actions UiActions
+    +sound(s)
+    +push(screen)
+    +go(screen, state)
+    +back()
+    +hideAll()
+    +state() GameState
+    +current() MenuScreen
+  }
+  class Menus {
+    +show(screen, state)
+    +current() MenuScreen
+    +handleEvent(e, state)
+  }
+  class MainScreen
+  class SetupScreen
+  class PauseScreen
+  class SettingsScreen
+  class HelpScreen
+  class MatchOverScreen
+  class CreditsScreen {
+    new screen
+  }
+  Screen &lt;|.. MainScreen
+  Screen &lt;|.. SetupScreen
+  Screen &lt;|.. PauseScreen
+  Screen &lt;|.. SettingsScreen
+  Screen &lt;|.. HelpScreen
+  Screen &lt;|.. MatchOverScreen
+  Screen &lt;|.. CreditsScreen
+  Menus o-- Screen : list
+  Screen ..&gt; ScreenCtx : constructor(ctx)
+</pre>
+<figcaption>The screen framework in <code>src/ui/menus/dom.ts</code>. <code>leave</code>, <code>update</code> and <code>back</code> are optional.
+A new screen (here a hypothetical <code>CreditsScreen</code>) is one more <code>Screen</code> implementation registered in the <code>Menus</code>
+list. Mark children with <code>.st</code>; <code>stagger(root)</code> assigns <code>--i</code> for the staggered entrance animation.</figcaption>
+</figure>
+
+<pre><code class="language-ts">// src/ui/menus/creditsScreen.ts (hypothetical example)
+import type { GameState } from '../../core/types.ts';
+import { button, h, stagger, type Screen, type ScreenCtx } from './dom.ts';
+
+export class CreditsScreen implements Screen {
+  readonly id = 'credits' as const;          // after adding 'credits' to MenuScreen
+  readonly el: HTMLElement;
+  private readonly ctx: ScreenCtx;
+  private readonly backBtn: HTMLButtonElement;
+
+  constructor(ctx: ScreenCtx) {
+    this.ctx = ctx;                          // explicit field: no parameter properties
+    this.el = h('section', 'mn-screen mn-credits', { 'aria-label': 'Credits', role: 'dialog' });
+    this.backBtn = button({ label: 'Back', variant: 'ghost', cls: 'st', onClick: () =&gt; this.ctx.back() });
+    this.el.append(this.backBtn);
+    stagger(this.el);
+  }
+  enter(_state: GameState | null): void {}
+  initialFocus(): HTMLElement | null { return this.backBtn; }
+}</code></pre>
+<p>Check keyboard navigation (Tab trap, arrows, Esc) with
+<code>node scripts/shot.mjs "/sandbox/menus.html?screen=credits" --out shots/credits.png</code>. For a <b>HUD widget</b> instead, follow
+<code>src/ui/hud/*</code>: build the DOM in <code>mount</code>, write through <code>TextSlot</code>/<code>StyleSlot</code>/<code>ClassSlot</code> in
+<code>update</code> (they skip unchanged writes), react in <code>handleEvent</code>, style in <code>hud.css</code> with the <code>cc-</code> prefix.</p>
+
+<h3 id="ext-sound">Recipe: add a sound</h3>
+
+<p>All audio is synthesized at runtime with WebAudio. There are no sample files. A "sound" is a short recipe: a <code>Voice</code> taken from
+<code>Synth.voice({ group, x, gain, send })</code>, plus oscillators and noise bursts scheduled on it with the helpers in <code>src/audio/sfx.ts</code>
+(<code>tone</code>, <code>bell</code>, <code>noiseBurst</code>, <code>drop</code>, <code>metal</code>). There are three kinds of sound, and each has its
+own entry point.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  Q{"What triggers the sound?"}
+  Q -- "a GameEvent" --> E1["audio/audio.ts handleEvent: case calls an Sfx method"]
+  E1 --> E2["audio/sfx.ts: new Sfx method, e.g. outOfBounds(x)"]
+  Q -- "a weapon firing" --> F1["core/weapons.ts sound: SoundProfile, FIRE table base layer"]
+  F1 --> F2["audio/sfx.ts FIRE_EXTRA[weaponId]: optional character layer"]
+  Q -- "a UI interaction" --> U1["contracts.ts UiSound union (contract change)"]
+  U1 --> U2["audio/sfx.ts Sfx.ui switch: new case"]
+  U2 --> U3["caller: actions.uiSound(s) in hud/menus, ctx.sound(s) in screens"]
+  E2 --> V["Synth.voice(group, x, gain, send)"]
+  F2 --> V
+  U2 --> V
+  V --> CAP{"group cap reached? (boom 7, ui 6, sfx 20 ...; MAX_VOICES 72)"}
+  CAP -- yes --> STEAL["steal the oldest voice: 40 ms fade, no click"]
+  CAP -- no --> PLAY["schedule nodes, pan by world x"]
+  STEAL --> PLAY
+</pre>
+<figcaption>Files to touch for a sound, by trigger. The voice-group caps in <code>src/audio/synth.ts</code> (<code>GROUP_CAPS</code>) keep a
+burst of identical events (a cluster weapon's 9 starlets) from piling up into a wall of noise. Pick the group that matches the sound's role.</figcaption>
+</figure>
+
+<pre><code class="language-ts">// src/audio/sfx.ts: an event sound (pattern of the existing outOfBounds)
+outOfBounds(x: number): void {
+  const v = this.s.voice({ group: 'sfx', x, gain: 0.25, send: 0.3 });   // pan from world x, reverb send
+  noiseBurst(v, 'pink', v.t, 0.4, 0.05, 0.45, 'bandpass', 2000, 500, 1.5);
+}
+
+// src/audio/sfx.ts: a weapon character layer on top of its SoundProfile
+const FIRE_EXTRA: Partial&lt;Record&lt;WeaponId, FireLayer&gt;&gt; = {
+  ricochet: (v, t, k) =&gt; metal(v, vary(1400, 0.04), t + 0.01, 0.06 * k, 0.4),
+  // comet: (v, t, k) =&gt; ...   &lt;- where a new weapon's fire layer goes
+};</code></pre>
+
+<div class="callout tip">Audition sounds in <code>/sandbox/audio.html</code> (<code>window.__runAll()</code> plays every path) and
+<code>/sandbox/audio/gallery.html</code>. Presentation code may use <code>Math.random</code> (<code>vary</code>, <code>pick</code> in
+<code>synth.ts</code>), because audio is not part of the deterministic simulation.</div>
+
+<h3 id="ext-matrix">Change-impact matrix</h3>
+
+<table class="data">
+<thead><tr><th>File</th><th>Weapon</th><th>Biome</th><th>Event</th><th>Screen</th><th>Sound</th></tr></thead>
+<tbody>
+<tr><td><code>src/core/weapons.ts</code></td><td>required</td><td></td><td></td><td></td><td>profile</td></tr>
+<tr><td><code>src/core/biomes.ts</code></td><td></td><td>required</td><td></td><td></td><td></td></tr>
+<tr><td><code>src/core/events.ts</code></td><td></td><td></td><td>required</td><td></td><td></td></tr>
+<tr><td><code>src/contracts.ts</code></td><td></td><td></td><td></td><td>required (<code>MenuScreen</code>)</td><td>UI only (<code>UiSound</code>)</td></tr>
+<tr><td><code>src/sim/weapons.ts</code>, <code>game.ts</code></td><td>required</td><td></td><td>emit</td><td></td><td></td></tr>
+<tr><td><code>src/sim/ai.ts</code></td><td>forced (<code>POTENTIAL</code>)</td><td></td><td></td><td></td><td></td></tr>
+<tr><td><code>src/sim/terrainGen.ts</code></td><td></td><td>new style only</td><td></td><td></td><td></td></tr>
+<tr><td><code>src/render/bg/*</code>, <code>decor.ts</code></td><td></td><td>visual branches</td><td></td><td></td><td></td></tr>
+<tr><td><code>src/render/fx/*</code>, <code>entities/*</code></td><td>optional</td><td>review</td><td>optional</td><td></td><td></td></tr>
+<tr><td><code>src/audio/audio.ts</code></td><td></td><td>review</td><td>forced (<code>never</code>)</td><td></td><td>event route</td></tr>
+<tr><td><code>src/audio/sfx.ts</code></td><td>optional (<code>FIRE_EXTRA</code>)</td><td></td><td>optional</td><td></td><td>required</td></tr>
+<tr><td><code>src/audio/music.ts</code></td><td></td><td>forced (<code>BATTLE</code>)</td><td></td><td></td><td></td></tr>
+<tr><td><code>src/ui/icons.ts</code></td><td>forced (<code>WEAPON_PATHS</code>)</td><td></td><td></td><td></td><td></td></tr>
+<tr><td><code>src/ui/menus*</code>, <code>menus.css</code></td><td></td><td>setup chips</td><td>optional</td><td>required</td><td></td></tr>
+<tr><td><code>tests/</code>, <code>scripts/</code></td><td>counts + test</td><td>auto (soak)</td><td>assert</td><td>sandbox</td><td>sandbox</td></tr>
+</tbody>
+</table>
+<p>"forced" means <code>tsc</code> fails until you handle it; "required" means the feature does nothing without it.</p>
+</section>

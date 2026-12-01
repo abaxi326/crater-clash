@@ -320,3 +320,55 @@ export function cssAlpha(hex: string, alpha: number): string {
   const i = alpha <= 0 ? 0 : alpha >= 1 ? 32 : Math.round(alpha * 32);
   return arr[i];
 }
+
+/**
+ * Liquid bead (acid drops, molten gobs): an opaque coloured drop with a darker rim and a small white
+ * specular glint, for normal-blend particles that must keep their hue over bright skies. 24×24.
+ */
+const beadIds = new Map<string, number>();
+export function beadSprite(hex: string): number {
+  const hit = beadIds.get(hex);
+  if (hit !== undefined) return hit;
+  const id = register(`bead:${hex}`, 24, 24, (ctx, w) => {
+    const c = hexToRgb(hex);
+    const r = w / 2;
+    const g = ctx.createRadialGradient(r * 0.8, r * 0.75, 0, r, r, r);
+    g.addColorStop(0, rgbStr(mixRgb(c, WHITE, 0.45), 1));
+    g.addColorStop(0.55, rgbStr(c, 1));
+    g.addColorStop(0.85, rgbStr(mixRgb(c, [0, 0, 0], 0.35), 0.95));
+    g.addColorStop(1, rgbStr(mixRgb(c, [0, 0, 0], 0.4), 0));
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(r, r, r, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath();
+    ctx.arc(r * 0.72, r * 0.68, r * 0.18, 0, TAU);
+    ctx.fill();
+  });
+  beadIds.set(hex, id);
+  return id;
+}
+
+/**
+ * Flat irregular splotch (scorch decals): overlapping soft lobes of one colour, no lighting, so a
+ * stamp reads as a stain on the ground rather than a puff in the air. 64×64, 4 variants.
+ */
+export function blotchSprite(hex: string, variant: number): number {
+  return register(`blotch:${hex}:${variant}`, 64, 64, (ctx, w) => {
+    const c = hexToRgb(hex);
+    const r = w / 2;
+    for (let i = 0; i < 7; i++) {
+      const a = (i / 7) * TAU + h01(variant * 41 + i) * 1.2;
+      const d = i === 0 ? 0 : r * (0.18 + h01(variant * 7 + i * 5) * 0.32);
+      const lr = r * (0.28 + h01(variant * 3 + i * 11) * 0.24);
+      const x = r + Math.cos(a) * d, y = r + Math.sin(a) * d;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, lr);
+      g.addColorStop(0, rgbStr(c, 0.55));
+      g.addColorStop(0.7, rgbStr(c, 0.4));
+      g.addColorStop(1, rgbStr(c, 0));
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, w);
+    }
+  });
+}

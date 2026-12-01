@@ -1,0 +1,524 @@
+<section id="reference" data-title="Reference">
+<h2 id="ref-title">Reference: file map, glossary, constants, QA hooks</h2>
+
+<style>
+  #reference .ftree { font-family: var(--font-mono, monospace); font-size: 0.86rem; line-height: 1.55; border: 1px solid var(--stroke, rgba(255,255,255,.1)); border-radius: var(--r-m, 12px); padding: 0.75rem 1rem; background: var(--glass-light, rgba(255,255,255,.04)); }
+  #reference .ftree details { margin-left: 0.2rem; }
+  #reference .ftree details details { margin-left: 1.1rem; border-left: 1px dashed var(--stroke, rgba(255,255,255,.12)); padding-left: 0.6rem; }
+  #reference .ftree summary { cursor: pointer; color: var(--accent, #ffc457); font-weight: 600; list-style-position: outside; }
+  #reference .ftree summary .d { color: var(--text-dim, #aab); font-weight: 400; font-family: var(--font-ui, sans-serif); margin-left: 0.5rem; }
+  #reference .ftree ul { list-style: none; margin: 0.15rem 0 0.35rem 1.1rem; padding: 0; }
+  #reference .ftree li { margin: 0.05rem 0; }
+  #reference .ftree li code { color: var(--text, #fff); background: none; padding: 0; }
+  #reference .ftree li span { color: var(--text-dim, #aab); font-family: var(--font-ui, sans-serif); margin-left: 0.5rem; }
+  #reference .ftree .ext { color: var(--text-faint, #889); font-style: italic; }
+</style>
+
+<p class="lead">A lookup page for this codebase. It has an annotated map of the repository, the vocabulary the code and docs use, every
+tuning constant in <code>src/core/constants.ts</code>, and the QA surface: URL parameters and <code>window.__cc</code> hooks.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>~35k</b><span>lines in <code>src/</code> (TS + CSS)</span></div>
+  <div class="kpi"><b>5</b><span>source layers: core, sim, render, audio, ui</span></div>
+  <div class="kpi"><b>17</b><span>weapons in <code>WEAPON_ORDER</code></span></div>
+  <div class="kpi"><b>5 + 2</b><span>classic + space biomes</span></div>
+  <div class="kpi"><b>33</b><span><code>GameEvent</code> types</span></div>
+  <div class="kpi"><b>1920 &times; 1080</b><span>world units, y down</span></div>
+</div>
+
+<h3 id="ref-file-map">Annotated file map</h3>
+
+<p>Click a folder to expand it. Each annotation is taken from the file's header comment.</p>
+
+<div class="ftree">
+<details open><summary>crater-clash/<span class="d">repository root</span></summary>
+<ul>
+  <li><code>index.html</code><span>game entry: <code>#app &gt; #stage, #hud, #overlay</code>, font preloads, loads <code>/src/main.ts</code></span></li>
+  <li><code>package.json</code><span>npm scripts; devDependencies only (vite, typescript, playwright, mermaid)</span></li>
+  <li><code>tsconfig.json</code><span>strict, noEmit, <code>.ts</code> imports, erasableSyntaxOnly, verbatimModuleSyntax; include <code>src</code></span></li>
+  <li><code>vite.config.ts</code><span>dev :5180, preview :4180, strictPort; two inputs: <code>index.html</code>, <code>docs/index.html</code></span></li>
+  <li><code>Dockerfile</code>, <code>compose.yaml</code>, <code>docker/nginx.conf</code><span>node:24-alpine build, nginx:stable-alpine runtime, 8080:80</span></li>
+  <li><code>DESIGN.md</code><span>design and engineering brief: pillars, conventions, module ownership, rules</span></li>
+  <li><code>ARCHITECTURE.md</code><span>detailed architecture guide (the source of much of this portal)</span></li>
+  <li><code>README.md</code><span>player-facing overview, quick start, controls</span></li>
+  <li><code>public/fonts/</code><span>Outfit and DM Sans variable woff2 + OFL licences</span></li>
+</ul>
+<details><summary>src/<span class="d">the game</span></summary>
+<ul>
+  <li><code>main.ts</code><span>app shell: builds every module, fans out events, frame loop, app flow, settings, URL params, <code>window.__cc</code></span></li>
+  <li><code>contracts.ts</code><span>every module interface: <code>GameApi</code>, <code>RendererApi</code>, <code>FxApi</code>, <code>AudioApi</code>, <code>HudApi</code>, <code>MenusApi</code>, <code>InputApi</code>...</span></li>
+</ul>
+<details><summary>core/<span class="d">shared, DOM-free, deterministic data and helpers</span></summary>
+<ul>
+  <li><code>types.ts</code><span>game-state data model, owned by the sim, read by everything</span></li>
+  <li><code>events.ts</code><span><code>GameEvent</code> union (sim to presentation) and <code>EventBus</code></span></li>
+  <li><code>constants.ts</code><span>global tuning constants (see the table below)</span></li>
+  <li><code>weapons.ts</code><span>the arsenal: single source of truth for weapon data</span></li>
+  <li><code>biomes.ts</code><span>battlefield themes: palette, terrain shape, physics modifiers, ambience, grade</span></li>
+  <li><code>rules.ts</code><span>score-mode helpers: <code>shotsLeft</code>, <code>availableWeapons</code>, <code>tankWear</code>, <code>leader</code>, <code>gameProgress</code></span></li>
+  <li><code>gravity.ts</code><span><code>bodyAccel</code>, <code>bodyAt</code>, <code>surfacePull</code>, shared by sim and renderers</span></li>
+  <li><code>geometry.ts</code><span>tank geometry shared by sim and rendering (barrels, muzzles, hit boxes agree)</span></li>
+  <li><code>rng.ts</code><span>deterministic <code>Rng</code>, hashes, 1D/2D noise, fbm; never <code>Math.random</code> in the sim</span></li>
+  <li><code>time.ts</code><span><code>TimeControl</code>: hit-stop and slow motion, real to sim time</span></li>
+  <li><code>settings.ts</code><span>player settings, sanitized and persisted in <code>localStorage</code></span></li>
+  <li><code>math.ts</code>, <code>color.ts</code>, <code>teams.ts</code><span>smoothing and clamps, colour packing, team CSS prefix</span></li>
+</ul>
+</details>
+<details><summary>sim/<span class="d">deterministic simulation, runs in Node</span></summary>
+<ul>
+  <li><code>game.ts</code><span><code>Game implements GameApi</code>: phases, turns, tanks, projectiles, hazards, crates, CPU driver</span></li>
+  <li><code>physics.ts</code><span>flight integrator (exact for constant acceleration, velocity Verlet near bodies), swept collision, ballistic tracing</span></li>
+  <li><code>weapons.ts</code><span>weapon behaviours: flight modes, apex/contact/impact hooks, hazards, utilities; <code>SimCtx</code></span></li>
+  <li><code>ai.ts</code><span>CPU planner: real ballistics against the real terrain, angle &times; power grid, refinement</span></li>
+  <li><code>terrain.ts</code><span>destructible column-major RGBA bitmap, carving, collapse (<code>settle</code>), dirty rects</span></li>
+  <li><code>terrainGen.ts</code><span>procedural landforms per <code>TerrainStyle</code> and layered soil painters</span></li>
+  <li><code>bodies.ts</code><span>Gravity Well: deterministic placement of celestial bodies</span></li>
+  <li><code>islands.ts</code><span>interspace battlefields: one floating asteroid per tank, 1-3 drifting rocks, open space below (no floor, no collapse)</span></li>
+  <li><code>scenario.ts</code><span>test and sandbox helpers: <code>flatScenario</code>, <code>placeTank</code>, <code>runUntil</code></span></li>
+</ul>
+</details>
+<details><summary>render/<span class="d">Canvas2D scene + WebGL2 post FX</span></summary>
+<ul>
+  <li><code>renderer.ts</code><span><code>Renderer</code> = <code>RendererCore</code> bound to the real module factories</span></li>
+  <li><code>core/rendererCore.ts</code><span>owns canvases, camera, terrain layer, decor, overlay; per-frame order</span></li>
+  <li><code>core/autoQuality.ts</code><span>automatic quality tier stepping from frame-time windows</span></li>
+  <li><code>core/safeArea.ts</code><span>HUD safe area: how far the opaque HUD bands reach</span></li>
+  <li><code>camera.ts</code><span>contain-fit of the 1920&times;1080 world, trauma shake, zoom and focus</span></li>
+  <li><code>terrainLayer.ts</code><span>offscreen copy of the terrain bitmap kept in sync via dirty rects</span></li>
+  <li><code>decor.ts</code><span>biome decorations along the original surface (grass, trees, rocks...)</span></li>
+  <li><code>overlay.ts</code><span>in-world overlay: aim guide, ghost of the previous shot, markers</span></li>
+  <li><code>background.ts</code> + <code>bg/</code><span>sky, celestial sprites, parallax layers, clouds, ambient life, weather, deep space</span></li>
+  <li><code>tanks.ts</code> + <code>tanks/</code><span>baked supersampled tank sprites (hull, dome, barrel, wheels), palettes, springs</span></li>
+  <li><code>entities.ts</code> + <code>entities/</code><span>projectile painters per <code>ProjectileStyle</code>, ring-buffer trails, crates</span></li>
+  <li><code>fx.ts</code> + <code>fx/</code><span>effects system: explosions per <code>ExplosionKind</code>, event effects, hazards, popups, space FX</span></li>
+  <li><code>particles.ts</code>, <code>sprites.ts</code><span>pooled struct-of-arrays particles; pre-rendered glow and puff sprites</span></li>
+  <li><code>bodies.ts</code> + <code>bodies/</code><span>lit rotating planets, gas giants, moons, rings, black hole with accretion disk</span></li>
+  <li><code>flowLines.ts</code> + <code>flowLines/</code><span>animated streamlines of the bodies' pull (Gravity Well flow lines)</span></li>
+  <li><code>postfx.ts</code> + <code>postfx/shaders.ts</code><span>WebGL2 bloom (dual Kawase), shockwaves, lenses, grade, vignette, grain</span></li>
+</ul>
+</details>
+<details><summary>audio/<span class="d">procedural WebAudio, no samples</span></summary>
+<ul>
+  <li><code>audio.ts</code><span><code>AudioEngine implements AudioApi</code>: mixer, event routing (exhaustive), ducking</span></li>
+  <li><code>synth.ts</code><span>noise buffers, <code>Voice</code> graphs, voice groups and stealing</span></li>
+  <li><code>sfx.ts</code><span>one-shot recipes: fire table, booms, impacts, UI sounds</span></li>
+  <li><code>loops.ts</code><span>continuous sounds from state: shell whistles, engine, hazards</span></li>
+  <li><code>music.ts</code><span>generative score with a lookahead scheduler; one mood per biome</span></li>
+</ul>
+</details>
+<details><summary>ui/<span class="d">DOM HUD, menus and input over the canvas</span></summary>
+<ul>
+  <li><code>hud.ts</code> + <code>hud/</code><span>player cards, wind and turn gauge, control dock, weapon picker, banners, toasts</span></li>
+  <li><code>menus.ts</code> + <code>menus/</code><span>title, setup, pause, settings, help, results; <code>Screen</code> framework in <code>menus/dom.ts</code></span></li>
+  <li><code>input.ts</code><span>keyboard and pointer input for the battlefield</span></li>
+  <li><code>icons.ts</code><span>inline SVG icon set incl. <code>WEAPON_PATHS</code></span></li>
+  <li><code>base.css</code>, <code>hud.css</code>, <code>menus.css</code><span>tokens; <code>cc-</code> HUD and <code>mn-</code> menu prefixes</span></li>
+</ul>
+</details>
+</details>
+<details><summary>tests/<span class="d">node:test suites, sim only</span></summary>
+<ul>
+  <li><code>game.test.ts</code>, <code>weapons.test.ts</code>, <code>ai.test.ts</code>, <code>terrain.test.ts</code>, <code>gravity.test.ts</code>, <code>bodies.test.ts</code>, <code>islands.test.ts</code>, <code>interspace.test.ts</code>, <code>skill.test.ts</code></li>
+</ul>
+</details>
+<details><summary>scripts/<span class="d">headless-Chrome harnesses and QA probes</span></summary>
+<ul>
+  <li><code>shot.mjs</code>, <code>playtest.mjs</code>, <code>score-game.mjs</code>, <code>attract-check.mjs</code>, <code>gravity-shots.mjs</code><span>maintained harnesses</span></li>
+  <li><code>qa-*.mjs</code>, <code>qa-perf-*.js</code><span class="ext">60 one-off probes by QA lens</span></li>
+</ul>
+</details>
+<details><summary>sandbox/<span class="d">dev-only pages per module (never built)</span></summary>
+<ul>
+  <li><code>*.html</code> + <code>*.ts</code><span>audio, background, bodies, entities, flowlines, fx, fx-space, hud, menus, postfx, render, sim, tanks, terrain</span></li>
+  <li><code>hud/</code>, <code>menus/</code>, <code>fx/</code>, <code>postfx/</code>, <code>render/</code><span>fakes, stubs and <code>steps-*.json</code> for <code>shot.mjs</code></span></li>
+  <li><code>sim/</code>, <code>sim-bench.ts</code><span>Node-only soak, smoke, stall, plan checks and a planner benchmark</span></li>
+</ul>
+</details>
+<details><summary>docs/<span class="d">this engineering portal (second Vite page)</span></summary>
+<ul>
+  <li><code>index.html</code>, <code>portal.ts</code>, <code>portal.css</code><span>shell: loads sections, builds navigation, renders Mermaid</span></li>
+  <li><code>sections/NN-name.html</code><span>content fragments, loaded in filename order</span></li>
+  <li><code>labs/</code><span>live labs (terrain, ballistics, events) running the real <code>src/sim</code> code</span></li>
+  <li><code>tsconfig.json</code><span>separate type-check: <code>npx tsc -p docs</code></span></li>
+</ul>
+</details>
+<details><summary>shots/, dist/<span class="d">harness output and build output (git-ignored)</span></summary>
+<ul><li class="ext">generated; safe to delete</li></ul>
+</details>
+</details>
+</div>
+
+<h3 id="ref-contracts">Contracts and implementers</h3>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class GameApi { &lt;&lt;interface&gt;&gt; }
+  class RendererApi { &lt;&lt;interface&gt;&gt; }
+  class BackgroundApi { &lt;&lt;interface&gt;&gt; }
+  class TankRendererApi { &lt;&lt;interface&gt;&gt; }
+  class EntityRendererApi { &lt;&lt;interface&gt;&gt; }
+  class FxApi { &lt;&lt;interface&gt;&gt; }
+  class PostFxApi { &lt;&lt;interface&gt;&gt; }
+  class AudioApi { &lt;&lt;interface&gt;&gt; }
+  class HudApi { &lt;&lt;interface&gt;&gt; }
+  class MenusApi { &lt;&lt;interface&gt;&gt; }
+  class InputApi { &lt;&lt;interface&gt;&gt; }
+  GameApi &lt;|.. Game : sim/game.ts
+  RendererApi &lt;|.. RendererCore : render/core/rendererCore.ts
+  RendererCore &lt;|-- Renderer : render/renderer.ts
+  BackgroundApi &lt;|.. Background : render/background.ts
+  TankRendererApi &lt;|.. TankRenderer : render/tanks.ts
+  EntityRendererApi &lt;|.. EntityRenderer : render/entities.ts
+  FxApi &lt;|.. Fx : render/fx.ts
+  PostFxApi &lt;|.. PostFx : render/postfx.ts createPostFx()
+  AudioApi &lt;|.. AudioEngine : audio/audio.ts
+  HudApi &lt;|.. Hud : ui/hud.ts
+  MenusApi &lt;|.. Menus : ui/menus.ts
+  InputApi &lt;|.. Input : ui/input.ts
+</pre>
+<figcaption>Every interface in <code>src/contracts.ts</code> and the class that implements it. <code>Renderer</code> is
+<code>RendererCore</code> bound to the default module factories, which is how <code>sandbox/render.html</code> can swap in stubs. <code>PostFx</code>
+is not exported; it is created through <code>createPostFx()</code>, which returns <code>null</code> without WebGL2.</figcaption>
+</figure>
+
+<h3 id="ref-coordinates">World coordinates and angles</h3>
+
+<figure>
+<svg viewBox="0 0 760 360" role="img" aria-labelledby="ref-coord-t" style="width:100%;max-width:760px;height:auto" font-family="DM Sans, sans-serif">
+  <title id="ref-coord-t">World coordinate system: 1920 by 1080, y down, angles in degrees with 0 right, 90 up, 180 left</title>
+  <defs><marker id="ref-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+  <rect x="40" y="30" width="480" height="270" fill="rgba(110,231,255,0.06)" stroke="currentColor" stroke-opacity=".5"/>
+  <path d="M40 255 Q120 215 200 240 T360 230 T520 250 L520 300 L40 300 Z" fill="rgba(255,196,87,0.22)"/>
+  <rect x="40" y="293.5" width="480" height="6.5" fill="rgba(255,116,72,0.55)"/>
+  <line x1="40" y1="30" x2="150" y2="30" stroke="currentColor" stroke-width="2" marker-end="url(#ref-ar)"/>
+  <line x1="40" y1="30" x2="40" y2="120" stroke="currentColor" stroke-width="2" marker-end="url(#ref-ar)"/>
+  <text x="155" y="35" font-size="12" fill="currentColor">+x</text>
+  <text x="46" y="135" font-size="12" fill="currentColor">+y (down)</text>
+  <text x="44" y="24" font-size="11" fill="currentColor">(0, 0)</text>
+  <text x="470" y="318" font-size="11" fill="currentColor">(1920, 1080)</text>
+  <text x="200" y="316" font-size="11" fill="currentColor">bedrock: bottom BEDROCK_ROWS = 26 rows</text>
+  <g transform="translate(160 236)">
+    <rect x="-18" y="-12" width="36" height="12" rx="3" fill="#ff7448"/>
+    <line x1="0" y1="-12" x2="34" y2="-46" stroke="#ff7448" stroke-width="4"/>
+  </g>
+  <g transform="translate(672 190)" fill="currentColor">
+    <circle r="3"/>
+    <line x1="0" y1="0" x2="90" y2="0" stroke="currentColor" stroke-width="2" marker-end="url(#ref-ar)"/>
+    <line x1="0" y1="0" x2="0" y2="-90" stroke="currentColor" stroke-width="2" marker-end="url(#ref-ar)"/>
+    <line x1="0" y1="0" x2="-90" y2="0" stroke="currentColor" stroke-width="2" marker-end="url(#ref-ar)"/>
+    <line x1="0" y1="0" x2="55" y2="-55" stroke="#ffc457" stroke-width="2" marker-end="url(#ref-ar)"/>
+    <path d="M40 0 A40 40 0 0 0 28.3 -28.3" fill="none" stroke="#ffc457"/>
+    <text x="95" y="4" font-size="12">0&#176;</text>
+    <text x="-12" y="-96" font-size="12">90&#176;</text>
+    <text x="-122" y="4" font-size="12">180&#176;</text>
+    <text x="46" y="-20" font-size="11" fill="#ffc457">45&#176;</text>
+    <text x="-95" y="40" font-size="11">world-absolute degrees</text>
+    <text x="-95" y="56" font-size="11">barrel rotation = -angle * DEG</text>
+    <text x="-95" y="72" font-size="11">ANGLE_MIN 0, ANGLE_MAX 180</text>
+  </g>
+</svg>
+<figcaption>World units are terrain pixels: the world is <code>WORLD_W &times; WORLD_H</code> = 1920 &times; 1080 with y growing downward. Aim angles are
+world-absolute (not relative to facing): 0 points right, 90 straight up, 180 left. That is why a canvas barrel rotation is <code>-angle * DEG</code>.
+The sky is unbounded; projectiles are removed only past <code>OUT_OF_BOUNDS_MARGIN</code> beyond the left, right or bottom edge.</figcaption>
+</figure>
+
+<h3 id="ref-glossary">Glossary</h3>
+
+<figure>
+<pre class="mermaid">
+mindmap
+  root((Vocabulary))
+    Rules
+      score mode
+      direct hit
+      owner immunity
+      turn skip
+      lastShot
+      crate
+    Simulation
+      fixed timestep
+      settle and collapse
+      bedrock
+      hazard
+      wear
+    Gravity Well
+      body
+      bodyAccel
+      body impact
+      slingshot
+      lens
+      interspace
+      flow lines
+      gravity weight
+      skill shot
+    Presentation
+      dirty rect
+      trauma
+      hit-stop
+      slow-mo
+      post FX
+      quality tier
+    App
+      attract mode
+      contract
+      sandbox
+      QA hooks
+</pre>
+<figcaption>The glossary grouped by layer. Rules and simulation terms come from <code>src/core</code> and <code>src/sim</code>, presentation terms from
+<code>src/render</code> and <code>src/core/time.ts</code>, app terms from <code>src/main.ts</code>.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Term</th><th>Meaning</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><b>Attract mode</b></td><td>The CPU-vs-CPU demo battle behind the main menu (<code>config.attract = true</code>; Azure, hard, vs Blaze, normal). It never emits <code>matchOver</code>; it starts a new game <code>ATTRACT_NEXT_GAME_DELAY</code> (4 s) after one ends and alternates Classic and Gravity Well.</td><td><code>main.ts</code> <code>attractConfig()</code>, <code>sim/game.ts</code></td></tr>
+<tr><td><b>Bedrock</b></td><td>The bottom <code>BEDROCK_ROWS</code> (26) terrain rows, which can never be carved, so tanks stay inside the world.</td><td><code>sim/terrain.ts</code></td></tr>
+<tr><td><b>Biome</b></td><td>A battlefield theme (<code>BiomeDef</code>): terrain style, gravity and wind scales, palette, grade, weather, music.</td><td><code>core/biomes.ts</code></td></tr>
+<tr><td><b>Body</b></td><td>A Gravity Well celestial object (<code>GravityBody</code>): <code>planet</code>, <code>gasGiant</code>, <code>moon</code> or <code>blackHole</code>. Fixed for the whole game; pulls every projectile.</td><td><code>core/types.ts</code>, <code>sim/bodies.ts</code></td></tr>
+<tr><td><b>bodyAccel</b></td><td>Total pull of all bodies at a point: a softened inverse-square law, capped at <code>MAX_BODY_ACCEL</code>. Writes into an <code>out</code> vector (no allocation). Shared by projectiles, the aim guide, the CPU and flow lines.</td><td><code>core/gravity.ts</code></td></tr>
+<tr><td><b>bodyPull</b></td><td>A weapon's gravity weight: the multiplier on the bodies' pull (heavy &lt; 1 bends less, light &gt; 1 bends more). Drift gravity is not scaled.</td><td><code>core/weapons.ts</code></td></tr>
+<tr><td><b>Comet</b></td><td>The Gravity Well weapon that replaces Faultline: damage = 30 &times; clamp(impact speed / launch speed, 0.6, 2.4).</td><td><code>core/weapons.ts</code></td></tr>
+<tr><td><b>Body impact</b></td><td>A projectile absorbed by a body: event <code>bodyImpact</code>, no crater, no damage, no hazards.</td><td><code>sim/weapons.ts</code></td></tr>
+<tr><td><b>Collapse / settle</b></td><td>Unsupported terrain falls column by column (<code>Terrain.settle(dt)</code>) and conserves mass. Also the <code>settle</code> game phase, which waits until terrain, tanks and hazards are quiet.</td><td><code>sim/terrain.ts</code>, <code>sim/game.ts</code></td></tr>
+<tr><td><b>Contract</b></td><td>An interface in <code>src/contracts.ts</code> that a module implements (<code>implements XApi</code>).</td><td><code>contracts.ts</code></td></tr>
+<tr><td><b>Crate</b></td><td>A parachuting supply drop; collecting it (by blast or projectile) gives one bonus shot of a weapon.</td><td><code>sim/game.ts</code></td></tr>
+<tr><td><b>Direct hit</b></td><td>A projectile that touched the tank's hit circle (<code>TANK_HIT_RADIUS</code>); it deals the full damage <code>D</code>. Otherwise splash falls off with distance.</td><td><code>sim/game.ts</code></td></tr>
+<tr><td><b>Dirty rect</b></td><td>The half-open rectangle of terrain changed since the last upload; <code>Terrain.takeDirty()</code> returns and clears it, and the terrain layer re-uploads only that region. <code>version</code> increments on every edit.</td><td><code>sim/terrain.ts</code>, <code>render/terrainLayer.ts</code></td></tr>
+<tr><td><b>Fixed timestep</b></td><td>Flight physics advances in substeps no longer than <code>MAX_SUBSTEP</code> (1/240 s), so shots land identically at any frame rate.</td><td><code>sim/game.ts</code>, <code>sim/physics.ts</code></td></tr>
+<tr><td><b>Flow lines</b></td><td>Animated streamlines of the bodies' combined pull, drawn behind the bodies in Gravity Well (<code>FlowLines</code>).</td><td><code>render/flowLines.ts</code></td></tr>
+<tr><td><b>FxHooks</b></td><td>Camera and time effects the FX layer may request: shake, shockwave, chroma, flash, hit-stop, slow-mo, focus.</td><td><code>contracts.ts</code></td></tr>
+<tr><td><b>Hazard</b></td><td>A lingering weapon effect in <code>state.hazards</code>: <code>lava</code>, <code>tesla</code>, <code>singularity</code>, <code>beam</code> or <code>quake</code>.</td><td><code>core/types.ts</code></td></tr>
+<tr><td><b>Hit-stop</b></td><td>A brief freeze of simulation time on heavy hits: <code>TimeControl.hitStop(s)</code>, clamped to 0.25 s; <code>step()</code> returns 0 while it lasts.</td><td><code>core/time.ts</code></td></tr>
+<tr><td><b>Interspace</b></td><td>Gravity Well battlefields where each tank stands on its own floating asteroid, at different heights, with open space below (<code>terrain.floor</code> false). Tanks are anchored and there are no crates.</td><td><code>sim/islands.ts</code></td></tr>
+<tr><td><b>lastShot</b></td><td>The event for the game's final shot; triggers the FINAL SHOT banner and the slow-motion finale.</td><td><code>core/events.ts</code></td></tr>
+<tr><td><b>Lens</b></td><td>A post-processing distortion around a black hole or gas giant (<code>Lens</code> in <code>PostFxFrame</code>); the 2D fallback draws without it.</td><td><code>render/postfx.ts</code></td></tr>
+<tr><td><b>Owner immunity</b></td><td>The first <code>OWNER_IMMUNITY</code> = 0.15 s of flight, during which a projectile cannot hit its own tank.</td><td><code>sim/physics.ts</code></td></tr>
+<tr><td><b>Post FX</b></td><td>The WebGL2 pass: bloom, shockwave refraction, lenses, grade, vignette, grain. <code>?nopost=1</code> or no WebGL2 selects the 2D path.</td><td><code>render/postfx.ts</code></td></tr>
+<tr><td><b>Quality tier</b></td><td><code>low</code>, <code>medium</code>, <code>high</code> or <code>auto</code>; scales particles, bloom levels and effects. Auto steps down on bad frame windows (the step-up rule is being revised).</td><td><code>core/settings.ts</code>, <code>render/core/autoQuality.ts</code></td></tr>
+<tr><td><b>Sandbox</b></td><td>A dev-only page that mounts one module with fakes: <code>/sandbox/&lt;name&gt;.html</code>.</td><td><code>sandbox/</code></td></tr>
+<tr><td><b>Score mode</b></td><td>The rule set: no health, each weapon fired once, every point of damage scores for the opponent (self-hits and falls feed the rival; shields deny points).</td><td><code>core/events.ts</code>, <code>core/rules.ts</code></td></tr>
+<tr><td><b>Slingshot</b></td><td>A pass within <code>SLINGSHOT_RANGE</code> (2.2) &times; a body's radius; emitted once per body per projectile (bit mask in <code>p.data.sling</code>).</td><td><code>sim/weapons.ts</code></td></tr>
+<tr><td><b>Skill shot</b></td><td>Damage dealt to the rival by a shot whose path earned a bonus (slingshot, orbit, event horizon, long shot, bank shot): extra points = round(points &times; bonus), emitted as <code>skillShot</code>.</td><td><code>sim/physics.ts</code>, <code>sim/game.ts</code></td></tr>
+<tr><td><b>Slow-mo</b></td><td><code>TimeControl.slowMo(scale, seconds)</code>: scale clamped to [0.05, 1], held, then eased back to 1 over the last 35%.</td><td><code>core/time.ts</code></td></tr>
+<tr><td><b>Trauma</b></td><td>The camera shake intensity in [0, 1]; impacts add trauma, it decays at 1.15 per second, and shake amplitude is <code>trauma&#178;</code>, so small hits barely shake and big ones punch.</td><td><code>render/camera.ts</code></td></tr>
+<tr><td><b>Turn skip</b></td><td>When the next player has no shots left (the rival got crate bonus shots), the current player goes again (<code>turnSkip</code>).</td><td><code>sim/game.ts</code></td></tr>
+<tr><td><b>Velocity Verlet</b></td><td>The symplectic integrator used once body pull is present, so orbits stay stable; constant-acceleration flights use an exact step.</td><td><code>sim/physics.ts</code></td></tr>
+<tr><td><b>Wear</b></td><td>Cosmetic battle damage on a tank: <code>tankWear()</code> = <code>clamp(damageTaken / WEAR_FULL_DAMAGE, 0, 1)</code>; tank sprites are baked per wear tier.</td><td><code>core/rules.ts</code>, <code>render/tanks/sprites.ts</code></td></tr>
+<tr><td><b>World units</b></td><td>Terrain pixels; 1920 &times; 1080, y down, angles in world-absolute degrees.</td><td><code>core/constants.ts</code></td></tr>
+</tbody>
+</table>
+
+<h4 id="ref-formulas">Key formulas</h4>
+
+<div class="formula">speed(power) = MIN_MUZZLE_SPEED + (MAX_MUZZLE_SPEED &minus; MIN_MUZZLE_SPEED) &middot; power / 100 = 170 + 9.5 &middot; power &nbsp; px/s</div>
+<div class="formula">a<sub>bodies</sub>(p) = &Sigma;<sub>i</sub> &mu;<sub>i</sub> &middot; d<sub>i</sub> / (|d<sub>i</sub>|&#178; + s<sub>i</sub>&#178;)<sup>3/2</sup>, &nbsp; s<sub>i</sub> = r<sub>i</sub> &middot; GRAVITY_SOFTENING, &nbsp; |a| &le; MAX_BODY_ACCEL = 9000</div>
+<div class="formula">a<sub>flight</sub> = ( wind &middot; WIND_ACCEL &middot; windScale , GRAVITY &middot; biome.gravityScale &middot; weapon.gravityScale ) + a<sub>bodies</sub></div>
+<div class="formula">fall damage = min(FALL_DAMAGE_MAX, round((fall &minus; FALL_DAMAGE_THRESHOLD) &middot; FALL_DAMAGE_PER_PX)) &nbsp; for fall &gt; 36 px (not during the intro drop)</div>
+<div class="formula">simDt = paused ? 0 : TimeControl.step(min(realDt, 0.1)) &middot; debugScale &nbsp; (debugScale is set by <code>__cc.setTimeScale</code>)</div>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  RAF["requestAnimationFrame(now)"] --> RD["realDt = clamp((now - last) / 1000, 0, 0.1)"]
+  RD --> P{"game.state.paused?"}
+  P -- yes --> Z["simDt = 0"]
+  P -- no --> TC["TimeControl.step(realDt): 0 during hit-stop, x scale during slow-mo"]
+  TC --> DS["x debugScale (__cc.setTimeScale, default 1)"]
+  DS --> SIM["game.update(simDt): accumulator, MAX_SUBSTEP = 1/240 s"]
+  Z --> SIM
+  RD --> PRES["input, HUD, menus: real time"]
+  SIM --> REN["renderer.render: frameInfo.realDt and frameInfo.dt"]
+  SIM --> AUD["audio.update(simDt, state, time.scale)"]
+</pre>
+<figcaption>The three clocks in one picture. Input, HUD and menus run on real time. Simulation time is real time filtered by hit-stop, slow-mo
+and the QA debug scale. The renderer receives both clocks, and audio follows simulation time and the current time scale, so slow-mo also
+slows the sound. Physics then subdivides simulation time into fixed substeps. Clamping <code>realDt</code> to 0.1 s keeps a background tab from
+producing one giant step.</figcaption>
+</figure>
+
+<h3 id="ref-constants">Constants quick reference (<code>src/core/constants.ts</code>)</h3>
+
+<table class="data">
+<thead><tr><th>Group</th><th>Constant</th><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td rowspan="4">World</td><td><code>WORLD_W</code></td><td>1920</td><td>World width (terrain pixels)</td></tr>
+<tr><td><code>WORLD_H</code></td><td>1080</td><td>World height; y grows downward</td></tr>
+<tr><td><code>BEDROCK_ROWS</code></td><td>26</td><td>Bottom rows that can never be destroyed</td></tr>
+<tr><td><code>SOLID_ALPHA</code></td><td>128</td><td>Terrain alpha at or above this is solid; lower non-zero alpha is anti-aliased edge</td></tr>
+<tr><td rowspan="8">Ballistics</td><td><code>GRAVITY</code></td><td>520 px/s&#178;</td><td>Base gravity, times the biome's <code>gravityScale</code></td></tr>
+<tr><td><code>WIND_ACCEL</code></td><td>7.5 px/s&#178;</td><td>Horizontal acceleration per unit of wind</td></tr>
+<tr><td><code>MAX_WIND</code></td><td>10</td><td>Wind range [-10, 10]; positive blows right</td></tr>
+<tr><td><code>MIN_MUZZLE_SPEED</code></td><td>170 px/s</td><td>Muzzle speed at power 0</td></tr>
+<tr><td><code>MAX_MUZZLE_SPEED</code></td><td>1120 px/s</td><td>Muzzle speed at power 100</td></tr>
+<tr><td><code>MAX_SUBSTEP</code></td><td>1/240 s</td><td>Largest physics substep</td></tr>
+<tr><td><code>PROJECTILE_MAX_AGE</code></td><td>14 s</td><td>Safety-net lifetime (classic)</td></tr>
+<tr><td><code>OUT_OF_BOUNDS_MARGIN</code></td><td>220</td><td>Removal distance beyond left, right or bottom edge; the sky is unbounded</td></tr>
+<tr><td rowspan="12">Tanks</td><td><code>TANK_SCALE</code></td><td>1.3</td><td>Uniform size multiplier over the <code>BASE_*</code> art units (~56 &times; 30)</td></tr>
+<tr><td><code>TANK_HALF_WIDTH</code></td><td>28 &times; 1.3 = 36.4</td><td>Half hull width</td></tr>
+<tr><td><code>TANK_HULL_HEIGHT</code></td><td>22 &times; 1.3 = 28.6</td><td>Hull height</td></tr>
+<tr><td><code>TURRET_PIVOT_HEIGHT</code></td><td>21 &times; 1.3 = 27.3</td><td>Turret pivot above the ground contact point</td></tr>
+<tr><td><code>BARREL_LENGTH</code></td><td>34 &times; 1.3 = 44.2</td><td>Barrel length (muzzle position)</td></tr>
+<tr><td><code>TANK_CENTER_HEIGHT</code></td><td>12 &times; 1.3 = 15.6</td><td>Centre for direct hits and blast distance</td></tr>
+<tr><td><code>TANK_HIT_RADIUS</code></td><td>21 &times; 1.3 = 27.3</td><td>Direct-hit circle radius</td></tr>
+<tr><td><code>WEAR_FULL_DAMAGE</code></td><td>300</td><td>Damage at which a tank looks fully battered (cosmetic)</td></tr>
+<tr><td><code>FUEL_PER_GAME</code> / <code>DRIVE_SPEED</code></td><td>600 / 72</td><td>Drive distance per game; drive speed (units/s)</td></tr>
+<tr><td><code>MAX_CLIMB_SLOPE</code></td><td>1.15</td><td>Steepest drivable slope (dy/dx)</td></tr>
+<tr><td><code>FALL_DAMAGE_THRESHOLD</code> / <code>_PER_PX</code> / <code>_MAX</code></td><td>36 / 0.22 / 30</td><td>Fall damage model</td></tr>
+<tr><td><code>ANGLE_MIN..MAX</code>, <code>POWER_MIN..MAX</code>, <code>EDGE_PADDING</code></td><td>0..180, 0..100, ceil(36.4 + 10) = 47</td><td>Control ranges; closest a tank may get to a side edge</td></tr>
+<tr><td rowspan="5">Pacing</td><td><code>INTRO_TIME</code></td><td>2.2 s</td><td>Intro drop before the first turn</td></tr>
+<tr><td><code>SETTLE_MIN_TIME</code></td><td>0.55 s</td><td>Minimum settle phase</td></tr>
+<tr><td><code>TURN_END_TIME</code></td><td>0.45 s</td><td>Pause between turns</td></tr>
+<tr><td><code>GAME_OVER_DELAY</code></td><td>0.7 s</td><td>Sim seconds after the last shot settles before <code>matchOver</code></td></tr>
+<tr><td><code>ATTRACT_NEXT_GAME_DELAY</code></td><td>4 s</td><td>Attract mode restarts after this</td></tr>
+<tr><td rowspan="15">Gravity Well and skill shots</td><td><code>GRAVITY_SOFTENING</code></td><td>0.6</td><td>Softening length as a fraction of body radius</td></tr>
+<tr><td><code>MAX_BODY_ACCEL</code></td><td>9000 px/s&#178;</td><td>Cap on total body pull</td></tr>
+<tr><td><code>PROJECTILE_MAX_AGE_GRAVITY</code></td><td>20 s</td><td>Lifetime in Gravity Well (shots may orbit)</td></tr>
+<tr><td><code>SLINGSHOT_RANGE</code></td><td>2.2</td><td>Slingshot pass distance, times body radius</td></tr>
+<tr><td><code>GRAVITY_AIM_GUIDE_MAX</code></td><td>420</td><td>The Gravity Well aim guide stops after this many px of path, whatever the setting</td></tr>
+<tr><td><code>ISLAND_MIN_HEIGHT_GAP</code></td><td>150</td><td>Minimum height difference between the two home asteroids (<code>sim/islands.ts</code>)</td></tr>
+<tr><td><code>SLINGSHOT_BONUS</code> / <code>SLINGSHOT_MAX</code></td><td>0.25 / 3</td><td>Skill bonus per distinct body slingshotted, up to 3 bodies</td></tr>
+<tr><td><code>ORBIT_RANGE</code> / <code>ORBIT_BONUS</code></td><td>3 / 0.5</td><td>Orbit counts when 270&deg; are swept within 3 radii</td></tr>
+<tr><td><code>EVENT_HORIZON_RANGE</code> / <code>_BONUS</code></td><td>1.7 / 0.4</td><td>Black-hole skim (escaping) within 1.7 radii</td></tr>
+<tr><td><code>LONG_SHOT_DISTANCE</code> / <code>_BONUS</code></td><td>2600 / 0.2</td><td>Flight path length for a long shot</td></tr>
+<tr><td><code>BANK_SHOT_BONUS</code></td><td>0.2</td><td>A Ricochet rebound or Skipstone skip</td></tr>
+<tr><td><code>SKILL_BONUS_CAP</code></td><td>1.5</td><td>Cap on the summed bonus fraction</td></tr>
+<tr><td><code>NEAR_MISS_DISTANCE</code></td><td>70</td><td>Blast edge to rival hull gap that emits <code>nearMiss</code></td></tr>
+<tr><td>biome <code>gravityScale</code> (space)</td><td>0.2</td><td>Drift gravity in Nebula Drift and Galactic Core (104 px/s&#178;)</td></tr>
+<tr><td rowspan="6">Crates</td><td><code>CRATE_CHANCE_PER_TURN</code></td><td>0.15</td><td>Drop chance at each <code>turnEnd</code></td></tr>
+<tr><td><code>MAX_CRATES</code></td><td>2</td><td>On the field at once</td></tr>
+<tr><td><code>CRATES_PER_GAME</code></td><td>4</td><td>Drops per game</td></tr>
+<tr><td><code>CRATE_CUTOFF_SHOTS</code></td><td>6</td><td>No drops once this few shots remain</td></tr>
+<tr><td><code>CRATE_FALL_SPEED</code></td><td>62</td><td>Parachute descent speed</td></tr>
+<tr><td><code>CRATE_SIZE</code></td><td>22</td><td>Crate size</td></tr>
+</tbody>
+</table>
+
+<div class="callout note"><b>Sim-local constants</b> live next to the code that uses them, for example in <code>src/sim/game.ts</code>:
+<code>FLIGHT_TIMEOUT</code> 15 s (gravity: <code>PROJECTILE_MAX_AGE_GRAVITY + 8</code>), <code>SETTLE_TIMEOUT</code> 9 s, <code>MAX_PROJECTILES</code> 64,
+<code>MAX_HAZARDS</code> 64, <code>MAX_LAVA</code> 48; in <code>src/sim/physics.ts</code>: <code>OWNER_IMMUNITY</code> 0.15 s; in
+<code>src/sim/weapons.ts</code>: <code>LAVA_DAMAGE_CAP</code> 24, <code>AEGIS_CAP</code> 60, <code>RICOCHET_MIN_SPEED</code> 70. Values in this table may be
+retuned (balance work is ongoing); the source file is authoritative.</div>
+
+<h3 id="ref-url-params">URL parameters</h3>
+
+<p><code>src/main.ts</code> parses these once at module load. A <b>flag</b> is on when the parameter is present and its value is neither
+<code>0</code> nor <code>false</code> (<code>qFlag()</code>). Invalid values are ignored rather than rejected.</p>
+
+<table class="data">
+<thead><tr><th>Param</th><th>Values</th><th>Effect</th></tr></thead>
+<tbody>
+<tr><td><code>play</code></td><td><code>cpu</code>, <code>duel</code>, <code>attract</code></td><td><code>cpu</code>/<code>duel</code> skip the menus: <code>startMatch(qaConfig(play))</code>. <code>attract</code> runs the demo battle without the main menu. Anything else: attract battle plus main menu.</td></tr>
+<tr><td><code>mode</code></td><td><code>classic</code>, <code>gravity</code></td><td>Game mode. Without it, a space <code>biome</code> (<code>nebula</code>, <code>galaxy</code>) implies <code>gravity</code>. In attract it sets only the first game's mode.</td></tr>
+<tr><td><code>biome</code></td><td>an id in <code>BIOME_IDS</code> or <code>SPACE_BIOME_IDS</code>, or <code>random</code></td><td>Battlefield. A biome from the other mode's family is treated as <code>random</code> by <code>Game.startGame()</code>.</td></tr>
+<tr><td><code>seed</code></td><td>finite number</td><td>Master seed (<code>&gt;&gt;&gt; 0</code>): reproducible games.</td></tr>
+<tr><td><code>difficulty</code></td><td><code>easy</code>, <code>normal</code>, <code>hard</code></td><td>CPU difficulty for <code>qaConfig()</code> (default <code>normal</code>).</td></tr>
+<tr><td><code>weapon</code></td><td>a <code>WeaponId</code></td><td>On every <code>roundStart</code>, both tanks get at least 9 ammo of it and select it (QA).</td></tr>
+<tr><td><code>quality</code></td><td><code>low</code>, <code>medium</code>, <code>high</code>, <code>auto</code></td><td>Session-only override of <code>settings.quality</code>.</td></tr>
+<tr><td><code>nopost</code></td><td>flag</td><td>Session-only <code>postFx = false</code>: the 2D fallback path.</td></tr>
+<tr><td><code>fps</code></td><td>flag</td><td>Session-only <code>showFps = true</code>.</td></tr>
+<tr><td><code>mute</code></td><td>flag</td><td>Master volume 0; never persisted.</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  URL["location.search"] --> B{"biome param"}
+  B -- "random" --> BR["urlBiome = random"]
+  B -- "in BIOME_IDS or SPACE_BIOME_IDS" --> BV["urlBiome = id"]
+  B -- "missing or invalid" --> BN["urlBiome = null"]
+  URL --> M{"mode param"}
+  M -- "classic or gravity" --> MV["urlMode = value"]
+  M -- "missing" --> MS{"urlBiome is a space biome?"}
+  MS -- yes --> MG["urlMode = gravity"]
+  MS -- no --> MN["urlMode = null (classic default)"]
+  URL --> PL{"play param"}
+  PL -- "cpu or duel" --> SM["startMatch(qaConfig(play)): menus skipped"]
+  PL -- "attract" --> SA["startAttract(), no main menu"]
+  PL -- "other or none" --> SAM["startAttract() + menus.show('main')"]
+  URL --> OV["quality, nopost, fps: session overrides merged over stored settings"]
+</pre>
+<figcaption>Parameter resolution at boot. Overrides are applied as <code>{ ...stored, ...overrides }</code> and are never written back to
+<code>localStorage</code> unless the player changes the setting in the UI.</figcaption>
+</figure>
+
+<pre><code class="language-text">http://127.0.0.1:5180/?play=cpu
+http://127.0.0.1:5180/?play=duel&amp;biome=frost&amp;seed=7
+http://127.0.0.1:5180/?play=cpu&amp;mode=gravity&amp;biome=galaxy&amp;difficulty=hard
+http://127.0.0.1:5180/?play=attract&amp;mute=1&amp;quality=low&amp;fps=1
+http://127.0.0.1:5180/?play=duel&amp;weapon=sunbeam&amp;nopost=1</code></pre>
+
+<h3 id="ref-qa-hooks"><code>window.__cc</code> QA hooks</h3>
+
+<table class="data">
+<thead><tr><th>Member</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>game</code>, <code>renderer</code>, <code>audio</code>, <code>hud</code>, <code>menus</code>, <code>time</code>, <code>input</code></td><td>The live module instances.</td></tr>
+<tr><td><code>mode</code></td><td>Getter for the shell's <code>AppMode</code>: <code>'boot'</code>, <code>'menu'</code> or <code>'match'</code>.</td></tr>
+<tr><td><code>start(config?: Partial&lt;MatchConfig&gt;)</code></td><td><code>startMatch({ ...qaConfig('cpu'), ...config })</code>, e.g. <code>__cc.start({ mode: 'gravity', biome: 'galaxy', seed: 42 })</code>.</td></tr>
+<tr><td><code>fire(angle, power, weapon?)</code></td><td>Fires the active tank (human or CPU). Returns <code>false</code> unless the phase is <code>aiming</code> and not paused, or if <code>weapon</code> is spent. Clamps angle to 0-180 and power to 0-100.</td></tr>
+<tr><td><code>skip(seconds)</code></td><td>Fast-forwards synchronously with <code>tick(1/60, 1/60, true)</code> per step, rendering each step.</td></tr>
+<tr><td><code>setTimeScale(n)</code></td><td>Sets <code>debugScale</code>, which multiplies sim time; <code>0</code> freezes the simulation.</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  F["__cc.fire(angle, power, weapon?)"] --> P{"phase is aiming and not paused?"}
+  P -- no --> R0["return false"]
+  P -- yes --> W{"weapon given?"}
+  W -- yes --> A{"ammo of weapon above 0?"}
+  A -- no --> R0
+  A -- yes --> SEL["t.weapon = weapon"]
+  W -- no --> CL
+  SEL --> CL["t.angle = clamp(angle, 0, 180), t.power = clamp(power, 0, 100)"]
+  CL --> C{"game.canControl()? (human turn)"}
+  C -- yes --> GF["return game.fire()"]
+  C -- no --> CPU["CPU turn: private fireActive() via a cast (QA only)"]
+</pre>
+<figcaption><code>fire()</code> respects the score-mode rule (a spent weapon is refused), so scripted play follows the same one-shot-each
+rules as a player. Taking over a CPU turn is what lets <code>score-game.mjs</code> and the portal's labs drive both sides.</figcaption>
+</figure>
+
+<pre><code class="language-js">// Useful console one-liners (dev server, any page of the game)
+__cc.game.state.phase                      // 'intro' | 'aiming' | 'flight' | 'settle' | 'turnEnd' | 'matchOver'
+__cc.game.state.tanks.map(t =&gt; t.score)    // scores
+__cc.game.events.on(e =&gt; console.log(e))   // live event stream
+__cc.renderer.stats()                      // { fps, frameMs, particles, postFx }
+__cc.audio.debug()                         // AudioContext state, voices, loops, peak
+__cc.setTimeScale(4)                       // 4x simulation speed
+__cc.start({ mode: 'gravity', biome: 'nebula', seed: 11 })
+__cc.fire(62, 80, 'trident'); __cc.skip(3)</code></pre>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> intro: newMatch / startGame
+  intro --> aiming: INTRO_TIME 2.2 s, tanks landed
+  aiming --> flight: fire()
+  flight --> settle: projectiles and hazards resolved
+  settle --> turnEnd: quiet and SETTLE_MIN_TIME
+  turnEnd --> aiming: TURN_END_TIME, next player (or turnSkip)
+  settle --> matchOver: last shot settled, GAME_OVER_DELAY (not in attract)
+  matchOver --> [*]
+</pre>
+<figcaption><code>GamePhase</code> quick reference, the value you will read most often through <code>__cc.game.state.phase</code>. <code>fire()</code>
+only works in <code>aiming</code>. In attract mode the game never reaches <code>matchOver</code>; a new game starts after
+<code>ATTRACT_NEXT_GAME_DELAY</code>.</figcaption>
+</figure>
+
+<h4 id="ref-sandbox-hooks">Other page hooks</h4>
+<table class="data">
+<thead><tr><th>Hook</th><th>Page</th><th>Use</th></tr></thead>
+<tbody>
+<tr><td><code>window.__hud.*</code></td><td><code>/sandbox/hud.html</code></td><td>Drive the HUD over a fake game (<code>auto</code>, <code>damage</code>, <code>picker</code>, <code>turn</code> ...)</td></tr>
+<tr><td><code>window.__fx.seek(t)</code>, <code>window.__sp.seek</code></td><td><code>/sandbox/fx.html</code>, <code>/sandbox/fx-space.html</code></td><td>Scrub effect timelines</td></tr>
+<tr><td><code>window.__audio</code>, <code>window.__runAll()</code></td><td><code>/sandbox/audio.html</code></td><td>Audition every sound path</td></tr>
+<tr><td><code>window.__qa</code></td><td>injected by <code>scripts/score-game.mjs</code></td><td>Rules ledger, terrain hash, body aiming</td></tr>
+<tr><td><code>window.__att</code>, <code>window.__gw</code></td><td>injected by <code>attract-check.mjs</code>, <code>gravity-shots.mjs</code></td><td>Per-game records; seed finder for body kinds</td></tr>
+</tbody>
+</table>
+</section>

@@ -1,5 +1,5 @@
 /**
- * Floating-text bitmaps (damage numbers, heal amounts, pickup labels). Each label is rendered once
+ * Floating-text bitmaps (score popups, BLOCKED amounts, pickup labels). Each label is rendered once
  * at event time into a small canvas at 2× resolution, with a dark outline, a vertical gradient
  * fill and a soft drop shadow, then drawn as a sprite every frame.
  */
@@ -28,6 +28,13 @@ export interface TextPart {
   weight?: number;
   /** Draw a small hexagon glyph before the text (shield). */
   hex?: boolean;
+  /** Coloured halo behind the glyphs (score popups). */
+  glow?: string;
+}
+
+function colorWithAlpha(hex: string, a: number): string {
+  const [r, g, b] = hexToRgb(hex);
+  return `rgba(${r},${g},${b},${a})`;
 }
 
 function lighten(hex: string, k: number): string {
@@ -36,8 +43,8 @@ function lighten(hex: string, k: number): string {
 }
 
 /** Convenience: part whose gradient top is a lightened version of `fill`. */
-export function part(text: string, size: number, fill: string, weight = 800, hex = false): TextPart {
-  return { text, size, fill, top: lighten(fill, 0.65), weight, hex };
+export function part(text: string, size: number, fill: string, weight = 800, hex = false, glow?: string): TextPart {
+  return { text, size, fill, top: lighten(fill, 0.65), weight, hex, glow };
 }
 
 /**
@@ -45,7 +52,7 @@ export function part(text: string, size: number, fill: string, weight = 800, hex
  */
 export function renderText(lines: TextPart[][], outline = '#160d12'): TextBitmap {
   const measure = document.createElement('canvas').getContext('2d')!;
-  const pad = 10;
+  const pad = lines.some(l => l.some(p => p.glow)) ? 18 : 10;
   const gap = 4;
   const lineW: number[] = [];
   const lineH: number[] = [];
@@ -82,7 +89,7 @@ export function renderText(lines: TextPart[][], outline = '#160d12'): TextBitmap
       }
       const tw = ctx.measureText(p.text).width;
       // Soft drop shadow (one-off at bitmap creation, never per frame), then a crisp outline.
-      ctx.lineWidth = Math.max(3, p.size * 0.2);
+      ctx.lineWidth = Math.max(3, p.size * 0.24);
       ctx.strokeStyle = outline;
       ctx.save();
       ctx.shadowColor = 'rgba(0,0,0,0.45)';
@@ -90,6 +97,16 @@ export function renderText(lines: TextPart[][], outline = '#160d12'): TextBitmap
       ctx.shadowOffsetY = p.size * 0.03;
       ctx.strokeText(p.text, x, cy);
       ctx.restore();
+      if (p.glow) {
+        // Soft coloured halo so the points read on bright and dark skies alike.
+        ctx.save();
+        ctx.shadowColor = p.glow;
+        ctx.shadowBlur = p.size * 0.5;
+        ctx.strokeStyle = colorWithAlpha(p.glow, 0.4);
+        ctx.strokeText(p.text, x, cy);
+        ctx.strokeText(p.text, x, cy);
+        ctx.restore();
+      }
       ctx.strokeText(p.text, x, cy);
       const g = ctx.createLinearGradient(0, cy - p.size / 2, 0, cy + p.size / 2);
       g.addColorStop(0, p.top);

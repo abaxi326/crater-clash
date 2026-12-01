@@ -8,7 +8,7 @@ import type { EventBus, GameEvent } from './core/events.ts';
 import type { Vec2 } from './core/math.ts';
 import type { Quality, Settings } from './core/settings.ts';
 import type { TeamColors } from './core/teams.ts';
-import type { GameState, MatchConfig, PlayerIndex, TankState } from './core/types.ts';
+import type { GameState, MatchConfig, PlayerIndex, TankState, TerrainLayout } from './core/types.ts';
 import type { WeaponId } from './core/weapons.ts';
 
 // =====================================================================================
@@ -18,10 +18,11 @@ import type { WeaponId } from './core/weapons.ts';
 export interface GameApi {
   readonly state: GameState;
   readonly events: EventBus;
-  /** Starts a new match at round 1. Emits matchStart and roundStart. */
+  /**
+   * Starts a new game (score mode: one battlefield, every weapon once per player, higher score wins).
+   * Emits matchStart and roundStart.
+   */
   newMatch(config: MatchConfig): void;
-  /** From 'roundOver' when the match is undecided: starts the next round. */
-  nextRound(): void;
   /** Advances the simulation by dt seconds (already time-scaled). No-op while paused or dt ≤ 0. */
   update(dt: number): void;
   setPaused(paused: boolean): void;
@@ -35,7 +36,7 @@ export interface GameApi {
   adjustPower(delta: number): void;
   /** Hold-to-drive intent (consumes fuel); 0 stops. Ignored without control. */
   setMove(dir: -1 | 0 | 1): void;
-  /** Selects a weapon with ammo > 0. Ignored without control. */
+  /** Selects a weapon with shots left. Ignored without control. */
   selectWeapon(id: WeaponId): void;
   /** Next / previous weapon with ammo > 0 (wraps). */
   cycleWeapon(dir: 1 | -1): void;
@@ -181,6 +182,16 @@ export interface Shockwave {
   strength: number;
 }
 
+/** Gravitational lens (black holes): pulls the image toward its centre. Same units as Shockwave. */
+export interface Lens {
+  x: number;
+  y: number;
+  /** Influence radius as a fraction of the canvas height. */
+  radius: number;
+  /** 0..1 */
+  strength: number;
+}
+
 export interface PostFxFrame {
   /** Real seconds since boot. */
   time: number;
@@ -192,6 +203,8 @@ export interface PostFxFrame {
   /** Additive flash colour (0..1 floats) and amount 0..1. */
   flash: { r: number; g: number; b: number; amount: number };
   shockwaves: readonly Shockwave[];
+  /** Gravitational lenses (Gravity Well black holes); optional. */
+  lenses?: readonly Lens[];
   /** Film grain 0..1. */
   grain: number;
   quality: Quality;
@@ -243,7 +256,7 @@ export interface RendererApi {
   render(state: GameState, game: GameApi, frame: RenderFrame): void;
   /** Forward every game event here (FX, entities, camera, terrain glow). */
   handleEvent(e: GameEvent, state: GameState): void;
-  /** Call after newMatch()/nextRound() so caches (terrain bitmap, biome) rebuild. */
+  /** Call on every roundStart (newMatch() and each attract restart) so caches (terrain bitmap, biome) rebuild. */
   onRoundStart(state: GameState): void;
   resize(): void;
   /** Viewport CSS pixels (clientX/clientY) → world units. */
@@ -252,7 +265,8 @@ export interface RendererApi {
   worldToScreen(x: number, y: number): Vec2;
   applySettings(settings: Settings): void;
   stats(): RenderStats;
-  thumbnail(biome: BiomeId, width: number, height: number): HTMLCanvasElement;
+  /** Biome card, or (optional `layout`) a real preview of that Classic layout in the biome. */
+  thumbnail(biome: BiomeId, width: number, height: number, layout?: TerrainLayout | 'random'): HTMLCanvasElement;
 }
 
 // =====================================================================================
@@ -283,7 +297,6 @@ export interface AudioApi {
 /** Callbacks from UI into the app shell (implemented in src/main.ts). */
 export interface UiActions {
   startMatch(config: MatchConfig): void;
-  nextRound(): void;
   rematch(): void;
   quitToMenu(): void;
   pause(): void;
@@ -292,7 +305,7 @@ export interface UiActions {
   getSettings(): Settings;
   uiSound(sound: UiSound): void;
   /** Biome preview canvas for setup cards (null if unavailable). */
-  thumbnail(biome: BiomeId, width: number, height: number): HTMLCanvasElement | null;
+  thumbnail(biome: BiomeId, width: number, height: number, layout?: TerrainLayout | 'random'): HTMLCanvasElement | null;
 }
 
 /** src/ui/hud.ts — `export class Hud implements HudApi`; constructor(actions: UiActions). */
@@ -300,7 +313,7 @@ export interface HudApi {
   /** Builds DOM inside root (#hud). */
   mount(root: HTMLElement): void;
   setVisible(visible: boolean): void;
-  /** Reset per-match visuals (health chips, banners) at match/round start. */
+  /** Reset per-game visuals (scores, banners, toasts) at game start. */
   reset(state: GameState): void;
   /** Every frame while in a match. Diff against previous values; avoid layout thrash. */
   update(state: GameState, game: GameApi, dt: number): void;
@@ -309,13 +322,13 @@ export interface HudApi {
   isWeaponPickerOpen(): boolean;
 }
 
-export type MenuScreen = 'none' | 'main' | 'setup' | 'pause' | 'settings' | 'help' | 'roundOver' | 'matchOver';
+export type MenuScreen = 'none' | 'main' | 'setup' | 'pause' | 'settings' | 'help' | 'matchOver';
 
 /** src/ui/menus.ts — `export class Menus implements MenusApi`; constructor(actions: UiActions). */
 export interface MenusApi {
   /** Builds DOM inside root (#overlay). */
   mount(root: HTMLElement): void;
-  /** Shows a screen ('none' hides all). roundOver/matchOver read results from state. */
+  /** Shows a screen ('none' hides all). matchOver reads final scores and stats from state. */
   show(screen: MenuScreen, state?: GameState): void;
   current(): MenuScreen;
   /** Esc/back: closes the top-most screen when that makes sense; returns true if handled. */

@@ -14,14 +14,14 @@
  *   --base <url>          Server (default http://127.0.0.1:5180).
  *
  * Relies on the QA hooks in DESIGN.md §10 (?play=duel&biome&seed&weapon&mute, window.__cc).
- * Prints a JSON summary per weapon (aim used, hp before/after, console errors). Exit code 2 on any error.
+ * Prints a JSON summary per weapon (aim used, scores before/after, console errors). Exit code 2 on any error.
  */
 import { chromium } from 'playwright';
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const ALL = ['ember', 'thunderhead', 'trident', 'starfall', 'fireworks', 'skipper', 'ricochet', 'burrower', 'seeker',
-  'magma', 'tesla', 'singularity', 'sunbeam', 'faultline', 'earthmaker', 'repair', 'aegis', 'blink'];
+  'magma', 'tesla', 'singularity', 'sunbeam', 'faultline', 'earthmaker', 'aegis', 'blink'];
 
 const argv = process.argv.slice(2);
 const opt = (name, fallback) => {
@@ -43,6 +43,8 @@ const AIM_SEARCH = `(() => {
   const g = window.__cc.game, s = g.state;
   const me = s.tanks[s.activePlayer], foe = s.tanks[1 - s.activePlayer];
   const dir = foe.x > me.x ? 1 : -1;
+  // Instant weapons (Aegis) have no trajectory, so aimGuide() is empty: fire with the current aim.
+  const current = { angle: me.angle, power: me.power, d: null, instant: true };
   let best = null;
   for (let a = 25; a <= 70; a += 2.5) {
     for (let p = 15; p <= 100; p += 1) {
@@ -55,7 +57,8 @@ const AIM_SEARCH = `(() => {
       if (!best || d < best.d) best = { angle: me.angle, power: me.power, d: Math.round(d) };
     }
   }
-  return best;
+  if (!best) { g.setAngle(current.angle); g.setPower(current.power); }
+  return best ?? current;
 })()`;
 
 const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required'] });
@@ -67,12 +70,12 @@ try {
     const errors = [];
     page.on('console', m => { if (m.type() === 'error' && !m.text().startsWith('Failed to load resource')) errors.push(m.text()); });
     page.on('pageerror', e => errors.push(String(e.stack || e.message)));
-    const entry = { weapon, fired: false, aim: null, hpBefore: null, hpAfter: null, errors };
+    const entry = { weapon, fired: false, aim: null, scoresBefore: null, scoresAfter: null, errors };
     try {
       await page.goto(`${base}/?play=duel&biome=${biome}&seed=${seed}&weapon=${weapon}&mute=1`, { waitUntil: 'load' });
       await page.waitForFunction(() => window.__cc && window.__cc.game && window.__cc.game.canControl(), null, { timeout: 20000 });
       entry.aim = await page.evaluate(AIM_SEARCH);
-      entry.hpBefore = await page.evaluate(() => window.__cc.game.state.tanks.map(t => t.hp));
+      entry.scoresBefore = await page.evaluate(() => window.__cc.game.state.tanks.map(t => t.score));
       entry.fired = await page.evaluate(([a, p, w]) => window.__cc.fire(a, p, w) !== false, [entry.aim.angle, entry.aim.power, weapon]);
       let elapsed = 0;
       for (let i = 0; i < frames.length; i++) {
@@ -80,7 +83,7 @@ try {
         elapsed = frames[i];
         await page.screenshot({ path: `${outDir}/${weapon}-${i + 1}.png` });
       }
-      entry.hpAfter = await page.evaluate(() => window.__cc.game.state.tanks.map(t => t.hp));
+      entry.scoresAfter = await page.evaluate(() => window.__cc.game.state.tanks.map(t => t.score));
       entry.phase = await page.evaluate(() => window.__cc.game.state.phase);
     } catch (err) {
       errors.push(`harness: ${err.message}`);

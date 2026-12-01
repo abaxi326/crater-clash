@@ -1,0 +1,1491 @@
+<section id="simulation" data-title="Simulation (LLD)">
+<h2 id="sim-title">Low-level design: the simulation</h2>
+
+<p class="lead"><code>src/sim/</code> is a deterministic, DOM-free physics and rules engine. It advances in exact fixed steps of
+<code>MAX_SUBSTEP</code> = 1/240 s, collides swept segments against a destructible bitmap, tank hit circles and celestial bodies, runs 17
+weapon behaviours and 5 hazard kinds, scores every point of damage, and plays the CPU opponent with the very same integrator. This
+section walks through every subsystem down to formulas, memory layouts and constants, each checked against the code.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>240 Hz</b><span>fixed physics step (<code>MAX_SUBSTEP</code>)</span></div>
+  <div class="kpi"><b>1920&times;1080</b><span>world px = terrain pixels</span></div>
+  <div class="kpi"><b>8.3 MB</b><span>terrain bitmap (<code>Uint32Array</code>, 2,073,600 px)</span></div>
+  <div class="kpi"><b>520</b><span>base gravity px/s&sup2;</span></div>
+  <div class="kpi"><b>17 + 5</b><span>weapons + hazard kinds</span></div>
+  <div class="kpi"><b>330 / 150k</b><span>CPU budget: traces (classic) / steps (gravity)</span></div>
+</div>
+
+<h3 id="sim-modules">Module map</h3>
+
+<table class="data">
+<thead><tr><th>File</th><th>Lines</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>game.ts</code></td><td>~1225</td><td><code>class Game implements GameApi</code>: phases, fixed timestep, tanks, blasts and scoring, crates, CPU turn driver, aim guide, attract chaining.</td></tr>
+<tr><td><code>physics.ts</code></td><td>~443</td><td><code>integrate</code>, <code>stepFlight</code>, <code>sweep</code>, <code>sweepBodies</code>, <code>traceBallistic</code>, tread/support/tip helpers, <code>TankTargets</code>.</td></tr>
+<tr><td><code>weapons.ts</code></td><td>~670</td><td><code>updateProjectile</code>, <code>updateHazard</code>, <code>finishHazard</code>, <code>applyUtility</code>; the <code>SimCtx</code> service interface.</td></tr>
+<tr><td><code>ai.ts</code></td><td>~623</td><td><code>planShot()</code>, <code>class Planner</code>, <code>SKILL</code>, weapon valuation, <code>planBlink</code>, <code>dumpShot</code>, <code>bestDrive</code>, <code>planStats</code>.</td></tr>
+<tr><td><code>terrain.ts</code></td><td>~486</td><td><code>class Terrain</code>: column-major bitmap, queries, carve/fill/mound edits, collapse, dirty tracking.</td></tr>
+<tr><td><code>terrainGen.ts</code></td><td>~346</td><td><code>generateTerrain</code>, <code>makeDirtPainter</code>, <code>makeBasaltPainter</code>.</td></tr>
+<tr><td><code>bodies.ts</code></td><td>~101</td><td><code>generateBodies()</code> for Gravity Well.</td></tr>
+<tr><td><code>scenario.ts</code></td><td>small</td><td>Tests and sandboxes only: <code>flatScenario</code>, <code>flatTerrain</code>, <code>placeTank</code>, <code>runUntil</code>.</td></tr>
+<tr><td><code>islands.ts</code></td><td>~190</td><td>Interspace asteroid battlefields for Gravity Well (terrain style <code>'islands'</code>, called by <code>generateTerrain</code>).</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  subgraph core["src/core (shared, pure)"]
+    C1["constants.ts"]
+    C2["weapons.ts WEAPONS"]
+    C3["biomes.ts BIOMES"]
+    C4["rng.ts Rng, hashInt, noise"]
+    C5["gravity.ts bodyAccel"]
+    C6["geometry.ts muzzle, centre"]
+    C7["rules.ts shotsLeft"]
+    C8["events.ts EventBus"]
+  end
+  subgraph sim["src/sim"]
+    GM["game.ts Game"]
+    PH["physics.ts"]
+    WP["weapons.ts"]
+    AI["ai.ts planShot"]
+    TR["terrain.ts Terrain"]
+    TG["terrainGen.ts"]
+    BD["bodies.ts"]
+    SC["scenario.ts (tests)"]
+  end
+  GM --&gt; PH &amp; WP &amp; AI &amp; TR &amp; TG &amp; BD
+  WP --&gt; PH
+  AI --&gt; PH
+  PH --&gt; TR
+  TG --&gt; TR
+  BD --&gt; TR
+  SC --&gt; GM
+  GM --&gt; C1 &amp; C2 &amp; C3 &amp; C4 &amp; C6 &amp; C7 &amp; C8
+  PH --&gt; C5
+  WP --&gt; C2
+  AI --&gt; C6
+</pre>
+<figcaption>Dependencies point one way: <code>game.ts</code> orchestrates, <code>physics.ts</code> is the shared kernel used by live
+projectiles (<code>weapons.ts</code>), the aim guide and the CPU (<code>ai.ts</code>), and <code>terrain.ts</code> depends on nothing but
+constants. Nothing in <code>src/sim</code> imports from <code>src/render</code>, <code>src/audio</code> or <code>src/ui</code>, which is
+why the whole sim runs under <code>node --test</code>.</figcaption>
+</figure>
+
+<h3 id="sim-game-class">The <code>Game</code> class and its collaborators</h3>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class GameApi {
+    &lt;&lt;interface&gt;&gt;
+    +state: GameState
+    +events: EventBus
+    +newMatch(config)
+    +update(dt)
+    +setPaused(p)
+    +canControl() bool
+    +setAngle(deg) / adjustAngle(d)
+    +setPower(p) / adjustPower(d)
+    +setMove(dir)
+    +selectWeapon(id) / cycleWeapon(dir)
+    +fire() bool
+    +aimGuide(maxLength) Vec2[]
+    +lastShotPath(player) Vec2[]
+  }
+  class Game {
+    -rng: Rng
+    -aiRng: Rng
+    -stepAcc: number
+    -endTimer: number
+    -moveIntent: -1, 0, 1
+    -teeter: 2 numbers
+    -fallBy: 2 PlayerIndex or null
+    -cpu: CpuTurn
+    -memory: 2 AiMemory
+    -targets: TankTargets
+    -ctx: SimCtx
+    -startGame()
+    -beginTurn(player)
+    -nextTurn()
+    -endGame()
+    -phaseLogic()
+    -substep(h)
+    -tankStep(t, h, active) bool
+    -land(t, y)
+    -blast(x, y, r, dmg, weapon, kind, owner, primary, direct, carve)
+    -damageTank(target, amount, weapon, direct, by)
+    -spawnProjectile(...) ProjectileState
+    -spawnHazard(...) HazardState
+    -teleport(player, x)
+    -pushTank(player, dx)
+    -forceResolve()
+    -forceGround()
+    -maybeSpawnCrate()
+    -crateStep(h)
+    -cpuUpdate(dt)
+  }
+  class SimCtx {
+    &lt;&lt;interface&gt;&gt;
+    +state: GameState
+    +rng: Rng
+    +emit(e)
+    +blast(...)
+    +damageTank(...)
+    +spawnProjectile(...)
+    +spawnHazard(...)
+    +teleport(p, x)
+    +pushTank(p, dx)
+    +raiseMound(x, r, h)
+    +fillBasalt(x, y, r)
+    +collectCratesRect(...)
+    +lavaTaken: 2 numbers
+  }
+  class physics {
+    &lt;&lt;module&gt;&gt;
+    +integrate(b, ax, ay, dt)
+    +stepFlight(b, ax, ay, bodies, dt, pull)
+    +sweep(terrain, targets, segment, out) bool
+    +sweepBodies(bodies, segment, out) bool
+    +traceBallistic(...) TraceResult
+    +treadRest / hullRest / supportMask
+    +tipDirection / surfaceStep / groundTilt
+  }
+  class weapons {
+    &lt;&lt;module&gt;&gt;
+    +updateProjectile(ctx, p, dt, targets)
+    +updateHazard(ctx, h, dt)
+    +finishHazard(ctx, h)
+    +applyUtility(ctx, player, weapon)
+  }
+  class ai {
+    &lt;&lt;module&gt;&gt;
+    +planShot(state, player, difficulty, rng, memory, allowDrive) ShotPlan
+  }
+  class Planner {
+    +shoot(w, angle, power, fine) Sol
+    +solve(w, angles, powerStep, refine, best) Sol
+    +safe(sol, radius) bool
+  }
+  class Terrain {
+    +px: Uint32Array
+    +isSolid(x, y) bool
+    +surfaceY(x, fromY) number
+    +carveCircle(cx, cy, r, scorch) number
+    +fillCircle / raiseMound / carveRect
+    +settle(dt) number
+    +settleAll(max)
+    +takeDirty() Rect
+  }
+  class terrainGen {
+    &lt;&lt;module&gt;&gt;
+    +generateTerrain(biome, seed) GeneratedTerrain
+    +makeDirtPainter(biome, seed)
+    +makeBasaltPainter(seed)
+  }
+  class bodies {
+    &lt;&lt;module&gt;&gt;
+    +generateBodies(seed, terrain, spawns, biome) GravityBody[]
+  }
+  class scenario {
+    &lt;&lt;module&gt;&gt;
+    +flatScenario(options) Game
+    +placeTank(game, index, x)
+    +runUntil(game, pred, maxSeconds, dt)
+  }
+  GameApi &lt;|.. Game
+  Game *-- SimCtx : builds closure object
+  Game ..&gt; physics
+  Game ..&gt; weapons : per substep
+  Game ..&gt; ai : CPU_PLAN
+  ai ..&gt; Planner
+  Planner ..&gt; physics : traceBallistic
+  weapons ..&gt; SimCtx : services
+  weapons ..&gt; physics
+  Game ..&gt; terrainGen : startGame
+  Game ..&gt; bodies : startGame (gravity)
+  Game o-- Terrain : state.terrain
+  scenario ..&gt; Game
+</pre>
+<figcaption><code>SimCtx</code> is the seam between the orchestrator and behaviours: the constructor builds one object whose methods
+are arrow closures over the <code>Game</code>'s private methods (with <code>state</code> and <code>rng</code> as getters, because both are
+replaced each game). Weapon code can blast, damage, spawn and teleport, but cannot touch phases, turns or the CPU.</figcaption>
+</figure>
+
+<h3 id="sim-turns">Game setup and turn rules</h3>
+
+<p><code>startGame()</code> (see the setup flowchart in the data-model section) places each tank at <code>gen.spawns[i]</code>,
+<code>INTRO_DROP</code> = 260 px above the ground and airborne, with angle 45&deg; / 135&deg;, power 60, <code>fuel</code> 600,
+<code>weapon = 'ember'</code> and <code>ammo = startingAmmo(mode)</code> (one shot of each of the 17 weapons of
+<code>arsenalFor(mode)</code>, so a game is 34 shots without crates; Gravity Well swaps Faultline for the Comet and has no crates).</p>
+
+<div class="formula">
+turn 1: &nbsp; wind = round<sub>0.1</sub>( clamp( U(&minus;10, 10) &middot; windScale, &minus;10, 10 ) )<br/>
+turn n &gt; 1: &nbsp; wind = round<sub>0.1</sub>( clamp( wind + U(&minus;3, 3) &middot; windScale, &minus;10, 10 ) )
+</div>
+
+<p>Wind is drawn from the gameplay <code>rng</code> in <code>beginTurn()</code>, which also increments <code>turn</code>, sets
+<code>activePlayer</code>, moves the selection off an empty weapon (<code>nextAvailable</code>), arms the CPU driver and emits
+<code>turnStart</code>. On the Moon and in space (<code>windScale</code> 0) wind is always 0.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  F["fire() (human) or CPU_HOLD done"] --&gt; CC{"canControl()?&lt;br/&gt;aiming, not paused, not CPU"}
+  CC -- no --&gt; X["return false"]
+  CC -- yes --&gt; FA["fireActive()"]
+  FA --&gt; AM{"ammo[weapon] &gt; 0?"}
+  AM -- no --&gt; NX["weapon = nextAvailable()"]
+  AM -- yes --&gt; DEC
+  NX --&gt; DEC["ammo--, stats.shots++, recoil = 1&lt;br/&gt;stop driving, cpuThinking = false&lt;br/&gt;reset hitThisShot, lavaTaken"]
+  DEC --&gt; EF["emit fire (muzzle x, y)"]
+  EF --&gt; LS{"both arsenals empty&lt;br/&gt;and not yet announced?"}
+  LS -- yes --&gt; ELS["emit lastShot"]
+  LS -- no --&gt; INS
+  ELS --&gt; INS{"weapon.instant?"}
+  INS -- "yes (aegis)" --&gt; UT["applyUtility: utility, shieldUp&lt;br/&gt;setPhase settle"]
+  INS -- no --&gt; SP["spawnProjectile at muzzlePoint&lt;br/&gt;v = muzzleVelocity(angle, power)&lt;br/&gt;mode = beacon or ballistic"]
+  SP --&gt; FL["track path, setPhase flight"]
+</pre>
+<figcaption><code>fireActive()</code>. The shot's path is recorded every <code>PATH_SPACING</code> (10 px) for
+<code>lastShotPath()</code>, which the overlay draws as the previous-shot ghost.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  TE["turnEnd for 0.45 s"] --&gt; NT["nextTurn()"]
+  NT --&gt; O{"rival has shots?"}
+  O -- yes --&gt; B1["beginTurn(rival)"]
+  O -- no --&gt; C{"current player has shots?&lt;br/&gt;(crate bonus)"}
+  C -- yes --&gt; SK["emit turnSkip(rival)&lt;br/&gt;beginTurn(current)"]
+  C -- no --&gt; ST["setPhase settle&lt;br/&gt;end countdown starts"]
+</pre>
+<figcaption>Turn alternation. With no crates the game is exactly 34 alternating shots; a collected crate adds one bonus shot, which can
+make one player shoot twice in a row near the end (<code>turnSkip</code>).</figcaption>
+</figure>
+
+<h3 id="sim-timestep">The fixed-timestep accumulator</h3>
+
+<p><code>Game.update(dt)</code> receives already time-scaled seconds (slow-mo and hit-stop happen upstream in <code>TimeControl</code>).
+Physics never sees that variable <code>dt</code>: it is banked into <code>stepAcc</code> and paid out in whole steps of exactly
+<code>MAX_SUBSTEP</code>. Collapse, tilt damping and phase timers run once per frame with the frame <code>dt</code>.</p>
+
+<pre><code class="language-ts">update(dt: number): void {
+  const st = this.state;
+  if (st.paused || !(dt &gt; 0)) return;          // also rejects NaN
+  if (dt &gt; 0.1) dt = 0.1;                       // spiral-of-death guard
+  st.phaseTime += dt;
+  if (st.phase === 'aiming') { /* aimUnsettled guard */ if (st.cpuThinking) this.cpuUpdate(dt); }
+  this.stepAcc += dt;
+  while (this.stepAcc &gt;= MAX_SUBSTEP - STEP_EPS) {  // STEP_EPS = 1e-9
+    this.stepAcc -= MAX_SUBSTEP;
+    this.substep(MAX_SUBSTEP);
+  }
+  const moved = st.terrain.settle(dt);          // collapse: once per frame
+  /* throttled dirtFall, recoil / hitFlash decay, tilt damping, endTimer */
+  this.phaseLogic();
+}</code></pre>
+
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-labelledby="sim-acc-t" style="max-width:100%;height:auto">
+  <title id="sim-acc-t">Variable frames versus fixed 240 Hz substeps</title>
+  <rect x="0" y="0" width="680" height="230" fill="#0b1020" rx="10"/>
+  <g font-size="11" fill="#cdd6f4">
+    <text x="6" y="64">frames</text>
+    <text x="6" y="129">steps</text>
+    <text x="6" y="200">sim time</text>
+  </g>
+  <rect x="60" y="44" width="183.3" height="34" fill="#3fc1ff" fill-opacity="0.25" stroke="#3fc1ff"/>
+  <rect x="243.3" y="44" width="146.7" height="34" fill="#ff7448" fill-opacity="0.25" stroke="#ff7448"/>
+  <rect x="390" y="44" width="220" height="34" fill="#a6ff6e" fill-opacity="0.22" stroke="#a6ff6e"/>
+  <g font-size="11.5" fill="#e6edf7" text-anchor="middle">
+    <text x="151.7" y="58">frame 1: dt 16.7 ms</text><text x="151.7" y="72">4 steps, acc 0</text>
+    <text x="316.7" y="58">frame 2: dt 13.3 ms</text><text x="316.7" y="72">3 steps, acc 0.83</text>
+    <text x="500" y="58">frame 3: dt 20 ms</text><text x="500" y="72">5 steps, acc 0</text>
+  </g>
+  <g stroke="#0b1020" stroke-width="2">
+    <rect x="60" y="110" width="45.8" height="30" fill="#3fc1ff"/><rect x="105.8" y="110" width="45.8" height="30" fill="#3fc1ff"/>
+    <rect x="151.7" y="110" width="45.8" height="30" fill="#3fc1ff"/><rect x="197.5" y="110" width="45.8" height="30" fill="#3fc1ff"/>
+    <rect x="243.3" y="110" width="45.8" height="30" fill="#ff7448"/><rect x="289.2" y="110" width="45.8" height="30" fill="#ff7448"/>
+    <rect x="335" y="110" width="45.8" height="30" fill="#ff7448"/>
+    <rect x="380.8" y="110" width="45.8" height="30" fill="#a6ff6e"/><rect x="426.7" y="110" width="45.8" height="30" fill="#a6ff6e"/>
+    <rect x="472.5" y="110" width="45.8" height="30" fill="#a6ff6e"/><rect x="518.3" y="110" width="45.8" height="30" fill="#a6ff6e"/>
+    <rect x="564.2" y="110" width="45.8" height="30" fill="#a6ff6e"/>
+  </g>
+  <rect x="380.8" y="96" width="9.2" height="58" fill="none" stroke="#ffe66d" stroke-dasharray="3 2"/>
+  <text x="385" y="168" fill="#ffe66d" font-size="11" text-anchor="middle">carried</text>
+  <line x1="60" y1="186" x2="620" y2="186" stroke="#9fb4d8"/>
+  <g fill="#9fb4d8" font-size="10.5" text-anchor="middle">
+    <text x="60" y="202">0</text><text x="243.3" y="202">16.7</text><text x="390" y="202">30</text><text x="610" y="202">50 ms</text>
+  </g>
+  <g stroke="#9fb4d8"><line x1="60" y1="182" x2="60" y2="190"/><line x1="243.3" y1="182" x2="243.3" y2="190"/><line x1="390" y1="182" x2="390" y2="190"/><line x1="610" y1="182" x2="610" y2="190"/></g>
+  <text x="610" y="102" fill="#cdd6f4" font-size="11" text-anchor="end">each step h = MAX_SUBSTEP = 4.17 ms</text>
+</svg>
+<figcaption>Three uneven frames. Each substep box is colored by the frame that executes it. Frame 2 owes 13.3 ms but can only pay three
+whole steps (12.5 ms); the 0.83 ms remainder (dashed) is carried in <code>stepAcc</code> and completes the first step of frame 3. Because
+every step has the same <code>h</code>, a shot is integrated identically at 30, 60 or 144 fps.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  U["update(dt)"] --&gt; P{"paused or dt not &gt; 0?"}
+  P -- yes --&gt; RET["return"]
+  P -- no --&gt; CL["dt = min(dt, 0.1)&lt;br/&gt;phaseTime += dt"]
+  CL --&gt; AIM{"phase aiming?"}
+  AIM -- yes --&gt; AU["aimUnsettled guard (6 s)&lt;br/&gt;cpuUpdate(dt) if cpuThinking"]
+  AIM -- no --&gt; ACC
+  AU --&gt; ACC["stepAcc += dt"]
+  ACC --&gt; W{"stepAcc &gt;= MAX_SUBSTEP - 1e-9?"}
+  W -- yes --&gt; SS["stepAcc -= MAX_SUBSTEP&lt;br/&gt;substep(MAX_SUBSTEP)"]
+  SS --&gt; W
+  W -- no --&gt; TS["terrain.settle(dt)&lt;br/&gt;dirtFall every 0.125 s"]
+  TS --&gt; AN["recoil, hitFlash decay&lt;br/&gt;tilt = damp(tilt, target, 11 or 3, dt)"]
+  AN --&gt; ET["endTimer += dt if running"]
+  ET --&gt; PL["phaseLogic()"]
+</pre>
+<figcaption>The per-frame skeleton. Everything inside the loop is frame-rate independent; everything after it advances by the frame
+<code>dt</code>. The 0.1 s clamp bounds work after a tab switch to at most 24 substeps.</figcaption>
+</figure>
+
+<h4 id="sim-substep">Inside one substep</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant G as Game.substep(h)
+  participant TK as tankStep
+  participant TT as TankTargets
+  participant W as weapons.ts
+  participant C as crates
+  G-&gt;&gt;TK: tankStep(tank 0, h, active?)
+  G-&gt;&gt;TK: tankStep(tank 1, h, active?)
+  alt projectiles exist
+    G-&gt;&gt;TT: refresh(tanks): cache both hit-circle centres
+    loop i in 0 until n0 (fragments spawned now wait)
+      G-&gt;&gt;W: updateProjectile(ctx, p, h, targets)
+      G-&gt;&gt;C: projectileCrates(p) if crates exist
+      G-&gt;&gt;G: trackPath(p) if p.id == trackId
+    end
+    G-&gt;&gt;G: compact(projectiles)
+  end
+  alt hazards exist
+    loop i in 0 until n0
+      G-&gt;&gt;W: updateHazard(ctx, hz, h)
+    end
+    G-&gt;&gt;G: compact(hazards)
+  end
+  G-&gt;&gt;C: crateStep(h) if crates exist
+</pre>
+<figcaption>Order inside a substep is fixed: tanks move first (so a tank undermined this step falls before projectiles test it),
+<code>TankTargets</code> caches the hit circles once, then projectiles, hazards and crates. <code>n0</code> is captured before the loop, so
+fragments spawned mid-loop start on the next substep, exactly like the planner assumes.</figcaption>
+</figure>
+
+<h3 id="sim-ballistics">Ballistics</h3>
+
+<h4 id="sim-accel">Accelerations and launch</h4>
+
+<p>World units are pixels, y grows downward, so gravity is a positive <i>a<sub>y</sub></i>. Each weapon scales both accelerations
+(<code>windAccel</code> and <code>gravityAccel</code> in <code>physics.ts</code>):</p>
+
+<div class="formula">
+a<sub>x</sub> = wind &middot; WIND_ACCEL &middot; w.windScale &nbsp;&nbsp;&nbsp; (WIND_ACCEL = 7.5 px/s&sup2; per wind unit, so |a<sub>x</sub>| &le; 75)<br/>
+a<sub>y</sub> = state.gravity &middot; w.gravityScale = GRAVITY &middot; biome.gravityScale &middot; w.gravityScale &nbsp;&nbsp;&nbsp; (GRAVITY = 520)<br/>
+v<sub>0</sub> = powerToSpeed(power) &middot; (cos &theta;, &minus;sin &theta;), &nbsp; powerToSpeed(p) = 170 + 950 &middot; p / 100 &nbsp; px/s
+</div>
+
+<p>Examples: Thunderhead has <code>gravityScale</code> 1.08 and <code>windScale</code> 0.8 (heavier, steadier); Singularity 0.9 and 0.6.
+Homing seekers set both to 0 while homing; drills fly straight at 260 px/s with no acceleration.</p>
+
+<h4 id="sim-integrator">The integrator: exact parabolas, symplectic orbits</h4>
+
+<p>Without celestial bodies the acceleration is constant during a flight, so <code>integrate()</code> uses the closed-form update. It is
+exact: splitting a flight into 1 step or 1000 steps lands on the same parabola (up to float rounding). That property is what lets the
+CPU plan at a coarse <code>PLAN_STEP</code> = 1/60 s and still agree with the 1/240 s live shot.</p>
+
+<div class="formula">
+<b>integrate(b, a, dt)</b> (constant acceleration)<br/>
+p<sub>n+1</sub> = p<sub>n</sub> + v<sub>n</sub>&middot;dt + &frac12; a&middot;dt&sup2;<br/>
+v<sub>n+1</sub> = v<sub>n</sub> + a&middot;dt
+</div>
+
+<p>In Gravity Well games the acceleration depends on position. <code>stepFlight()</code> then switches to <b>velocity Verlet</b>, a
+second-order symplectic method: energy errors oscillate instead of drifting, so a shell can loop around a planet for 20 s without
+spiralling in or flying off.</p>
+
+<div class="formula">
+<b>stepFlight(b, a, bodies, dt, pull)</b> with g(p) = bodyAccel(bodies, p)<br/>
+p<sub>n+1</sub> = p<sub>n</sub> + v<sub>n</sub>&middot;dt + &frac12; (a + g(p<sub>n</sub>))&middot;dt&sup2;<br/>
+v<sub>n+1</sub> = v<sub>n</sub> + ( a + &frac12; ( g(p<sub>n</sub>) + g(p<sub>n+1</sub>) ) )&middot;dt<br/>
+<small>The optional <code>pull</code> cache carries g(p<sub>n+1</sub>) into the next step: one <code>bodyAccel()</code> per step instead
+of two, with bit-identical results because <code>bodyAccel</code> is pure.</small>
+</div>
+
+<pre><code class="language-ts">export function stepFlight(b: Body, ax: number, ay: number, bodies: readonly GravityBody[], dt: number, pull?: Vec2): void {
+  if (bodies.length === 0) { integrate(b, ax, ay, dt); return; }
+  const p0 = pull ?? bodyAccel(bodies, b.x, b.y, g0);
+  const p0x = p0.x, p0y = p0.y;
+  const hdt2 = 0.5 * dt * dt;
+  b.x += b.vx * dt + (ax + p0x) * hdt2;
+  b.y += b.vy * dt + (ay + p0y) * hdt2;
+  const p1 = bodyAccel(bodies, b.x, b.y, pull ?? g1);
+  b.vx += (ax + 0.5 * (p0x + p1.x)) * dt;
+  b.vy += (ay + 0.5 * (p0y + p1.y)) * dt;
+}</code></pre>
+
+<h4 id="sim-sweep">Swept collision</h4>
+
+<p>A fast shell moves up to ~4.7 px per substep (1120 px/s &times; 1/240 s), and much more in a coarse planning trace, so a point test at
+the end of the step could tunnel through a thin spire. Every step is therefore treated as a segment and swept.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  S0["step start: (px, py), age0 = p.age"] --&gt; IM["ignore = age0 &lt; OWNER_IMMUNITY 0.15 s ? owner : -1"]
+  IM --&gt; MV{"mode"}
+  MV -- drill --&gt; DR["updateDrill: straight line, carve tunnel"]
+  MV -- homing --&gt; HO["steerHoming, then stepFlight(0, 0, bodies)"]
+  MV -- other --&gt; SF["stepFlight(windAccel, gravityAccel, bodies)"]
+  HO &amp; SF --&gt; SB{"bodies present?&lt;br/&gt;sweepBodies(segment)"}
+  SB -- hit at t --&gt; CUT["end = contact point on the body surface"]
+  SB -- "no hit" --&gt; FULL["end = (x, y)"]
+  CUT &amp; FULL --&gt; SW["sweep(terrain, targets, start to end)&lt;br/&gt;n = ceil(max(|dx|, |dy|) / stepPx) samples"]
+  SW --&gt; SMP{"per sample: inside a tank circle (not ignored)?"}
+  SMP -- yes --&gt; CT["CONTACT_TANK, keep last free point"]
+  SMP -- no --&gt; TER{"terrain.isSolid(sample)?"}
+  TER -- yes --&gt; CR["CONTACT_TERRAIN"]
+  TER -- "no, next sample" --&gt; SMP
+  CT &amp; CR --&gt; OC["onContact: bounce, ricochet, drill or impact"]
+  SW -- "all samples free" --&gt; BH{"body hit?"}
+  BH -- yes --&gt; ABS["kill, emit bodyImpact (absorbed)"]
+  BH -- no --&gt; SL["slingshot check, apex check, star fuse"]
+  SL --&gt; OOB{"outOfWorld or age &gt; max age?"}
+  OOB -- yes --&gt; FZ["kill, emit outOfBounds or fizzle"]
+  OOB -- no --&gt; NEXT["rotation update, next substep"]
+</pre>
+<figcaption>The collision order is the contract shared by live shots and <code>traceBallistic</code>: bodies first (analytically), then
+terrain and tanks are swept <em>only up to</em> the body contact. A shell that grazes a planet just above a hill therefore cannot hit the
+hill behind the planet. Tanks are tested before terrain at each sample, so a shell touching a tank half-buried in dirt still scores a
+direct hit.</figcaption>
+</figure>
+
+<div class="formula">
+<b>sweepBodies</b>: segment P(t) = P<sub>0</sub> + t&middot;D, t &isin; [0, 1], body centre C, radius r<br/>
+f = P<sub>0</sub> &minus; C, &nbsp; a = D&middot;D, &nbsp; h<sub>b</sub> = f&middot;D, &nbsp; c = f&middot;f &minus; r&sup2;<br/>
+c &le; 0 &rArr; t = 0 (started inside) &nbsp;&nbsp;|&nbsp;&nbsp; h<sub>b</sub> &ge; 0 &rArr; moving away, no hit<br/>
+t = ( &minus;h<sub>b</sub> &minus; &radic;(h<sub>b</sub>&sup2; &minus; a&middot;c) ) / a, &nbsp; hit if discriminant &ge; 0 and t &le; 1; the contact is projected onto the surface
+</div>
+
+<table class="data">
+<thead><tr><th>Rule</th><th>Value</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Sample spacing (<code>stepPx</code>)</td><td>1 px live; 2 px CPU classic; 4 px gravity search; 2 px gravity polish</td><td>Thinnest terrain feature still caught live; planning trades precision for speed.</td></tr>
+<tr><td>Tank hit circle</td><td><code>TANK_HIT_RADIUS</code> 27.3 around <code>tankCenter()</code></td><td>Cached per substep in <code>TankTargets</code> (two <code>Float64Array</code>s), allocation-free.</td></tr>
+<tr><td>Owner immunity</td><td><code>OWNER_IMMUNITY</code> 0.15 s, judged at step start</td><td>The muzzle sits inside the firing tank's own circle. Fragments inherit <code>age</code> so the window stays continuous.</td></tr>
+<tr><td>World bounds</td><td>Removed beyond 220 px left, right or below; the sky is unbounded</td><td>High lobs come back down; side exits emit <code>outOfBounds</code>.</td></tr>
+<tr><td>Max age</td><td>14 s classic, 20 s gravity</td><td>Then <code>fizzle</code>.</td></tr>
+<tr><td>Off-bitmap terrain</td><td><code>isSolid</code>: left/right/top are air, below the world is solid</td><td>Nothing falls out of the bottom of the map.</td></tr>
+</tbody>
+</table>
+
+<h4 id="sim-trace">One tracer for shots, the aim guide and the CPU</h4>
+
+<p><code>traceBallistic()</code> replays a plain ballistic flight with the same <code>stepFlight</code>, the same body / tank / terrain
+order and the same immunity rule. With <code>step = MAX_SUBSTEP</code> and <code>stepPx = 1</code> (what <code>aimGuide()</code> uses) the
+predicted path is <b>bit-identical</b> to the real shot; tests <code>aim guide equals the real flight path</code> and
+<code>aim guide reproduces the real gravity-bent flight exactly, at any frame rate</code> enforce it. It returns a reusable
+<code>TraceResult</code> (<code>kind</code>, contact point, <code>tank</code>, <code>body</code>, <code>time</code>, end velocity, apex,
+<code>out</code>, <code>steps</code>) and accepts an <code>onSample</code> callback that can stop the trace early (the aim guide stops at
+<code>maxLength</code> of path).</p>
+
+<div class="callout note"><b>What the aim guide ignores.</b> It traces the selected weapon's <code>gravityScale</code> and
+<code>windScale</code> but not special behaviours: no apex splits, no bounces, no homing. It shows where the <em>shell</em> goes, not what
+the shell does when it gets there.</div>
+
+<h3 id="sim-tanks">Tank physics</h3>
+
+<p>Tanks are not rigid bodies. A grounded tank is a <b>tread line</b> through its contact point <code>(x, y)</code> with slope
+<code>tan(tilt)</code>, probed against the bitmap at fixed horizontal offsets. Two sample sets exist in <code>physics.ts</code>:</p>
+
+<table class="data">
+<thead><tr><th>Samples</th><th>Offsets</th><th>Used by</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>TREAD_OFFSETS</code></td><td>[&minus;0.7, &minus;0.35, 0, 0.35, 0.7] &times; 36.4</td><td><code>treadRest</code>, <code>hasSupport</code>, <code>surfaceStep</code></td><td>Seat the treads flush on slopes; bridge narrow holes.</td></tr>
+<tr><td><code>SUPPORT_OFFSETS</code></td><td>13 samples, (k &minus; 6)/6 &times; 36.4, about every 6 px</td><td><code>hullRest</code>, <code>supportMask</code>, <code>tipDirection</code></td><td>Feel thin spires under the hull; let walls at the hull ends hold it.</td></tr>
+</tbody>
+</table>
+
+<figure>
+<svg viewBox="0 0 680 270" role="img" aria-labelledby="sim-tread-t" style="max-width:100%;height:auto">
+  <title id="sim-tread-t">Tread line bridging a narrow hole, 5x scale</title>
+  <rect x="0" y="0" width="680" height="270" fill="#0b1020" rx="10"/>
+  <path d="M40 150 H300 V240 H40 Z" fill="#6b5a3e"/>
+  <path d="M380 150 H640 V240 H380 Z" fill="#6b5a3e"/>
+  <path d="M300 150 V240 H380 V150" fill="#16203a"/>
+  <text x="340" y="215" fill="#9fb4d8" font-size="11" text-anchor="middle">16 px hole</text>
+  <rect x="158" y="72" width="364" height="78" rx="16" fill="#3fc1ff" fill-opacity="0.15" stroke="#3fc1ff" stroke-width="1.5"/>
+  <line x1="130" y1="150" x2="550" y2="150" stroke="#ffffff" stroke-dasharray="7 4"/>
+  <text x="14" y="140" fill="#ffffff" font-size="11">tread line, slope tan(tilt)</text>
+  <g fill="#a6ff6e"><circle cx="158" cy="163" r="3.5"/><circle cx="188.3" cy="163" r="3.5"/><circle cx="218.7" cy="163" r="3.5"/><circle cx="249" cy="163" r="3.5"/><circle cx="279.3" cy="163" r="3.5"/>
+    <circle cx="400.7" cy="163" r="3.5"/><circle cx="431" cy="163" r="3.5"/><circle cx="461.3" cy="163" r="3.5"/><circle cx="491.7" cy="163" r="3.5"/><circle cx="522" cy="163" r="3.5"/></g>
+  <g fill="none" stroke="#ff7448" stroke-width="1.6"><circle cx="309.7" cy="163" r="3.5"/><circle cx="340" cy="163" r="3.5"/><circle cx="370.3" cy="163" r="3.5"/></g>
+  <g fill="#ffd28a"><rect x="209" y="141" width="7" height="7"/><rect x="273" y="141" width="7" height="7"/><rect x="400" y="141" width="7" height="7"/><rect x="464" y="141" width="7" height="7"/></g>
+  <rect x="336.5" y="141" width="7" height="7" fill="none" stroke="#ffd28a"/>
+  <g font-size="12" fill="#cdd6f4">
+    <text x="40" y="30"><tspan fill="#ffd28a">&#9632;</tspan> TREAD_OFFSETS (5): 4 of 5 find ground, so treadRest keeps y</text>
+    <text x="40" y="50"><tspan fill="#a6ff6e">&#9679;</tspan> SUPPORT_OFFSETS (13) solid <tspan fill="#ff7448">&#9711;</tspan> over air</text>
+  </g>
+  <g font-size="12" fill="#e6edf7" text-anchor="middle">
+    <text x="220" y="258">left samples: SUPPORT_LEFT (1)</text>
+    <text x="340" y="258">centre: 0</text>
+    <text x="462" y="258">right: SUPPORT_RIGHT (4)</text>
+  </g>
+  <text x="600" y="200" fill="#ffe66d" font-size="13" text-anchor="middle">mask = 5</text>
+</svg>
+<figcaption>A tank parked over a 16 px slot (5&times; scale). <code>supportMask()</code> ORs <code>SUPPORT_LEFT</code> (1),
+<code>SUPPORT_CENTER</code> (2, only the exact centre sample) and <code>SUPPORT_RIGHT</code> (4) for every sample with solid ground 0.5 px
+under the line. Mask 5 means "held on both sides": the tank bridges the slot. Mask 0 starts a fall; ground on one side only lets
+<code>tipDirection()</code> decide whether it slides off.</figcaption>
+</figure>
+
+<h4 id="sim-tankstep">One tank substep</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A{"airborne?"} -- yes --&gt; AF["ny = y + vy h + 0.5 g h^2, vy += g h"]
+  AF --&gt; AR{"hullRest(x, y) &lt;= ny?"}
+  AR -- yes --&gt; LAND["land(t, max(y, rest))"]
+  AR -- no --&gt; FALL["y = ny (clamped to bedrockTop)"]
+  A -- no --&gt; DRV{"active, moveIntent, fuel &gt; 0?"}
+  DRV -- yes --&gt; SS["dx = intent x min(72 h, fuel)&lt;br/&gt;ny = surfaceStep(x, y, dx)"]
+  SS --&gt; OK{"ny is a number?"}
+  OK -- yes --&gt; MOVE["x += dx, y = ny if ny &lt;= y + 2.5&lt;br/&gt;fuel -= abs(dx), treadPhase += dx, collect crates"]
+  OK -- "NaN: blocked" --&gt; MD
+  DRV -- no --&gt; MD
+  MOVE --&gt; MD["setMoveDir: emit drive on start or stop"]
+  MD --&gt; RS["re-seat: rise up to 4 px onto piled dirt&lt;br/&gt;(never while teetering, never out of burial)"]
+  RS --&gt; SM{"supportMask == 0?"}
+  SM -- yes --&gt; SN{"ground within SNAP_DOWN 3 px&lt;br/&gt;and supported there?"}
+  SN -- yes --&gt; STEP["y = rest (step down)"]
+  SN -- no --&gt; AIR["airborne = true, vy = 0, fallStartY = y&lt;br/&gt;fallBy = causer()"]
+  SM -- no --&gt; TIP{"not driving and&lt;br/&gt;tipDirection != 0?"}
+  TIP -- yes --&gt; SLIDE["x += dir x TIP_SPEED 80 x h&lt;br/&gt;teeter = dir"]
+  TIP -- no --&gt; REST["rested this step"]
+</pre>
+<figcaption><code>Game.tankStep()</code>. It returns true only when the tank rested the whole step; <code>forceGround()</code> uses that to
+fast-forward a tipping or falling tank up to 6000 steps with no time passing. <code>causer()</code> is the active player during
+<code>flight</code> and <code>settle</code>, else <code>null</code>: whoever's shot undermined the tank gets the credit.</figcaption>
+</figure>
+
+<h4 id="sim-tip">Tipping off ledges and spires</h4>
+
+<p><code>tipDirection()</code> decides whether a grounded tank's centre of mass hangs over a drop. A tank is <b>steady</b> when ground
+lies within <code>STEADY_DEPTH</code> (6 px) under the tread line on <em>both</em> sides of the centre, at least
+<code>STEADY_SPAN</code> (0.3 &times; half-width) out. Otherwise it slides away from the side that holds it; on a thin spire (neither side
+steady) it slides away from the side with more ground in the inner &plusmn;9 px, ties following the hull tilt. A hull pressed against a
+wall on the tipping side (<code>hullWalled</code>) does not tip.</p>
+
+<h4 id="sim-drive">Driving and fuel</h4>
+
+<div class="formula">
+dx = moveIntent &middot; min(DRIVE_SPEED &middot; h, fuel), &nbsp; DRIVE_SPEED = 72 px/s, &nbsp; fuel<sub>0</sub> = FUEL_PER_GAME = 600 px<br/>
+blocked if x + dx &notin; [EDGE_PADDING, WORLD_W &minus; EDGE_PADDING] = [47, 1873]<br/>
+blocked if slope ahead (y &minus; ground(x + dx &plusmn; 0.6&middot;halfW)) / (0.6&middot;halfW) &gt; MAX_CLIMB_SLOPE = 1.15<br/>
+blocked if a leading tread sample is solid at y &minus; climb, climb = 1.15&middot;|dx| + 1.25 (a wall)
+</div>
+
+<p>Driving never ends the turn. Fuel is per game, not per turn, and only the active tank in <code>aiming</code> may drive.</p>
+
+<h4 id="sim-tilt-fall">Tilt, falling and fall damage</h4>
+
+<div class="formula">
+target tilt (grounded) = clamp( atan2( g<sub>R</sub> &minus; g<sub>L</sub>, 2s ), &minus;0.8, 0.8 ), &nbsp; s = 0.62 &middot; TANK_HALF_WIDTH<br/>
+target tilt (airborne) = 0.6 &middot; tilt &nbsp;&nbsp;&nbsp; tilt &larr; damp(tilt, target, k, dt), &nbsp; k = 11 grounded, 3 airborne<br/>
+fall = landingY &minus; fallStartY, &nbsp; damage = min( 30, round( (fall &minus; 36) &middot; 0.22 ) ) &nbsp; if fall &gt; 36
+</div>
+
+<table class="data">
+<thead><tr><th>Fall (px)</th><th>&lt; 8</th><th>8..36</th><th>50</th><th>100</th><th>150</th><th>&ge; 172.4</th></tr></thead>
+<tbody>
+<tr><td>Event</td><td>silent re-seat</td><td><code>tankLanded</code>, 0 damage</td><td>3</td><td>14</td><td>25</td><td>30 (cap)</td></tr>
+</tbody>
+</table>
+
+<p>Constants: <code>MIN_LANDING_EVENT</code> 8 (<code>game.ts</code>), <code>FALL_DAMAGE_THRESHOLD</code> 36,
+<code>FALL_DAMAGE_PER_PX</code> 0.22, <code>FALL_DAMAGE_MAX</code> 30. Intro landings always emit <code>tankLanded</code> with
+<code>intro: true</code> and deal no damage. Fall damage goes through <code>damageTank(..., 'fall', by = fallBy)</code>, so shields absorb it
+and the faller's rival scores it, even when you knock yourself off a cliff.</p>
+
+<div class="callout note"><b>Interspace: anchored tanks.</b> In Gravity Well the tanks drop onto their landing pads during the intro and
+are then <b>anchored</b>: they never fall again and take no fall damage. If the rock under a tank is carved away it holds position (the
+renderer shows an anchor glow). Driving uses <code>driveStep</code> / <code>rockStep</code>, which stop at rock edges: the middle 60 % of
+the hull must stay over rock, so a tank never drives off into the void.</div>
+
+<h4 id="sim-tank-moves">Other ways a tank moves</h4>
+
+<div class="cards">
+  <div class="card"><h4 id="sim-push"><code>pushTank</code></h4><p>Singularity pull: a grounded tank slides by <code>dx</code> through
+  <code>surfaceStep</code>, so slopes, walls and edges still block it. Airborne tanks are ignored.</p></div>
+  <div class="card"><h4 id="sim-teleport"><code>teleport</code></h4><p>Blink: x is clamped to the playable range, pushed at least
+  2 &times; half-width + 6 px from the rival, then up to 24 candidates in 6 px steps look for ground that holds the tank without tipping.
+  Emits <code>teleport</code>, then <code>tankLanded</code> (distance 0), then collects crates. <code>teleport(player, x, y)</code> takes
+  the beacon's landing point, so in interspace the tank lands on the rock the beacon hit.</p></div>
+  <div class="card"><h4 id="sim-forceground"><code>forceGround</code></h4><p>Safety net: <code>terrain.settleAll()</code>, step each
+  tank to rest, drop anything still airborne onto <code>hullRest</code> (clamped to bedrock), land falling crates.</p></div>
+</div>
+
+<h3 id="sim-terrain">The bitmap terrain engine (<code>src/sim/terrain.ts</code>)</h3>
+
+<p>The battlefield is one <code>Uint32Array</code> of <code>w &times; h</code> = 1920 &times; 1080 packed RGBA pixels. One pixel is one world
+unit: there is no separate collision mesh, the image <em>is</em> the physics.</p>
+
+<h4 id="sim-terrain-layout">Column-major memory layout</h4>
+
+<figure>
+<svg viewBox="0 0 680 320" role="img" aria-labelledby="sim-mem-t" style="max-width:100%;height:auto">
+  <title id="sim-mem-t">Column-major indexing of the terrain bitmap, toy size w = 4, h = 5</title>
+  <rect x="0" y="0" width="680" height="320" fill="#0b1020" rx="10"/>
+  <text x="132" y="36" fill="#cdd6f4" font-size="12" text-anchor="middle">world (x right, y down)</text>
+  <g stroke="#0b1020" stroke-width="2">
+    <rect x="60" y="50" width="36" height="180" fill="#3fc1ff" fill-opacity="0.35"/>
+    <rect x="96" y="50" width="36" height="180" fill="#ff7448" fill-opacity="0.35"/>
+    <rect x="132" y="50" width="36" height="180" fill="#a6ff6e" fill-opacity="0.30"/>
+    <rect x="168" y="50" width="36" height="180" fill="#ffe66d" fill-opacity="0.30"/>
+  </g>
+  <g stroke="#0b1020" stroke-width="1"><line x1="60" y1="86" x2="204" y2="86"/><line x1="60" y1="122" x2="204" y2="122"/><line x1="60" y1="158" x2="204" y2="158"/><line x1="60" y1="194" x2="204" y2="194"/></g>
+  <g fill="#e6edf7" font-size="13" text-anchor="middle">
+    <text x="78" y="73">0</text><text x="78" y="109">1</text><text x="78" y="145">2</text><text x="78" y="181">3</text><text x="78" y="217">4</text>
+    <text x="114" y="73">5</text><text x="114" y="109">6</text><text x="114" y="145">7</text><text x="114" y="181">8</text><text x="114" y="217">9</text>
+    <text x="150" y="73">10</text><text x="150" y="109">11</text><text x="150" y="145">12</text><text x="150" y="181">13</text><text x="150" y="217">14</text>
+    <text x="186" y="73">15</text><text x="186" y="109">16</text><text x="186" y="145">17</text><text x="186" y="181">18</text><text x="186" y="217">19</text>
+  </g>
+  <g fill="#9fb4d8" font-size="11" text-anchor="middle"><text x="78" y="244">x=0</text><text x="114" y="244">x=1</text><text x="150" y="244">x=2</text><text x="186" y="244">x=3</text></g>
+  <g stroke="#0b1020" stroke-width="2">
+    <rect x="40" y="262" width="150" height="30" fill="#3fc1ff" fill-opacity="0.35"/>
+    <rect x="190" y="262" width="150" height="30" fill="#ff7448" fill-opacity="0.35"/>
+    <rect x="340" y="262" width="150" height="30" fill="#a6ff6e" fill-opacity="0.30"/>
+    <rect x="490" y="262" width="150" height="30" fill="#ffe66d" fill-opacity="0.30"/>
+  </g>
+  <g fill="#e6edf7" font-size="11" text-anchor="middle">
+    <text x="55" y="282">0</text><text x="85" y="282">1</text><text x="115" y="282">2</text><text x="145" y="282">3</text><text x="175" y="282">4</text>
+    <text x="205" y="282">5</text><text x="235" y="282">6</text><text x="265" y="282">7</text><text x="295" y="282">8</text><text x="325" y="282">9</text>
+    <text x="355" y="282">10</text><text x="385" y="282">11</text><text x="415" y="282">12</text><text x="445" y="282">13</text><text x="475" y="282">14</text>
+    <text x="505" y="282">15</text><text x="535" y="282">16</text><text x="565" y="282">17</text><text x="595" y="282">18</text><text x="625" y="282">19</text>
+  </g>
+  <text x="340" y="310" fill="#9fb4d8" font-size="11" text-anchor="middle">px: Uint32Array, one contiguous run per column</text>
+  <path d="M114 232 C 150 250, 230 248, 265 262" fill="none" stroke="#ff7448" stroke-dasharray="4 3"/>
+  <g font-size="12.5" fill="#cdd6f4">
+    <text x="250" y="62">index = x &#183; h + y &#160;&#160;(real h = 1080)</text>
+    <text x="250" y="88">one column = 1080 &#215; u32 = 4320 contiguous bytes</text>
+    <text x="250" y="114">surfaceY(x): linear scan down one run</text>
+    <text x="250" y="140">settle(): px.copyWithin inside one run</text>
+    <text x="250" y="166">isSolid(x, y): px[x &#183; h + y] &gt;&gt;&gt; 24 &#8805; 128</text>
+    <text x="250" y="192">upload: transpose to row-major for ImageData</text>
+    <text x="250" y="218">bedrockTop = h &#8722; BEDROCK_ROWS (26) = 1054</text>
+  </g>
+</svg>
+<figcaption>Why column-major? The hot terrain operations are vertical: "first solid pixel below y" (<code>surfaceY</code>, used by every
+tread probe), "is anything floating above the gap" (collapse) and "drop this block by k rows" (one <code>copyWithin</code> per column).
+In column-major order each of these touches a single contiguous, cache-friendly run. The price is a transpose when uploading to the
+canvas (<code>TerrainLayer.upload</code>, or the <code>writeRGBA</code> helper), paid only for the dirty rectangle.</figcaption>
+</figure>
+
+<h4 id="sim-pixel-format">Pixel format and alpha as coverage</h4>
+
+<figure>
+<svg viewBox="0 0 680 200" role="img" aria-labelledby="sim-px-t" style="max-width:100%;height:auto">
+  <title id="sim-px-t">Packed pixel: u32 value 0xAABBGGRR and its little-endian byte order</title>
+  <rect x="0" y="0" width="680" height="200" fill="#0b1020" rx="10"/>
+  <text x="20" y="48" fill="#cdd6f4" font-size="12">u32 value</text>
+  <g font-size="13" font-weight="600" text-anchor="middle">
+    <rect x="120" y="26" width="120" height="36" fill="#e6edf7" fill-opacity="0.85"/><text x="180" y="49" fill="#0b1020">A bits 31..24</text>
+    <rect x="240" y="26" width="120" height="36" fill="#3fc1ff"/><text x="300" y="49" fill="#0b1020">B bits 23..16</text>
+    <rect x="360" y="26" width="120" height="36" fill="#a6ff6e"/><text x="420" y="49" fill="#0b1020">G bits 15..8</text>
+    <rect x="480" y="26" width="120" height="36" fill="#ff7448"/><text x="540" y="49" fill="#0b1020">R bits 7..0</text>
+  </g>
+  <text x="20" y="150" fill="#cdd6f4" font-size="12">bytes in RAM</text>
+  <g font-size="13" font-weight="600" text-anchor="middle">
+    <rect x="120" y="128" width="120" height="36" fill="#ff7448"/><text x="180" y="151" fill="#0b1020">+0 R</text>
+    <rect x="240" y="128" width="120" height="36" fill="#a6ff6e"/><text x="300" y="151" fill="#0b1020">+1 G</text>
+    <rect x="360" y="128" width="120" height="36" fill="#3fc1ff"/><text x="420" y="151" fill="#0b1020">+2 B</text>
+    <rect x="480" y="128" width="120" height="36" fill="#e6edf7" fill-opacity="0.85"/><text x="540" y="151" fill="#0b1020">+3 A</text>
+  </g>
+  <g stroke="#9fb4d8" stroke-width="1.3" fill="none">
+    <path d="M540 62 L180 128"/><path d="M420 62 L300 128"/><path d="M300 62 L420 128"/><path d="M180 62 L540 128"/>
+  </g>
+  <text x="340" y="188" fill="#9fb4d8" font-size="11.5" text-anchor="middle">little-endian: the same bytes as ImageData RGBA, so a Uint32Array view over ImageData.data copies pixels 1:1</text>
+</svg>
+<figcaption><code>packRGBA(r, g, b, a)</code> in <code>src/core/color.ts</code> builds <code>(a &lt;&lt; 24 | b &lt;&lt; 16 | g &lt;&lt; 8 | r) &gt;&gt;&gt; 0</code>.
+Alpha is read with <code>c &gt;&gt;&gt; 24</code>. Alpha doubles as <b>coverage</b>: <code>a &ge; SOLID_ALPHA</code> (128) is solid for physics;
+1..127 is an anti-aliased edge pixel that renders soft but does not collide; 0 is air.</figcaption>
+</figure>
+
+<h4 id="sim-carve">Anti-aliased carving and scorch</h4>
+
+<p><code>carveCircle(cx, cy, r, scorch)</code> visits the bounding box of radius <code>r + sw + 1</code>, measures each pixel centre's
+distance <i>d</i>, and treats <code>r &minus; d + 0.5</code> as the fraction of the pixel inside the crater:</p>
+
+<div class="formula">
+cover = r &minus; d + 0.5 &nbsp;&nbsp; (&ge; 1 fully inside, &le; 0 outside; rows &ge; bedrockTop are never carved)<br/>
+cover &ge; 1 &rArr; pixel = 0 &nbsp;&nbsp;|&nbsp;&nbsp; 0 &lt; cover &lt; 1 &rArr; a' = round( a &middot; (1 &minus; cover) ), and a' &lt; 6 &rArr; pixel = 0<br/>
+scorch ring width sw = 6 + 0.32&middot;r, &nbsp; k = clamp( 1 &minus; (d &minus; r) / sw, 0, 1 )<br/>
+f = 1 &minus; scorch &middot; 0.62 &middot; k<sup>1.35</sup>, &nbsp; (R, G, B) &larr; (R&middot;f, G&middot;f, B&middot;0.96&middot;f) &nbsp; (alpha kept)
+</div>
+
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-labelledby="sim-edge-t" style="max-width:100%;height:auto">
+  <title id="sim-edge-t">Alpha and brightness across a crater edge for r = 42</title>
+  <rect x="0" y="0" width="680" height="230" fill="#0b1020" rx="10"/>
+  <line x1="60" y1="180" x2="630" y2="180" stroke="#9fb4d8"/>
+  <line x1="60" y1="30" x2="60" y2="180" stroke="#9fb4d8"/>
+  <line x1="108.7" y1="30" x2="108.7" y2="180" stroke="#9fb4d8" stroke-dasharray="3 3"/>
+  <line x1="582.1" y1="30" x2="582.1" y2="180" stroke="#9fb4d8" stroke-dasharray="3 3"/>
+  <polyline points="60,180 96.5,180 120.9,40 620,40" fill="none" stroke="#e6edf7" stroke-width="2.5"/>
+  <polyline points="96.5,126.8 108.7,126.8 230.5,98.1 352.2,72.8 474,51.8 582.1,40 620,40" fill="none" stroke="#ff7448" stroke-width="2.5"/>
+  <g fill="#9fb4d8" font-size="11" text-anchor="middle">
+    <text x="108.7" y="196">d = r</text><text x="582.1" y="196">d = r + sw (19.4 px)</text>
+    <text x="30" y="44">1</text><text x="30" y="184">0</text>
+  </g>
+  <text x="300" y="218" fill="#9fb4d8" font-size="11.5" text-anchor="middle">distance from crater centre (px, 1 px left of the edge to 21 px beyond)</text>
+  <text x="140" y="30" fill="#e6edf7" font-size="12">alpha factor (1 &#8722; cover)</text>
+  <text x="250" y="122" fill="#ff7448" font-size="12">brightness factor f (scorch = 1)</text>
+</svg>
+<figcaption>Across the rim of an Ember crater (r = 42): the alpha ramp is one pixel wide (anti-aliasing), while the scorch darkens
+surviving ground by up to 62 % right at the edge and fades out over <code>sw</code> = 19.4 px. Blasts call
+<code>carveCircle(x, y, R, 1)</code>; the Singularity carves with scorch 0.5 as it grows.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Edit</th><th>Shape</th><th>Destabilizes?</th><th>Used by</th></tr></thead>
+<tbody>
+<tr><td><code>carveCircle(cx, cy, r, scorch)</code></td><td>AA disc + scorch ring</td><td>yes</td><td>every blast, singularity growth, sunbeam end cap</td></tr>
+<tr><td><code>carveRect(x0, y0, x1, y1)</code></td><td>hard-edged box, clipped at bedrock</td><td>yes</td><td>Sunbeam trench (top of world down to the beam bottom)</td></tr>
+<tr><td><code>carveCapsule(a, b, r)</code></td><td>chain of discs every r/2</td><td>yes</td><td>Burrower tunnel (radius 9)</td></tr>
+<tr><td><code>fillCircle(cx, cy, r, paint, protect)</code></td><td>AA disc into air only, skips <code>protect</code> rects</td><td>yes</td><td>cooled lava basalt (radius 3)</td></tr>
+<tr><td><code>raiseMound(cx, r, height, paint, protect)</code></td><td>dome <code>height &middot; (1 &minus; u&sup2;)<sup>0.7</sup></code> stacked on the surface</td><td>no (rests on ground)</td><td>Earthmaker (r 92, height 82.8)</td></tr>
+<tr><td><code>setPixel</code></td><td>single pixel</td><td>no</td><td>generation and tests</td></tr>
+</tbody>
+</table>
+
+<p>Fills and mounds never paint inside <code>Game.hullRects()</code> (hull-sized rectangles around each tank), so a mound can bury a tank
+up to its barrel but never inside its hull. Both call <code>fuseBuried()</code> afterwards: translucent edge pixels whose four neighbours
+are all solid lie inside the ground now, and are made opaque so the renderer's rim and AO passes do not trace a dotted seam.</p>
+
+<h4 id="sim-collapse">Collapse: the <code>settle</code> algorithm</h4>
+
+<p>Destructive edits call <code>touch(..., destabilize = true)</code>, which marks the affected columns in an <code>unstable</code>
+<code>Uint8Array(w)</code> and widens <code>[unstableLo, unstableHi]</code>. <code>Game.update()</code> then calls
+<code>terrain.settle(dt)</code> once per frame. Each unstable column is processed independently, with its own fall velocity
+(<code>fallVel</code>) and sub-pixel accumulator (<code>fallAcc</code>, both <code>Float32Array(w)</code>):</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  S["settle(dt)"] --&gt; Z{"unstableCount == 0?"}
+  Z -- yes --&gt; R0["return 0"]
+  Z -- no --&gt; L["for x in unstableLo..unstableHi with unstable[x]"]
+  L --&gt; G["g = top of the contiguous solid stack resting on the world bottom&lt;br/&gt;(scan up from h while alpha &gt;= 128)"]
+  G --&gt; Y["y = lowest solid pixel above the gap&lt;br/&gt;(scan up from g - 1)"]
+  Y --&gt; N{"y &lt; 0? nothing floating"}
+  N -- yes --&gt; ST["column stable: unstable[x] = 0,&lt;br/&gt;fallVel = fallAcc = 0"]
+  N -- no --&gt; V["v = min(950, fallVel + 1600 dt)&lt;br/&gt;fallAcc += v dt, k = floor(fallAcc)"]
+  V --&gt; K{"k &gt; 0?"}
+  K -- no --&gt; L
+  K -- yes --&gt; CP["k = min(k, gap = g - 1 - y)&lt;br/&gt;top = first non-empty pixel&lt;br/&gt;px.copyWithin(base+top+k, base+top, base+y+1)&lt;br/&gt;px.fill(0, base+top, base+top+k)"]
+  CP --&gt; DT["grow dirty rect and collapsed rect, moved += k"]
+  DT --&gt; L
+  ST --&gt; L
+  L -- done --&gt; FIN{"all columns stable and a collapse happened?"}
+  FIN -- yes --&gt; FU["fuseBuried(collapsed rect), touch (no destabilize)"]
+  FIN -- no --&gt; RET["return moved (rows moved, summed over columns)"]
+  FU --&gt; RET
+</pre>
+<figcaption>Everything above the gap, from the first non-empty pixel down to <code>y</code> (including several separate floating
+blocks), drops together as one unit: one <code>copyWithin</code> per column per frame. Columns accelerate at <code>FALL_GRAVITY</code>
+1600 px/s&sup2; up to <code>FALL_MAX_SPEED</code> 950 px/s, so a wide overhang crumbles column by column rather than as a rigid slab.
+<code>settleAll(600)</code> loops <code>settle(0.05)</code> to finish instantly (used by <code>forceGround</code>).</figcaption>
+</figure>
+
+<figure>
+<svg viewBox="0 0 680 300" role="img" aria-labelledby="sim-col-t" style="max-width:100%;height:auto">
+  <title id="sim-col-t">Five columns before and after a collapse</title>
+  <defs>
+    <pattern id="sim-grid" width="16" height="16" patternUnits="userSpaceOnUse"><path d="M16 0H0V16" fill="none" stroke="#0b1020" stroke-width="1"/></pattern>
+    <marker id="sim-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ffe66d"/></marker>
+  </defs>
+  <rect x="0" y="0" width="680" height="300" fill="#0b1020" rx="10"/>
+  <text x="104" y="36" fill="#cdd6f4" font-size="12" text-anchor="middle">before</text>
+  <rect x="64" y="48" width="80" height="224" fill="#16203a"/>
+  <g fill="#6b5a3e"><rect x="64" y="144" width="16" height="128"/><rect x="80" y="208" width="16" height="64"/><rect x="96" y="224" width="16" height="48"/><rect x="112" y="208" width="16" height="64"/><rect x="128" y="144" width="16" height="128"/></g>
+  <g fill="#c98a3c"><rect x="80" y="112" width="16" height="48"/><rect x="96" y="96" width="16" height="48"/><rect x="112" y="112" width="16" height="32"/></g>
+  <rect x="64" y="48" width="80" height="224" fill="url(#sim-grid)"/>
+  <line x1="150" y1="96" x2="170" y2="96" stroke="#9fb4d8"/><text x="174" y="100" fill="#9fb4d8" font-size="11">top (row 3)</text>
+  <line x1="150" y1="143" x2="170" y2="143" stroke="#ffe66d"/><text x="174" y="147" fill="#ffe66d" font-size="11">y: lowest floating pixel (row 5)</text>
+  <line x1="150" y1="224" x2="170" y2="224" stroke="#a6ff6e"/><text x="174" y="228" fill="#a6ff6e" font-size="11">g: top of grounded stack (row 11)</text>
+  <line x1="160" y1="146" x2="160" y2="222" stroke="#ffe66d" marker-start="url(#sim-arr)" marker-end="url(#sim-arr)"/>
+  <text x="174" y="188" fill="#ffe66d" font-size="11">gap = g &#8722; 1 &#8722; y = 5 rows</text>
+  <path d="M330 160 H380" stroke="#e6edf7" stroke-width="2" marker-end="url(#sim-arr)"/>
+  <text x="355" y="150" fill="#e6edf7" font-size="11" text-anchor="middle">settle</text>
+  <text x="440" y="36" fill="#cdd6f4" font-size="12" text-anchor="middle">after</text>
+  <rect x="400" y="48" width="80" height="224" fill="#16203a"/>
+  <g fill="#6b5a3e"><rect x="400" y="144" width="16" height="128"/><rect x="416" y="208" width="16" height="64"/><rect x="432" y="224" width="16" height="48"/><rect x="448" y="208" width="16" height="64"/><rect x="464" y="144" width="16" height="128"/></g>
+  <g fill="#c98a3c"><rect x="416" y="160" width="16" height="48"/><rect x="432" y="176" width="16" height="48"/><rect x="448" y="176" width="16" height="32"/></g>
+  <rect x="400" y="48" width="80" height="224" fill="url(#sim-grid)"/>
+  <g font-size="11.5" fill="#cdd6f4">
+    <text x="496" y="120">each column falls on its own:</text>
+    <text x="496" y="138">fallVel[x], fallAcc[x]</text>
+    <text x="496" y="166">k rows per frame, k &#8804; gap</text>
+    <text x="496" y="194">blocks land as units;</text>
+    <text x="496" y="212">fuseBuried() closes seams</text>
+    <text x="496" y="240">moved rows feed dirtFall</text>
+  </g>
+</svg>
+<figcaption>A crater dug under an overhang leaves three floating blocks (orange). Column 2's block falls 5 rows, column 1's 3 rows,
+column 3's 4 rows, each at its own pace. Mass is conserved (test: <code>unsupported ground collapses into a compact pile and conserves
+mass</code>). The rows moved per frame are summed into <code>dirtFall.amount</code>.</figcaption>
+</figure>
+
+<h4 id="sim-dirty">Dirty rectangles and versioning</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant E as Edit or settle
+  participant T as Terrain
+  participant RL as TerrainLayer (renderer)
+  E-&gt;&gt;T: touch(x0, y0, x1, y1, destabilize)
+  T-&gt;&gt;T: version++, dirty = union(dirty, rect)
+  opt destabilize
+    T-&gt;&gt;T: destabilize(x0 - 1, x1)
+  end
+  Note over RL: TerrainLayer.sync(dt), next rendered frame
+  RL-&gt;&gt;T: takeDirty()
+  T--&gt;&gt;RL: Rect or null (then cleared)
+  RL-&gt;&gt;RL: upload(rect): read t.px column by column, write a row-major Uint32 view of a world-size ImageData
+  RL-&gt;&gt;RL: putImageData(img, 0, 0, x0, y0, w, h) for the rect only
+  opt t.version != litVersion
+    RL-&gt;&gt;RL: rebuild the lit composite (at most ~30 per s on low quality)
+  end
+</pre>
+<figcaption>Many edits per frame collapse into one union rectangle; the renderer transposes and uploads only that region.
+<code>version</code> is a cheap change counter for the lighting cache, which needs to know <em>whether</em> the terrain changed. A new
+battlefield is detected by the identity of <code>state.terrain</code> and fully uploaded by <code>TerrainLayer.reset()</code>.
+<code>Terrain.writeRGBA(rect, out)</code> is the same transpose as a reusable helper (exercised by
+<code>tests/terrain.test.ts</code>).</figcaption>
+</figure>
+
+<h4 id="sim-terrain-lab">Live lab: carve and collapse</h4>
+
+<p>The lab runs the real <code>Terrain</code> class: click to carve craters (with scorch), raise mounds, and watch <code>settle()</code>
+drop floating ground column by column.</p>
+
+<div class="lab" data-lab="terrain"></div>
+
+<h3 id="sim-terrain-gen">Terrain generation (<code>src/sim/terrainGen.ts</code>)</h3>
+
+<p><code>generateTerrain(biome, seed)</code> is deterministic for a <code>(biome, seed)</code> pair. It builds a height profile (one y per
+column), then paints every pixel below it.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  IN["generateTerrain(biome, seed)"] --&gt; RNG["rng = Rng(hashInt(seed ^ 0x7e57))&lt;br/&gt;n1, n2, n3 = makeNoise1D(hashInt(seed + 11 / 23 / 37))"]
+  RNG --&gt; STY{"biome.terrain.style"}
+  STY -- hills --&gt; H["broad fbm(x/540) + mid fbm(x/180)"]
+  STY -- dunes --&gt; D["skewed sine crests + fbm swell + ripple&lt;br/&gt;flat-topped mesas where noise mask is high"]
+  STY -- peaks --&gt; P["ridged (1 - abs fbm)^2 + broad fbm + jagged detail"]
+  STY -- craters --&gt; C["gentle fbm, then 5-7 parabolic bowls&lt;br/&gt;r 42..125, depth 0.28..0.42 r, raised rims"]
+  STY -- rift --&gt; R["jagged fbm + cubic spires&lt;br/&gt;+ Gaussian rift trough near centre"]
+  H &amp; D &amp; P &amp; C &amp; R --&gt; BL["box blur: radius 2 (peaks, rift) or 4"]
+  BL --&gt; SP["spawns: x in [0.10, 0.22] W and [0.78, 0.90] W"]
+  SP --&gt; FL["flattenSpawn: pad of halfWidth + 8 px, 60 px smoothstep shoulder,&lt;br/&gt;level clamped to [0.36 H, 0.78 H]"]
+  FL --&gt; CL["clamp heights to [0.22 H, H - BEDROCK_ROWS - 70]"]
+  CL --&gt; PT["paint per pixel, column by column"]
+  PT --&gt; L1["bedrock band (jittered top)"]
+  PT --&gt; L2["surface layer: sand, snow, grass, regolith, ash&lt;br/&gt;+ biome flourishes"]
+  PT --&gt; L3["warped strata, seams, pebbles, grit"]
+  PT --&gt; L4["veins: magma (rift), ice (peaks), crystals (craters)"]
+  PT --&gt; L5["depth AO: 1 - 0.3 smoothstep(0, 560, d)&lt;br/&gt;AA top pixel: alpha = 255 (1 - frac(y))"]
+  L1 &amp; L2 &amp; L3 &amp; L4 &amp; L5 --&gt; OUT["markAllDirty, return terrain, surface, spawns"]
+</pre>
+<figcaption>The generation pipeline. Two tileable 512&times;512 value-noise textures (<code>grain</code>, <code>broad</code>) are built once
+per <code>(biome, seed)</code> and cached in <code>painterCache</code>, because <code>makeDirtPainter</code> runs right after and reuses
+them so Earthmaker mounds match the surrounding strata.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Style</th><th>Biomes</th><th>Profile y(x) (A = amplitude, R = roughness, y0 = base &middot; H)</th></tr></thead>
+<tbody>
+<tr><td><code>hills</code></td><td>verdant</td><td>y0 &minus; A&middot;(0.95&middot;fbm(x/540) + 0.32&middot;(0.5 + R)&middot;fbm(x/180))</td></tr>
+<tr><td><code>dunes</code></td><td>dunes</td><td>phase = x/205 + 2.4&middot;n1(x/720); crest = sin(phase + 0.6 sin phase); y0 &minus; A&middot;(0.38 crest + 0.78 swell) &minus; ripple; mesas cap at y0 &minus; 0.62 A</td></tr>
+<tr><td><code>peaks</code></td><td>frost</td><td>ridge = 1 &minus; |fbm(x/340)|; y0 &minus; A&middot;(0.95 ridge&sup2; + 0.42 broad &minus; 0.42) &minus; 16&middot;R&middot;detail</td></tr>
+<tr><td><code>craters</code></td><td>lunar</td><td>y0 &minus; A&middot;(0.85 fbm(x/620) + 0.14 fbm(x/150)), then bowls +depth&middot;(1 &minus; u&sup2;) and rims</td></tr>
+<tr><td><code>rift</code></td><td>cinder</td><td>y0 &minus; A&middot;(0.75 jag + 0.55 spires) + 0.85 A&middot;exp(&minus;((x &minus; c)/w)&sup2;) &minus; detail; c &isin; [0.42, 0.58] W, w &isin; [70, 110]</td></tr>
+</tbody>
+</table>
+
+<h4 id="sim-islands">Interspace battlefields (<code>src/sim/islands.ts</code>)</h4>
+
+<p>The space biomes use terrain style <code>'islands'</code>, which makes <code>generateTerrain()</code> call
+<code>generateIslands()</code>. Each tank gets a <b>home asteroid</b> with a flat landing pad: one at 0.36..0.48 H, the other at least
+<code>ISLAND_MIN_HEIGHT_GAP</code> (150) + 30 px lower (0.64..0.76 H), on a random side, both kept 8 px inside the world. 1&ndash;3 small
+rocks drift between them. Each rock is a domed top and a jagged keel (<code>shapeRock</code>) painted with a surface layer, strata by
+depth, sparse crystal veins in the biome accent and a darker underside. The terrain is returned with <code>floor = false</code> (below the
+world is air, so shells fall out of the bottom) and <code>collapse = false</code> (carved rock stays carved; floating rocks never
+crumble), and there is no bedrock.</p>
+
+<table class="data">
+<thead><tr><th>Rule</th><th>Keyed on</th><th>Effect</th></tr></thead>
+<tbody>
+<tr><td>Anchoring, no fall damage</td><td><code>mode === 'gravity'</code></td><td>Tanks never fall after the intro landing.</td></tr>
+<tr><td>No crates</td><td><code>mode === 'gravity'</code></td><td><code>maybeSpawnCrate</code> never spawns; the shell also forces <code>crates: false</code>.</td></tr>
+<tr><td>Aim-guide cap</td><td><code>mode === 'gravity'</code></td><td><code>aimGuide()</code> stops after <code>GRAVITY_AIM_GUIDE_MAX</code> (420) px.</td></tr>
+<tr><td>Open void</td><td><code>terrain.floor === false</code></td><td>Shells, fragments and hazards leaving any side, top included, are removed (<code>outOfBounds</code>); lava that runs off a rock is removed.</td></tr>
+<tr><td>Rock-aware weapons</td><td><code>terrain.floor === false</code></td><td>Sunbeam marks and trenches the rock it hit; Earthmaker packs a dome onto it; Burrowers drill through (no bedrock); Blink lands on it.</td></tr>
+</tbody>
+</table>
+
+<h3 id="sim-weapons">Weapons</h3>
+
+<p>Data lives in <code>src/core/weapons.ts</code> (each entry's doc comment is the behaviour spec); behaviour lives in
+<code>src/sim/weapons.ts</code>. <code>updateProjectile</code> dispatches on <code>p.mode</code>; <code>onApex</code> handles splits and
+lock-on; <code>onContact</code> handles bounces and drill entry; <code>impact()</code> applies the final effect, defaulting to one
+<code>ctx.blast()</code> with the weapon's damage and radius.</p>
+
+<table class="data">
+<thead><tr><th>Weapon (<code>id</code>)</th><th>Category</th><th>Damage / radius</th><th>Crates</th><th>g / wind scale</th><th>Behaviour (as implemented)</th></tr></thead>
+<tbody>
+<tr><td>Ember Shell (<code>ember</code>)</td><td>shell</td><td>30 / 42</td><td>no</td><td>1 / 1</td><td>Plain blast on first contact.</td></tr>
+<tr><td>Thunderhead (<code>thunderhead</code>)</td><td>shell</td><td>50 / 78</td><td>yes</td><td>1.08 / 0.8</td><td>Heavy blast (kind <code>heavy</code>).</td></tr>
+<tr><td>Trident (<code>trident</code>)</td><td>cluster</td><td>22 / 34, &times;3</td><td>yes</td><td>1 / 1</td><td>At the apex: 3 fragments, <code>vx += (i &minus; 1)&middot;75</code>, same vy; each blasts with full damage/radius.</td></tr>
+<tr><td>Starfall (<code>starfall</code>)</td><td>cluster</td><td>12 / 24, &times;9</td><td>yes</td><td>1 / 1</td><td>At the apex: 9 <code>star</code> starlets, spread 46 &plusmn; 7 jitter, <code>vy = &minus;60&middot;U(0.6, 1)</code>; small blasts.</td></tr>
+<tr><td>Fireworks (<code>fireworks</code>)</td><td>cluster</td><td>18 / 28, then 7 &times; 8 / 18</td><td>yes</td><td>1 / 1</td><td>Impact blast, then 7 stars over the upper half-circle at 300&middot;U(0.8, 1.1) px/s; each pops after a 0.5&middot;U(0.85, 1.15) s fuse or on contact.</td></tr>
+<tr><td>Skipstone (<code>skipper</code>)</td><td>trick</td><td>32 / 42</td><td>no</td><td>1 / 1</td><td>Up to 3 terrain skips, each a 9 / 18 small blast; <code>vy = &minus;|vy|&middot;0.62</code>, <code>vx &times;= 0.82</code>; then full blast. Tank contact always detonates.</td></tr>
+<tr><td>Ricochet (<code>ricochet</code>)</td><td>trick</td><td>34 / 38</td><td>no</td><td>1 / 1</td><td>Up to 4 reflections <code>v' = (v &minus; 2(v&middot;n)n)&middot;0.8</code> with no blast; detonates below 70 px/s, on a tank, or on the 5th terrain contact.</td></tr>
+<tr><td>Burrower (<code>burrower</code>)</td><td>trick</td><td>42 / 56</td><td>yes</td><td>1 / 1</td><td>On terrain: <code>drill</code> mode, straight at 260 px/s carving a radius-9 tunnel; detonates after 170 px, on popping out (&gt; 20 px drilled), on a tank, at bedrock or the world edge.</td></tr>
+<tr><td>Seeker (<code>seeker</code>)</td><td>trick</td><td>36 / 40</td><td>yes</td><td>1 / 1</td><td>After the apex: <code>homing</code>; turns toward the rival at (2.6 + 1.4&middot;t) rad/s, min speed 260, no gravity or wind.</td></tr>
+<tr><td>Magma Bloom (<code>magma</code>)</td><td>elemental</td><td>14 / 30</td><td>yes</td><td>1 / 1</td><td>Fire blast + 16 <code>lava</code> hazards (vx &plusmn;160, vy &minus;120..&minus;320).</td></tr>
+<tr><td>Tesla Orb (<code>tesla</code>)</td><td>elemental</td><td>10 / 26</td><td>yes</td><td>1 / 1</td><td>Electric blast + <code>tesla</code> hazard: 3 pulses every 0.38 s, 9 damage to each tank within 210 px, ignoring cover.</td></tr>
+<tr><td>Singularity (<code>singularity</code>)</td><td>elemental</td><td>44 / 50</td><td>yes</td><td>0.9 / 0.6</td><td><code>singularity</code> hazard 10 px above impact: grows 1.6 s to r 76 (easeOutCubic) carving terrain, pulls tanks within 230 px, then a void blast.</td></tr>
+<tr><td>Sunbeam (<code>sunbeam</code>)</td><td>elemental</td><td>56 / 26</td><td>yes</td><td>1 / 1</td><td>Beacon plants a <code>beam</code> hazard: 0.9 s charge, 0.75 s beam carving a 52 px wide trench 240 px deep; damage once per tank scaled 0.5..1 by overlap.</td></tr>
+<tr><td>Faultline (<code>faultline</code>, classic only)</td><td>elemental</td><td>16 / 30, then 2 &times; 4 &times; 14 / 26</td><td>yes</td><td>1 / 1</td><td>Impact blast + <code>quake</code>: front at 420 px/s, eruptions at (k &minus; 0.5)&middot;60 = 30, 90, 150, 210 px each side.</td></tr>
+<tr><td>Earthmaker (<code>earthmaker</code>)</td><td>terrain</td><td>0 / 92</td><td>no</td><td>1 / 1</td><td><code>explosion</code> kind <code>dirt</code>, <code>raiseMound(x, 92, 82.8)</code>, <code>mound</code>; no damage.</td></tr>
+<tr><td>Aegis Shield (<code>aegis</code>)</td><td>utility</td><td>0 / 0</td><td>yes</td><td>n/a (instant)</td><td><code>shield = max(s, min(60, s + 45))</code>; uses the turn.</td></tr>
+<tr><td>Blink Beacon (<code>blink</code>)</td><td>utility</td><td>0 / 0</td><td>yes</td><td>1 / 1</td><td><code>beacon</code>: teleports the owner where it touches terrain; fizzles on a tank or off-world.</td></tr>
+<tr><td>Comet (<code>comet</code>, Gravity Well only)</td><td>trick</td><td>30 &times; scale / 44</td><td>no</td><td>1 / 1</td><td>Plain ballistic shell; its blast damage is <code>round(30 &middot; clamp(impact speed / launch speed, 0.6, 2.4))</code> (<code>p.data.v0</code> is the launch speed, <code>p.data.impactScale</code> the multiplier), so a slingshot that speeds it up hits harder.</td></tr>
+</tbody>
+</table>
+
+<p><b>Arsenals and gravity weights.</b> <code>arsenalFor(mode)</code> is <code>WEAPON_ORDER</code> in classic and
+<code>GRAVITY_WEAPON_ORDER</code> in Gravity Well (the Comet replaces Faultline); weapon cycling follows that order. Every weapon also has a
+<b>gravity weight</b> <code>bodyPull</code> that multiplies the bodies' pull on it (not drift gravity): Singularity 0.5, Thunderhead 0.6,
+Faultline 0.7, Seeker 0.75, Burrower 0.85, Earthmaker 0.9 (heavy, bend less); Ember, Magma, Tesla, Sunbeam, Aegis, Comet 1; Ricochet
+1.1, Fireworks 1.15, Trident 1.2, Skipstone 1.25, Blink 1.3, Starfall 1.45 (light, bend more).</p>
+
+<h4 id="sim-blast">The blast model</h4>
+
+<div class="formula">
+<b>Game.blast(x, y, R, D, weapon, kind, owner, primary, directTarget, carve = true)</b><br/>
+1. emit <code>explosion</code> &nbsp; 2. carveCircle(x, y, R, scorch 1) &nbsp; 3. damage &nbsp; 4. collect crates within R + CRATE_SIZE (22)<br/>
+direct target: D &nbsp;&nbsp;|&nbsp;&nbsp; others: d = |tankCenter &minus; (x, y)|, reach = R + TANK_HIT_RADIUS (27.3)<br/>
+d &gt; reach &rArr; 0, &nbsp; else round( D &middot; ( 0.25 + 0.75 &middot; ( 1 &minus; max(0, d &minus; 6) / reach ) ) )
+</div>
+
+<figure>
+<svg viewBox="0 0 680 230" role="img" aria-labelledby="sim-falloff-t" style="max-width:100%;height:auto">
+  <title id="sim-falloff-t">Splash damage versus distance for Ember and Thunderhead</title>
+  <rect x="0" y="0" width="680" height="230" fill="#0b1020" rx="10"/>
+  <line x1="60" y1="180" x2="620" y2="180" stroke="#9fb4d8"/>
+  <line x1="60" y1="30" x2="60" y2="180" stroke="#9fb4d8"/>
+  <polyline points="60,96 87,96 371.9,153.5 371.9,180 620,180" fill="none" stroke="#ffb347" stroke-width="2.5"/>
+  <polyline points="60,40 87,40 533.9,139.1 533.9,180 620,180" fill="none" stroke="#ff5a36" stroke-width="2.5"/>
+  <g fill="#9fb4d8" font-size="11" text-anchor="middle">
+    <text x="60" y="196">0</text><text x="87" y="196">6</text><text x="371.9" y="196">69.3</text><text x="533.9" y="196">105.3</text><text x="610" y="196">d (px)</text>
+  </g>
+  <g fill="#9fb4d8" font-size="11" text-anchor="end"><text x="54" y="44">50</text><text x="54" y="100">30</text><text x="54" y="184">0</text></g>
+  <text x="110" y="138" fill="#ffb347" font-size="12">Ember: D 30, R 42, edge 9</text>
+  <text x="300" y="60" fill="#ff5a36" font-size="12">Thunderhead: D 50, R 78, edge 15</text>
+  <text x="340" y="218" fill="#9fb4d8" font-size="11.5" text-anchor="middle">flat inside 6 px, linear to about 30 % at the reach, then a hard cut to 0</text>
+</svg>
+<figcaption>Splash damage is linear in distance with a 6 px dead zone and a floor of 25 % plus a little, so anything inside the reach
+takes a meaningful hit, and anything outside takes nothing. Blasts never push tanks; the only movement they cause is indirect, through
+the collapse of carved ground.</figcaption>
+</figure>
+
+<h4 id="sim-projectile-modes">Projectile modes</h4>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; ballistic : fireActive (most weapons)
+  [*] --&gt; beacon : fireActive (sunbeam, blink)
+  ballistic --&gt; split : apex, trident or starfall
+  split --&gt; fragments : 3 ballistic or 9 star fragments, parent killed
+  ballistic --&gt; homing : apex, seeker (lockOn)
+  ballistic --&gt; bouncing : terrain contact, skipper or ricochet with bounces left
+  bouncing --&gt; ballistic : skip or reflect (bounce event)
+  ballistic --&gt; drill : terrain contact, burrower (drill start)
+  drill --&gt; impacted : 170 px, pop-out, tank, bedrock (drill end)
+  homing --&gt; impacted : contact
+  ballistic --&gt; impacted : contact (impact)
+  fragments --&gt; impacted : contact
+  beacon --&gt; planted : terrain (sunbeam beam hazard)
+  beacon --&gt; teleported : terrain (blink)
+  beacon --&gt; fizzled : tank contact or off-world
+  ballistic --&gt; absorbed : body contact (bodyImpact)
+  homing --&gt; absorbed : body contact
+  ballistic --&gt; fizzled : max age 14 or 20 s
+  ballistic --&gt; outOfBounds : 220 px past left, right or bottom
+  impacted --&gt; [*]
+  planted --&gt; [*]
+  teleported --&gt; [*]
+  fizzled --&gt; [*]
+  absorbed --&gt; [*]
+  outOfBounds --&gt; [*]
+</pre>
+<figcaption>The <code>mode</code> tag and the transitions between modes. Apex detection is <code>!fragment &amp;&amp; apex !== 1 &amp;&amp; vy &ge; 0
+&amp;&amp; (previous vy &lt; 0 || age &gt; 0.3)</code>, so a shell fired level or downward still splits after 0.3 s. Fragments never split
+again, and in Gravity Well games they inherit the parent's <code>sling</code> mask.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  direction LR
+  state "Skipstone" as SK {
+    [*] --&gt; sflying
+    sflying --&gt; skip : terrain and bounces &lt; 3
+    skip --&gt; sflying : small blast 9 / 18, vy = -abs(vy) x 0.62, vx x 0.82
+    sflying --&gt; sboom : tank contact or 4th terrain contact
+    sboom --&gt; [*]
+  }
+  state "Ricochet" as RC {
+    [*] --&gt; rflying
+    rflying --&gt; reflect : terrain and bounces &lt; 4
+    reflect --&gt; rflying : speed after x0.8 &gt;= 70
+    reflect --&gt; rboom : speed &lt; 70
+    rflying --&gt; rboom : tank or 5th terrain contact
+    rboom --&gt; [*]
+  }
+</pre>
+<figcaption>The two bouncers differ in physics: Skipstone always kicks upward (<code>vy = &minus;|vy|&middot;0.62</code>, glancing off steep
+walls by flipping <code>vx</code>) and pops a small crater at each skip; Ricochet mirrors its velocity about the terrain normal
+(<code>normalAt</code>, the centroid of solid mass in a radius-6 disc) and is silent until it detonates.</figcaption>
+</figure>
+
+<h4 id="sim-hazards">Hazards</h4>
+
+<p>Hazards are ground effects that outlive the projectile that created them. They keep the phase in <code>flight</code> until they finish
+(<code>flight</code> ends only when both arrays are empty). Celestial bodies do not affect them. On a flight timeout,
+<code>finishHazard()</code> runs each one's final effect immediately.</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  state "lava (Magma Bloom droplet)" as LAVA {
+    [*] --&gt; airborne : spawn, lava spawn event
+    airborne --&gt; sliding : sweep hits terrain (vx x 0.45)
+    sliding --&gt; airborne : ran off a ledge (ground more than 6 px lower)
+    sliding --&gt; sliding : downhill accel 0.6 g slope, friction exp(-2.4 dt), pools at walls
+    sliding --&gt; cooled : age &gt;= life (4.5 s x 0.85..1.15)
+    airborne --&gt; cooled : age &gt;= life
+    cooled --&gt; [*] : fillBasalt r 3 if it was sliding, lava cool + mound
+  }
+</pre>
+<figcaption>A lava droplet burns any tank it touches for 3 damage at most every 0.3 s per tank, and all lava from one shot deals at most
+<code>LAVA_DAMAGE_CAP</code> = 24 per tank (<code>ctx.lavaTaken</code>, reset by <code>fireActive</code>). Without the cap, 16 droplets
+pooled under a hull could deal several hundred points.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  direction LR
+  state "tesla" as TS {
+    [*] --&gt; waiting
+    waiting --&gt; pulse : age &gt;= next (0.38, 0.76, 1.14 s)
+    pulse --&gt; waiting : lightning + 9 dmg to each tank within 210 px, 2-3 ground arcs
+    waiting --&gt; tdone : pulses == 3 and age &gt;= life (1.44 s)
+    tdone --&gt; [*]
+  }
+  state "singularity" as SG {
+    [*] --&gt; growing : singularity open
+    growing --&gt; growing : radius = 76 x easeOutCubic(age / 1.6), carve every 2 px of growth, pull grounded tanks
+    growing --&gt; collapse : age &gt;= 1.6 s
+    collapse --&gt; [*] : singularity collapse, void blast 44 / 50
+  }
+</pre>
+<figcaption>Tesla damage ignores terrain cover entirely. The Singularity pulls each grounded tank within 230 px at
+<code>46 &middot; (0.35 + 0.65 &middot; (1 &minus; d / 230))</code> px/s through <code>pushTank</code>; at collapse, a tank whose centre lies inside the
+devoured sphere is treated as the direct target and takes the full 44.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  direction LR
+  state "beam (Sunbeam)" as BM {
+    [*] --&gt; charging : beam mark at the surface
+    charging --&gt; firing : age &gt;= 0.9 s, beam fire + explosion kind beam
+    firing --&gt; firing : carveRect from y 0 down to bottom, collect crates, damage each tank once
+    firing --&gt; ended : progress 1 after 0.75 s, carveCircle end cap, beam end
+    ended --&gt; [*] : age &gt;= life (1.77 s)
+  }
+  state "quake (Faultline)" as QK {
+    [*] --&gt; advancing
+    advancing --&gt; erupt : front &gt;= (step + 0.5) x 60
+    erupt --&gt; advancing : quake event + small blast 14 / 26 on both sides
+    advancing --&gt; qdone : 4 eruptions done
+    qdone --&gt; [*]
+  }
+</pre>
+<figcaption>The Sunbeam trench grows downward: <code>bottom = min(bedrockTop, top + 270&middot;p)</code> with <code>top = surface &minus; 30</code>
+and p the beam progress. Tank damage is <code>round(56 &middot; (0.5 + 0.5 &middot; overlap fraction))</code>, flagged direct when the overlap is
+&ge; 95 %. Faultline eruptions sit mid-way along each 60 px stretch so the first pair (&plusmn;30 px) still shakes a directly hit tank.</figcaption>
+</figure>
+
+<h3 id="sim-scoring">Scoring and crates</h3>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  D["damageTank(target, amount, weapon, direct, by)"] --&gt; Z{"amount &gt; 0?"}
+  Z -- no --&gt; X["ignored"]
+  Z -- yes --&gt; AB["absorbed = min(shield, amount)&lt;br/&gt;shield -= absorbed"]
+  AB --&gt; PT["points = amount - absorbed&lt;br/&gt;target.damageTaken += points&lt;br/&gt;rival.score += points (scorer = 1 - target, always)"]
+  PT --&gt; HF["target.hitFlash = 1"]
+  HF --&gt; SB{"had a shield and now 0?"}
+  SB -- yes --&gt; ESB["emit shieldBreak"]
+  SB -- no --&gt; ED
+  ESB --&gt; ED["emit damage {amount: points, absorbed, scorer, scoreAfter}"]
+  ED --&gt; ST{"by is set and by != target?"}
+  ST -- yes --&gt; STS["stats[by].damageDealt += points&lt;br/&gt;stats[by].hits++ once per shot per target"]
+  ST -- no --&gt; DONE["done (self-hits and unattributed falls add no stats)"]
+  STS --&gt; DONE
+</pre>
+<figcaption>Score mode in one function. The scorer is always the target's opponent, whoever caused the damage: hitting yourself, or
+falling, feeds your rival. Shield points score for nobody. Tanks are never destroyed; the game ends when both arsenals are empty.</figcaption>
+</figure>
+
+<h4 id="sim-skill">Skill shots</h4>
+
+<p>Every shot (from <code>fire</code> until the field settles) has one skill record, a <code>FlightSkill</code> tracker in
+<code>physics.ts</code>, fed by every projectile and fragment of that shot (fragments inherit the parent's record). It tracks the distinct
+bodies slingshotted, the largest angle swept around one body within <code>ORBIT_RANGE</code> (3) &times; radius, the closest black-hole
+approach (counted only once the shell climbs back out, so captured shots earn nothing), the longest single flight path, and any bounce.
+<code>skillBonus(summary)</code> turns it into a fraction:</p>
+
+<table class="data">
+<thead><tr><th>Kind</th><th>Condition</th><th>Adds</th></tr></thead>
+<tbody>
+<tr><td><code>slingshot</code></td><td>per distinct body, at most <code>SLINGSHOT_MAX</code> (3)</td><td>0.25</td></tr>
+<tr><td><code>orbit</code></td><td>swept &ge; 270&deg; around one body</td><td>0.5</td></tr>
+<tr><td><code>eventHorizon</code></td><td>within <code>EVENT_HORIZON_RANGE</code> 1.7 &times; radius of a black hole, and escaped</td><td>0.4</td></tr>
+<tr><td><code>longShot</code></td><td>flight path &ge; <code>LONG_SHOT_DISTANCE</code> 2600 px</td><td>0.2</td></tr>
+<tr><td><code>bankShot</code></td><td>a Ricochet rebound or a Skipstone skip</td><td>0.2</td></tr>
+</tbody>
+</table>
+
+<div class="formula">
+bonus = min( SKILL_BONUS_CAP (1.5), &Sigma; kinds ) &nbsp;&nbsp; extra = round( points &middot; bonus ) &nbsp; for each damage instance of the shot scored against the rival<br/>
+score<sub>shooter</sub> += extra, &nbsp; stats.skillPoints += extra, &nbsp; then emit skillShot { player, kinds, bonus, points: extra, x, y } right after the damage event
+</div>
+
+<p>Falls, self-damage and damage absorbed by a shield never earn a bonus, and <code>damage.scoreAfter</code> excludes it.
+<code>stats.bestShot</code> keeps the best per-shot bonus total and its kinds. A shot that has not yet hit the rival emits
+<code>nearMiss</code> once, at its first blast whose edge passes within <code>NEAR_MISS_DISTANCE</code> (70 px) of the rival's hull. The
+CPU values trick shots too: its plans include the expected bonus, so a slingshot that still lands beats a plain hit.</p>
+
+<h4 id="sim-crates">Supply crates</h4>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; gates : turnEnd, updateCrates()
+  gates --&gt; cutoff : shots left &lt;= CRATE_CUTOFF_SHOTS 6
+  cutoff --&gt; [*] : remaining crates fizzle, crates cleared
+  gates --&gt; roll : crates on, fewer than 2 on field, fewer than 4 this game, more than 6 shots left
+  roll --&gt; [*] : rng.chance(0.15) fails or no spot after 16 tries
+  roll --&gt; parachuting : spawn at y -30, crate spawn
+  parachuting --&gt; landed : 3-point probe touches ground, crate land
+  landed --&gt; falling : ground removed under it (parachute 0)
+  falling --&gt; landed : touchdown, crate land
+  parachuting --&gt; collected : blast, projectile, tank, sunbeam column
+  landed --&gt; collected
+  falling --&gt; collected
+  falling --&gt; lost : fell below the world
+  collected --&gt; [*] : +1 ammo of a CRATE_WEAPONS id, crate collect
+  lost --&gt; [*]
+</pre>
+<figcaption>Crates parachute at <code>CRATE_FALL_SPEED</code> 62 px/s with a sway animation and free-fall under gravity (capped at
+900 px/s) once undermined. The spawn x is drawn in [90, W &minus; 90], at least 120 px from both tanks and 60 px from other crates.
+Contents: one shot of a random weapon from <code>CRATE_WEAPONS</code> (the 13 entries with <code>inCrates</code>). Collecting a crate during
+the end-of-game countdown reopens the game and resets <code>lastShotAnnounced</code>, so the real final shot is announced again.</figcaption>
+</figure>
+
+<div class="callout note"><b>In flux: skill-shot bonuses.</b> Bonus points for trick shots (and a new Comet weapon) are being added in
+parallel. They are expected to hook into the same <code>damageTank</code> / event path; check <code>src/sim/game.ts</code> for the current
+rules.</div>
+
+<h3 id="sim-ai">The CPU planner (<code>src/sim/ai.ts</code>)</h3>
+
+<p>The CPU does not cheat and does not use heuristics for ballistics: it fires hypothetical shots through
+<code>traceBallistic()</code> against the real terrain, tanks and bodies, then picks a weapon by expected points. Entry point:
+<code>planShot(state, player, difficulty, rng, memory?, allowDrive)</code>, which returns a <code>ShotPlan</code>
+<code>{ angle, power, weapon, drive?, thinkTime }</code>.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  P["planShot()"] --&gt; AV["avail = weapons with ammo; reserve = 0.55 x clamp((shotsLeft - 1) / 6, 0, 1)"]
+  AV --&gt; PL["new Planner(state, player, skill.wind)&lt;br/&gt;buried = solid pixels near the turret &gt; 200"]
+  PL --&gt; GR{"bodies present?"}
+  GR -- "no (classic)" --&gt; CG["coarse grid: angles 16..88 step 6 (mirrored if the foe is left)&lt;br/&gt;power 18..100 step 8.2, PLAN_STEP 1/60, 2 px sweeps"]
+  GR -- "yes (gravity)" --&gt; GG["whole-sky grid: angles 10..170 step 10, power step 10&lt;br/&gt;GPLAN_STEP 1/80, 4 px sweeps"]
+  CG &amp; GG --&gt; BR["collect brackets where the signed landing error changes sign"]
+  BR --&gt; BS["bisect power on the best 5 brackets (8 iterations each)"]
+  BS --&gt; PO{"gravity?"}
+  PO -- yes --&gt; POL["polish: re-trace the top 3 at MAX_SUBSTEP (exact),&lt;br/&gt;pattern search +-0.8 deg, +-1.6 power, halving, 14 traces"]
+  PO -- no --&gt; SIDE
+  POL --&gt; SIDE["side-tracked bests: burrower (drill path) and sunbeam (column)"]
+  SIDE --&gt; HV["thunderhead and singularity: re-solve near the ember angle&lt;br/&gt;+-9 deg classic, +-6 deg and +-12 power gravity"]
+  HV --&gt; VAL["score each weapon:&lt;br/&gt;expectedDamage - reserve x POTENTIAL[id] + U(0, noise) x aiWeight"]
+  VAL --&gt; BL{"blocked (best attack &lt; 8)&lt;br/&gt;and normal or hard, fuel &gt; 30?"}
+  BL -- "yes, with p 0.6 or 0.9" --&gt; DRV["bestDrive: try +-reach and half-reach (reach &lt;= 110)&lt;br/&gt;return a drive plan"]
+  BL -- no --&gt; UTIL["add aegis, earthmaker, blink options"]
+  UTIL --&gt; CH["choose the highest score"]
+  CH --&gt; INST{"instant (aegis)?"}
+  INST -- yes --&gt; RA["return weapon, thinkTime 0.9"]
+  INST -- no --&gt; SAFE{"has a safe aimed solution?"}
+  SAFE -- no --&gt; DUMP["dumpShot: fire it harmlessly, farthest from self"]
+  SAFE -- yes --&gt; ERR["aim error: gaussian x sigma x factor,&lt;br/&gt;up to 4 jittered tries re-checked for self-safety"]
+  ERR --&gt; OUT["ShotPlan {angle, power, weapon, thinkTime 0.9..1.6}"]
+</pre>
+<figcaption>The planning pipeline. A shot is "safe" when its impact is farther than <code>radius + TANK_HIT_RADIUS + 14</code> from the
+CPU's own centre (unless it is buried, where anything goes). Own-blast shots are never chosen because self-damage scores for the rival.</figcaption>
+</figure>
+
+<div class="formula">
+miss(shot) = 0 on a direct hit &nbsp;|&nbsp; |impact &minus; foeCentre| on terrain &nbsp;|&nbsp; 7000 if absorbed by a body &nbsp;|&nbsp; 5000 + |&Delta;x| if it left the world &nbsp;|&nbsp; 10<sup>6</sup> on its own tank<br/>
+score(id) = expectedDamage(id, sol) &minus; reserve &middot; POTENTIAL[id] + U(0, noise) &middot; aiWeight[id], &nbsp; noise = 16 / 6 / 3 (easy / normal / hard)
+</div>
+
+<table class="data">
+<thead><tr><th>Difficulty (<code>SKILL</code>)</th><th>Wind accounted</th><th>Angle &sigma;</th><th>Power &sigma;</th><th>Drives when blocked</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td>easy</td><td>35 %</td><td>3.2&deg;</td><td>4.6</td><td>never</td><td>Largest valuation noise (16).</td></tr>
+<tr><td>normal</td><td>85 %</td><td>1.9&deg;</td><td>2.8</td><td>60 %</td><td>Error factor <code>max(0.3, 1 &minus; 0.12 &middot; shots)</code>: it brackets in as the game goes on.</td></tr>
+<tr><td>hard</td><td>100 %</td><td>0.3&deg;</td><td>0.45</td><td>90 %</td><td>Jitter is rejected if it would turn a hit into a graze off an obstacle.</td></tr>
+</tbody>
+</table>
+
+<table class="data">
+<thead><tr><th>Valuation detail</th><th>Rule</th></tr></thead>
+<tbody>
+<tr><td><code>POTENTIAL</code></td><td>Typical points from a good position, e.g. thunderhead 44, sunbeam 44, singularity 40, burrower 36, tesla 34, ember 26; utilities 0. Holds big guns back while <code>reserve</code> is high.</td></tr>
+<tr><td>Weapon specials</td><td>trident &times;1.35; starfall 28&middot;(1 &minus; miss/210) inside 170 px; skipper and ricochet only count direct hits; seeker 75 % of damage with a clear apex above the foe; magma +16 and fireworks +15 when close; tesla +27 if the foe is within the arc range (and unsafe within range of itself); faultline adds eruption damage, unsafe if an eruption would reach itself.</td></tr>
+<tr><td>Aegis</td><td>Worth <code>min(22, 4 + 0.05&middot;heavy + 0.02&middot;other)</code> where heavy/other sum the rival's loaded <code>POTENTIAL</code> (heavy = thunderhead, singularity, sunbeam, burrower, tesla, seeker); 0.5 if already shielded.</td></tr>
+<tr><td>Earthmaker</td><td>7 if the ember solution lands within 90 px of the foe (bury it), 2.5 otherwise, 0.5 without a safe solution.</td></tr>
+<tr><td>Blink</td><td><code>planBlink</code> scans x in 36 px steps for a flat, high spot 380..950 px from the foe; value 1.5 (+7 when blocked, +10 when the foe is within 260 px).</td></tr>
+</tbody>
+</table>
+
+<h4 id="sim-ai-budget">Deterministic work budget</h4>
+
+<div class="kpis">
+  <div class="kpi"><b>330</b><span><code>MAX_TRACES</code> per plan (classic)</span></div>
+  <div class="kpi"><b>150,000</b><span><code>MAX_WORK_GRAVITY</code> integration steps</span></div>
+  <div class="kpi"><b>75 %</b><span><code>SEARCH_SHARE</code> for the gravity search; the rest for exact polish</span></div>
+  <div class="kpi"><b>&lt; ~35 ms</b><span>design target per plan</span></div>
+</div>
+
+<p>The budget counts work, not wall time, so plans are reproducible on any machine; <code>planStats</code> reports the cost of the latest
+plan for tests and benchmarks (<code>CPU planning in Gravity Well stays within its work budget</code>).</p>
+
+<h4 id="sim-cpu-driver">The CPU turn driver (<code>Game.cpuUpdate</code>)</h4>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; CPU_PLAN : beginTurn (cpuThinking = true)
+  CPU_PLAN --&gt; CPU_PLAN : t &lt; 0.25 s, or tanks not at rest (up to CPU_REST_WAIT 1.5 s, then forceGround)
+  CPU_PLAN --&gt; CPU_DRIVE : plan.drive beyond 4 px, fuel above 8, not driven yet
+  CPU_DRIVE --&gt; CPU_PLAN : within 1.5 px, out of fuel, stalled, or 4.5 s (re-plan, allowDrive false)
+  CPU_PLAN --&gt; CPU_AIM : pickWeapon(plan.weapon), remember start angle and power
+  CPU_AIM --&gt; CPU_HOLD : easeOutBack over thinkTime (power over 0.85 of it)
+  CPU_HOLD --&gt; CPU_DONE : 0.22 s, then fireActive()
+  CPU_DONE --&gt; [*]
+</pre>
+<figcaption>Planning runs once, synchronously, inside a single frame of <code>cpuUpdate</code>; everything else is animation so the CPU
+reads like a player. Planning waits for both tanks to rest so it aims from where the tanks will really be.</figcaption>
+</figure>
+
+<h3 id="sim-gravity">Gravity Well physics</h3>
+
+<p>In <code>'gravity'</code> mode the battlefield is a space biome in interspace (nebula or galaxy: drift gravity g = 520 &times; 0.2 =
+104 px/s&sup2;, no wind) and <code>state.bodies</code> holds 3..5 fixed celestial bodies placed between the asteroids (2..4 on a battlefield
+with a floor), so the bodies dominate every path. Every flying projectile and fragment feels their pull scaled by its weapon's
+<code>bodyPull</code>, including homing seekers; drills, lava and other hazards do not. Interspace bodies pull 1.15&times; harder
+(<code>INTERSPACE_MU_SCALE</code>) and are kept 100 px clear of any rock (<code>ROCK_CLEARANCE</code>).</p>
+
+<div class="formula">
+<b>bodyAccel(bodies, x, y, out)</b> (<code>src/core/gravity.ts</code>, allocation-free)<br/>
+a(p) = &Sigma;<sub>i</sub> &mu;<sub>i</sub> &middot; d<sub>i</sub> / ( |d<sub>i</sub>|&sup2; + s<sub>i</sub>&sup2; )<sup>3/2</sup>, &nbsp; d<sub>i</sub> = c<sub>i</sub> &minus; p, &nbsp; s<sub>i</sub> = r<sub>i</sub> &middot; GRAVITY_SOFTENING (0.6)<br/>
+|a| &gt; MAX_BODY_ACCEL (9000) &rArr; a &larr; a &middot; 9000 / |a| &nbsp;&nbsp; (cap on the total, direction kept)<br/>
+&mu; = density &middot; r&sup3; (planet 85, gas giant 48, moon 120), &nbsp; black hole &mu; = 2.4&times;10<sup>7</sup><br/>
+surfacePull(b) = min( 9000, &mu; r / (r&sup2; + s&sup2;)<sup>3/2</sup> ) = &rho; r / 1.586 for density-based bodies
+</div>
+
+<figure>
+<svg viewBox="0 0 680 240" role="img" aria-labelledby="sim-pull-t" style="max-width:100%;height:auto">
+  <title id="sim-pull-t">Pull versus distance from the centre of a planet of radius 45</title>
+  <rect x="0" y="0" width="680" height="240" fill="#0b1020" rx="10"/>
+  <rect x="60" y="30" width="126" height="160" fill="#c98a3c" fill-opacity="0.12"/>
+  <text x="135" y="164" fill="#c98a3c" font-size="11" text-anchor="middle">inside the body:</text>
+  <text x="135" y="178" fill="#c98a3c" font-size="11" text-anchor="middle">absorbed</text>
+  <line x1="337.2" y1="30" x2="337.2" y2="190" stroke="#a6ff6e" stroke-dasharray="4 3"/>
+  <text x="343" y="44" fill="#a6ff6e" font-size="11">SLINGSHOT_RANGE 2.2 r</text>
+  <line x1="60" y1="186.7" x2="620" y2="186.7" stroke="#3fc1ff" stroke-dasharray="2 3"/>
+  <text x="616" y="180" fill="#3fc1ff" font-size="10.5" text-anchor="end">space drift gravity g = 104</text>
+  <line x1="60" y1="190" x2="620" y2="190" stroke="#9fb4d8"/>
+  <line x1="60" y1="30" x2="60" y2="190" stroke="#9fb4d8"/>
+  <polyline points="170.3,30 186,67.6 228,121.1 312,159.4 396,172.8 508,180.3 620,183.8" fill="none" stroke="#9fb4d8" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <polyline points="60,190 88,86.2 113.5,59.2 144,76.9 186,112.8 228,137.8 312,163.1 396,174 508,180.7 620,184" fill="none" stroke="#ff7448" stroke-width="2.6"/>
+  <g fill="#9fb4d8" font-size="11" text-anchor="middle">
+    <text x="60" y="206">0</text><text x="186" y="206">r = 45</text><text x="337" y="206">99</text><text x="620" y="206">200 px</text>
+  </g>
+  <g fill="#9fb4d8" font-size="11" text-anchor="end"><text x="54" y="34">5000</text><text x="54" y="194">0</text></g>
+  <text x="360" y="100" fill="#ff7448" font-size="12">&#8212; softened: 2412 px/s&#178; at the surface</text>
+  <text x="360" y="122" fill="#9fb4d8" font-size="12">- - pure &#956;/d&#178;: 3825 at the surface</text>
+  <text x="340" y="228" fill="#9fb4d8" font-size="11.5" text-anchor="middle">planet r 45, &#956; = 85 &#183; 45&#179; = 7.75e6 px&#179;/s&#178;</text>
+</svg>
+<figcaption>Softening keeps the pull finite and smooth: the curve peaks at d = s/&radic;2 (inside the body, where projectiles are already
+absorbed) instead of diverging. Even a mid-size planet pulls about 20&times; harder than the space biome's drift gravity at its surface (before &times; 1.15 in interspace and the weapon's <code>bodyPull</code>), which is why
+shots bend so dramatically within a couple of radii. For a black hole the pull exceeds the 9000 cap inside ~52 px, so the cap, not
+&mu;, sets how hard it grabs close passes.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Kind</th><th>Pick weight</th><th>Radius</th><th>&mu;</th><th>Surface pull (px/s&sup2;)</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><code>planet</code></td><td>0.40</td><td>34..56</td><td>85 r&sup3;</td><td>1822..3001</td><td></td></tr>
+<tr><td><code>gasGiant</code></td><td>0.25</td><td>58..80</td><td>48 r&sup3;</td><td>1755..2421</td><td>60 % have rings (<code>ring</code>), cosmetic</td></tr>
+<tr><td><code>moon</code></td><td>0.20</td><td>16..26</td><td>120 r&sup3;</td><td>1211..1967</td><td></td></tr>
+<tr><td><code>blackHole</code></td><td>0.15</td><td>14..18 (event horizon)</td><td>2.4&times;10<sup>7</sup></td><td>9000 (capped)</td><td>at most one per game</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  G["generateBodies(seed, terrain, spawns, biome)"] --&gt; R["rng = Rng(hashInt(seed ^ 0x6a5b0d1 ^ fnv1a(biome)))&lt;br/&gt;count = rng.int(2, 4)"]
+  R --&gt; X["x range = [max(0.2 W, left spawn + 220), min(0.8 W, right spawn - 220)]"]
+  X --&gt; LOOP{"attempt &lt; 240 and bodies &lt; count?"}
+  LOOP -- no --&gt; OUT["return bodies (fewer only if space is genuinely tight)"]
+  LOOP -- yes --&gt; K["kind = weighted pick (black hole excluded after the first)&lt;br/&gt;radius = round(U(spec range))"]
+  K --&gt; W{"x range wider than 2 r?"}
+  W -- no --&gt; OUT
+  W -- yes --&gt; PX["x = U(minX + r, maxX - r)"]
+  PX --&gt; Y["yMax = min(0.55 H, highest ground under x +- (r + 40) - r - 110)&lt;br/&gt;yMin = 0.1 H + r"]
+  Y --&gt; YV{"yMax &gt; yMin?"}
+  YV -- no --&gt; LOOP
+  YV -- yes --&gt; PY["y = U(yMin, yMax)"]
+  PY --&gt; GAP{"clear of every body by r1 + r2 + 150?"}
+  GAP -- no --&gt; LOOP
+  GAP -- yes --&gt; PUSH["push {id, kind, x, y, r, mu, seed, ring, tilt}"]
+  PUSH --&gt; LOOP
+</pre>
+<figcaption>Placement constraints: <code>TANK_CLEARANCE</code> 220 px horizontally from both spawns, <code>GROUND_CLEARANCE</code> 110 px
+above the highest ground beneath, <code>BODY_GAP</code> 150 px between surfaces, and the band 0.1 H..0.55 H vertically. The biome id is
+hashed into the seed so the same match seed gives nebula and galaxy different skies.</figcaption>
+</figure>
+
+<div class="cards">
+  <div class="card"><h4 id="sim-absorb">Absorption</h4><p>Contact with a body's solid radius (found analytically by
+  <code>sweepBodies</code>) kills the projectile at the surface point and emits <code>bodyImpact</code>. No crater, no damage, no hazard, no
+  teleport: a blink beacon swallowed by a moon is simply lost.</p></div>
+  <div class="card"><h4 id="sim-sling">Slingshot detection</h4><p>After a free step, <code>checkSlingshot</code> tests each body
+  (up to 30) against <code>SLINGSHOT_RANGE</code> &times; radius = 2.2 r. The first entry sets bit <i>i</i> of
+  <code>p.data.sling</code> and emits <code>slingshot</code> with the current speed; it never repeats for that body.</p></div>
+  <div class="card"><h4 id="sim-gravity-time">Longer flights</h4><p>Projectiles fizzle at <code>PROJECTILE_MAX_AGE_GRAVITY</code> 20 s
+  (14 s classic) and the flight phase times out at 28 s. The aim guide is capped at <code>GRAVITY_AIM_GUIDE_MAX</code> 420 px of path
+  whatever the setting: it shows the launch and the first bend, not the landing.</p></div>
+</div>
+
+<h4 id="sim-ballistics-lab">Live lab: aim, power, wind and gravity bodies</h4>
+
+<p>The lab traces trajectories with the real <code>stepFlight</code> / <code>sweepBodies</code> code. Change angle, power, wind and drop
+bodies into the sky to see the parabola turn into a Verlet-integrated orbit, and compare a slingshot pass with a capture.</p>
+
+<div class="lab" data-lab="ballistics"></div>
+
+<h3 id="sim-determinism">Determinism and RNG</h3>
+
+<p>The simulation never calls <code>Math.random()</code>. All randomness comes from <code>Rng</code> (mulberry32, <code>src/core/rng.ts</code>)
+and stateless hashes (<code>hashInt</code> = lowbias32, <code>hash1</code>, <code>hash2</code>), seeded from one master seed.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  M["MatchConfig.seed (u32)"] --&gt; GS["game seed = hashInt(seed + (gameIndex + 1) x 7919)"]
+  GS --&gt; R1["rng = Rng(hashInt(s ^ 0x5eed))&lt;br/&gt;wind, crates, starfall jitter, fireworks,&lt;br/&gt;lava droplets, tesla arcs"]
+  GS --&gt; R2["aiRng = Rng(hashInt(s ^ 0xa11ce))&lt;br/&gt;CPU thinkTime, valuation noise,&lt;br/&gt;drive chance, aim error"]
+  GS --&gt; R3["terrain profile Rng(hashInt(s ^ 0x7e57))&lt;br/&gt;spawns, crater bowls, rift; noise hashInt(s + 11, 23, 37)"]
+  GS --&gt; R4["painter tiles: hashInt(s ^ 0x51ed27), hashInt(s ^ 0x2c1b3c6d)&lt;br/&gt;strata warp hashInt(s ^ 0x3d)"]
+  GS --&gt; R5["bodies Rng(hashInt(s ^ 0x6a5b0d1 ^ fnv1a(biome)))"]
+  GS --&gt; R6["basalt painter hash2(s ^ 0xba5a17, x, y)"]
+  GS --&gt; R7["biome re-roll hashInt(s ^ 0x3f)"]
+</pre>
+<figcaption>Seed derivation. Splitting streams by purpose means adding one more random draw to, say, the CPU does not shift the wind
+sequence. Attract mode chains games by incrementing <code>gameIndex</code>, so each game is distinct yet reproducible.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Advances by</th><th>Systems</th><th>Frame-rate independent?</th></tr></thead>
+<tbody>
+<tr><td>fixed <code>MAX_SUBSTEP</code></td><td>projectiles, hazards, tank falls / driving / tipping, crates</td><td>yes: identical at any fps</td></tr>
+<tr><td>frame <code>dt</code></td><td>terrain collapse (<code>settle(dt)</code>), tilt damping, recoil and flash decay, phase timers, <code>cpuUpdate</code>, end countdown</td><td>no: reproducible only with the same <code>dt</code> sequence</td></tr>
+</tbody>
+</table>
+
+<div class="callout tip"><b>What "deterministic" guarantees.</b> The same config and the same sequence of <code>update(dt)</code> and input
+calls reproduce a game exactly, event for event (tests: <code>determinism: same config and inputs give identical event streams</code>,
+<code>Gravity Well games are deterministic</code>). Flight paths alone are independent of the frame rate (<code>fixed timestep: a classic
+shot lands on the same spot at any frame rate</code>). Headless tests drive the game at a fixed <code>dt</code> (for example
+<code>runUntil(g, pred, maxSeconds, dt = 1/60)</code> in <code>scenario.ts</code>).</div>
+
+<h3 id="sim-safety">Safety nets</h3>
+
+<p>A turn-based game must never soft-lock. Every loop and every wait in the sim has a bound:</p>
+
+<table class="data">
+<thead><tr><th>Net</th><th>Where</th><th>Bound and effect</th></tr></thead>
+<tbody>
+<tr><td><code>dt</code> guard</td><td><code>Game.update</code></td><td><code>!(dt &gt; 0)</code> (also NaN) or paused: no-op; <code>dt</code> clamped to 0.1 s.</td></tr>
+<tr><td>Flight timeout</td><td><code>phaseLogic</code> &rarr; <code>forceResolve()</code></td><td>15 s (28 s gravity): fizzle projectiles, <code>finishHazard</code> each hazard, go to settle.</td></tr>
+<tr><td>Settle timeout</td><td><code>phaseLogic</code> &rarr; <code>forceGround()</code></td><td>9 s: <code>settleAll()</code>, step tanks to rest (&le; 6000 steps each), land tanks and crates.</td></tr>
+<tr><td>Stuck intro</td><td><code>phaseLogic</code></td><td><code>INTRO_TIME</code> + 4 s: <code>forceGround</code>, then the first turn.</td></tr>
+<tr><td>Stuck aiming</td><td><code>update</code></td><td><code>AIM_UNSETTLED_LIMIT</code> 6 s of a falling or tipping tank: <code>forceGround</code>.</td></tr>
+<tr><td>CPU waiting</td><td><code>cpuUpdate</code></td><td><code>CPU_REST_WAIT</code> 1.5 s for tanks to rest, then <code>forceGround</code>; drive at most 4.5 s.</td></tr>
+<tr><td>Entity caps</td><td><code>spawnProjectile</code>, <code>spawnHazard</code></td><td>64 projectiles (extra ones are born dead), 64 hazards, 48 lava.</td></tr>
+<tr><td>Damage caps</td><td><code>weapons.ts</code></td><td><code>LAVA_DAMAGE_CAP</code> 24 per tank per shot; <code>AEGIS_CAP</code> 60; fall damage 30.</td></tr>
+<tr><td>Endless motion</td><td><code>weapons.ts</code></td><td><code>RICOCHET_MIN_SPEED</code> 70; homing <code>MIN_HOMING_SPEED</code> 260 and <code>HOMING_TURN_GAIN</code> 1.4 rad/s&sup2;; drill distance, pop-out, bedrock and edge limits; max age.</td></tr>
+<tr><td>Collapse loop</td><td><code>Terrain.settleAll</code></td><td>At most 600 iterations of <code>settle(0.05)</code>.</td></tr>
+<tr><td>Bedrock</td><td><code>Terrain</code></td><td>Rows &ge; <code>bedrockTop</code> (1054) are never carved; <code>isSolid</code> is true below the world.</td></tr>
+<tr><td>Hull protection</td><td><code>Game.hullRects</code></td><td>Mounds and basalt never fill a tank hull.</td></tr>
+<tr><td>Input validation</td><td><code>setAngle</code> / <code>setPower</code></td><td>Reject NaN, clamp to 0..180 / 0..100, round to 0.1; ignored without <code>canControl()</code>.</td></tr>
+<tr><td>Memory bounds</td><td><code>trackPath</code>, <code>aimGuide</code></td><td>Shot paths capped at 4000 points; aim-guide points come from a reused pool.</td></tr>
+<tr><td>Handler faults</td><td><code>EventBus.emit</code></td><td>Each handler in <code>try/catch</code>: presentation bugs cannot corrupt a substep.</td></tr>
+</tbody>
+</table>
+
+<div class="callout note"><b>Where to go next.</b> The rendering section shows how the renderer turns this state and these events into
+pixels (terrain upload, trails keyed by projectile id, body lensing). The quality section lists the tests that pin down the behaviours
+described here: <code>tests/game.test.ts</code>, <code>tests/terrain.test.ts</code>, <code>tests/weapons.test.ts</code>,
+<code>tests/ai.test.ts</code>, <code>tests/gravity.test.ts</code> and <code>tests/bodies.test.ts</code>.</div>
+</section>

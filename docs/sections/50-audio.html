@@ -1,0 +1,888 @@
+<section id="audio" data-title="Audio LLD">
+<h2 id="audio-lld">Audio: low-level design</h2>
+
+<p>
+  Crater Clash ships <strong>zero audio files</strong>. Every explosion, whistle, chime and bar of music is
+  synthesized at runtime with the WebAudio API from oscillators, five pre-generated noise buffers and one
+  generated reverb impulse. The audio layer is a pure <em>consumer</em>: it reads <code>GameState</code> and
+  reacts to <code>GameEvent</code>s through the <code>AudioApi</code> contract in <code>src/contracts.ts</code>, and it
+  never mutates the simulation.
+</p>
+
+<div class="kpis">
+  <div class="kpi"><b>5</b><span>modules in <code>src/audio/</code> (~2.85k lines)</span></div>
+  <div class="kpi"><b>0</b><span>audio assets: everything is procedural</span></div>
+  <div class="kpi"><b>72</b><span>global voice cap (<code>MAX_VOICES</code>)</span></div>
+  <div class="kpi"><b>13</b><span>voice groups with hard caps</span></div>
+  <div class="kpi"><b>9</b><span>continuous loop instances</span></div>
+  <div class="kpi"><b>12</b><span>music moods (menu, 7 biomes, 4 end moods)</span></div>
+</div>
+
+<h3 id="audio-modules">Module map</h3>
+
+<table class="data">
+  <thead><tr><th>File</th><th>Main export</th><th>Responsibility</th></tr></thead>
+  <tbody>
+    <tr><td><code>src/audio/audio.ts</code></td><td><code>AudioEngine</code></td><td>Implements <code>AudioApi</code>. Lazy unlock, volume curves, ducking, music mode memory, the <code>handleEvent</code> switch, slow-mo pitch and lowpass, CPU aim ticks, score-chime gathering, a 250 ms housekeeping tick and <code>debug()</code>.</td></tr>
+    <tr><td><code>src/audio/synth.ts</code></td><td><code>Synth</code>, <code>Voice</code></td><td>The fixed routing graph (buses, compressor, limiter, convolver), noise and impulse generation, envelope helpers (<code>perc</code>, <code>ahr</code>, <code>sweep</code>, <code>glide</code>), <code>panForX</code>, and the bounded voice manager.</td></tr>
+    <tr><td><code>src/audio/sfx.ts</code></td><td><code>Sfx</code></td><td>Every one-shot recipe. Data tables <code>BOOMS</code> (per <code>ExplosionKind</code>), <code>FIRE</code> (per <code>SoundProfile</code>) and <code>FIRE_EXTRA</code> (per <code>WeaponId</code>), plus UI sounds, stingers and chimes.</td></tr>
+    <tr><td><code>src/audio/loops.ts</code></td><td><code>Loops</code></td><td>Continuous sounds driven by state every frame: two whistles, engine, drill, wind, dirt, sizzle, space bed and gravity pull.</td></tr>
+    <tr><td><code>src/audio/music.ts</code></td><td><code>Music</code>, <code>Score</code></td><td>Lookahead scheduler on the <code>AudioContext</code> clock, crossfades between moods, and the generative <code>Score</code> driven by <code>MoodDef</code> data.</td></tr>
+  </tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class AudioApi {
+    &lt;&lt;interface&gt;&gt;
+    +unlock()
+    +setVolumes(master, sfx, music)
+    +setMusic(mode, biome)
+    +handleEvent(e, state)
+    +update(dt, state, timeScale)
+    +ui(sound)
+    +setDucked(ducked)
+  }
+  class AudioEngine {
+    -ctx AudioContext
+    -vol object
+    -ducked boolean
+    -wantMusic ScoreMode
+    -wantBiome BiomeId
+    -pitch number
+    -lowpass number
+    -lastAt Record
+    -chings PendingChing pair
+    -endMusic object
+    +debug() AudioDebugInfo
+    +dispose()
+    -applyVolumes(tc)
+    -applyDuck(tc)
+    -queueChing(scorer, points, gift, x)
+    -cpuAim(dt, state)
+    -tick()
+  }
+  class Synth {
+    +ctx BaseAudioContext
+    +master GainNode
+    +sfxIn GainNode
+    +ambIn GainNode
+    +musicIn GainNode
+    +reverbIn GainNode
+    +musicReverbIn GainNode
+    +reverb ConvolverNode
+    +pitch number
+    +stretch number
+    +voice(opts) Voice
+    +count(group) number
+    +sweep()
+    +buffer(kind) AudioBuffer
+  }
+  class Voice {
+    +t number
+    +out GainNode
+    +group string
+    +p number
+    +s number
+    +held boolean
+    +gain(v) GainNode
+    +filter(type, f, q) BiquadFilterNode
+    +osc(type, f, start, dur) OscillatorNode
+    +noise(kind, start, dur) AudioBufferSourceNode
+    +lfo(f, depth, target, start, dur)
+    +release(fade)
+    +dispose()
+  }
+  class Sfx {
+    -boomTimes Float64Array
+    +fire(profile, weapon, x, power)
+    +explosion(kind, x, radius, primary)
+    +scoreChing(x, points, gift, combo)
+    +stinger(kind)
+    +ui(sound)
+    -stackGain() number
+  }
+  class Loops {
+    -whistles Loop pair
+    -engine Loop
+    -wind Loop
+    -space Loop
+    -pull Loop
+    +update(dt, state, pitch)
+    +addDirt(x0, x1, amount)
+    +reset()
+    +liveCount() number
+  }
+  class Loop {
+    +gain Smooth
+    +pan Smooth
+    +a Smooth
+    +b Smooth
+    +c Smooth
+    +level(target, dt, now, tc) boolean
+    +setX(x, now)
+    +kill()
+  }
+  class Music {
+    -current Score
+    -key string
+    -timer Timeout
+    +set(mode, biome, skipIntro, delay)
+    +stop()
+    +prerender(until)
+    -tick()
+  }
+  class Score {
+    +def MoodDef
+    +out GainNode
+    +next number
+    +schedule(now, until)
+    +fadeOut(now, seconds)
+    -playStep(step, t)
+    -cosmos(t, chord, dur, sp)
+  }
+  AudioApi &lt;|.. AudioEngine
+  AudioEngine *-- Synth
+  AudioEngine *-- Sfx
+  AudioEngine *-- Loops
+  AudioEngine *-- Music
+  Sfx --&gt; Synth : allocates voices
+  Synth o-- Voice : tracks live voices
+  Loops *-- Loop
+  Loop --&gt; Synth : sfxIn or ambIn
+  Music *-- Score : one current
+  Score --&gt; Synth : group music voices
+</pre>
+<figcaption>Class structure of <code>src/audio</code>. <code>AudioEngine</code> owns everything and is the only class the shell sees. Note that one-shots (<code>Sfx</code>, <code>Score</code>) allocate disposable <code>Voice</code>s from <code>Synth</code>, while <code>Loops</code> build their own long-lived <code>Loop</code> graphs outside the voice manager.</figcaption>
+</figure>
+
+<div class="callout note">
+  <p><strong>Construction is lazy.</strong> <code>new AudioEngine()</code> in <code>main.ts</code> creates no WebAudio objects at all. <code>Synth</code>, <code>Sfx</code>, <code>Music</code>, <code>Loops</code> and the debug <code>AnalyserNode</code> are created inside <code>unlock()</code>. Until then every public method is a cheap no-op guarded by <code>if (!this.synth) return</code>.</p>
+</div>
+
+<h3 id="audio-graph">The WebAudio routing graph</h3>
+
+<p>
+  <code>Synth</code>'s constructor builds a fixed graph once per context. It has three dry buses (SFX, ambience,
+  music), two reverb sends that feed one shared <code>ConvolverNode</code>, and a mastering chain of
+  <em>master gain &rarr; glue compressor &rarr; brick-wall limiter</em>. Everything transient (voices, scores, loops)
+  plugs into one of the bus inputs: <code>sfxIn</code>, <code>ambIn</code>, <code>musicIn</code>, <code>reverbIn</code> or
+  <code>musicReverbIn</code>.
+</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  subgraph SRC["Sources (transient)"]
+    direction TB
+    VX["Sfx Voice&lt;br/&gt;osc / noise / FM"]
+    LS["Loops on sfxIn&lt;br/&gt;whistle, engine, drill,&lt;br/&gt;dirt, sizzle, pull"]
+    LA["Loops on ambIn&lt;br/&gt;wind, space"]
+    MV["Score voices&lt;br/&gt;group music"]
+  end
+  subgraph VOICE["Per voice"]
+    direction TB
+    VG["filters and gains"] --&gt; VO["Voice.out gain"] --&gt; VP["StereoPanner&lt;br/&gt;panForX(x)"]
+  end
+  VX --&gt; VG
+  VP --&gt; SFXIN["sfxIn"]
+  VP -- "send gain" --&gt; RVIN["reverbIn"]
+  LS --&gt; SFXIN
+  LA --&gt; AMBIN["ambIn"]
+  subgraph SFXBUS["SFX bus"]
+    direction LR
+    SFXIN --&gt; SFXVOL["sfxVol&lt;br/&gt;v squared"]
+    AMBIN --&gt; SFXVOL
+    SFXVOL --&gt; SFXDUCK["sfxDuck&lt;br/&gt;1 or 0.32"] --&gt; SFXF["sfxFilter&lt;br/&gt;lowpass Q 0.5"]
+  end
+  MV --&gt; SOUT["Score.out&lt;br/&gt;fade in / out"]
+  MV -- "send def.reverb" --&gt; MRIN["musicReverbIn"]
+  subgraph MUSBUS["Music bus"]
+    direction LR
+    SOUT --&gt; MUSIN["musicIn"] --&gt; MUSVOL["musicVol&lt;br/&gt;v squared x 1.8"] --&gt; MUSDUCK["musicDuck&lt;br/&gt;1 or 0.5"]
+  end
+  subgraph REVERB["Reverb"]
+    direction LR
+    RVIN --&gt; RVVOL["rvVol"] --&gt; RVDUCK["rvDuck"] --&gt; CONV["ConvolverNode&lt;br/&gt;2.6 s impulse"]
+    MRIN --&gt; MVVOL["mvVol"] --&gt; MVDUCK["mvDuck"] --&gt; CONV
+    CONV --&gt; RET["return 0.9"]
+  end
+  subgraph MASTERING["Mastering"]
+    direction LR
+    MASTER["master&lt;br/&gt;v squared x 0.9"] --&gt; GLUE["glue comp&lt;br/&gt;-16 dB 3.5:1"] --&gt; LIM["limiter&lt;br/&gt;-2.5 dB 20:1"] --&gt; DEST(["ctx.destination"])
+  end
+  SFXF --&gt; MASTER
+  MUSDUCK --&gt; MASTER
+  RET --&gt; MASTER
+  LIM -.-&gt; AN["AnalyserNode&lt;br/&gt;fftSize 2048, debug peak"]
+</pre>
+<figcaption>The full signal graph. Notice three things. (1) Ambience (<code>ambIn</code>) joins the SFX chain <em>before</em> <code>sfxVol</code>, so wind follows the SFX slider, ducking and the slow-mo lowpass. (2) Each reverb send passes through its own <em>copies</em> of the bus volume and duck gains (<code>rvVol</code>/<code>rvDuck</code>, <code>mvVol</code>/<code>mvDuck</code>), so reverb tails dim with their dry bus. (3) The music bus bypasses <code>sfxFilter</code>: slow motion muffles the battlefield, not the score.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Node</th><th>Type</th><th>Parameters (from <code>Synth</code> constructor)</th></tr></thead>
+  <tbody>
+    <tr><td><code>master</code></td><td>GainNode</td><td>Starts at 0; <code>unlock()</code> fades it in with <code>setTargetAtTime(masterGain, t+0.02, 0.15)</code></td></tr>
+    <tr><td>glue</td><td>DynamicsCompressor</td><td>threshold -16 dB, knee 12, ratio 3.5, attack 4 ms, release 220 ms</td></tr>
+    <tr><td>limiter</td><td>DynamicsCompressor</td><td>threshold -2.5 dB, knee 0, ratio 20, attack 1 ms, release 80 ms. Exposed as <code>synth.output</code></td></tr>
+    <tr><td><code>sfxFilter</code></td><td>BiquadFilter lowpass</td><td>20 kHz at rest, Q 0.5; closes during slow motion</td></tr>
+    <tr><td><code>reverb</code></td><td>ConvolverNode</td><td><code>makeImpulse(ctx, 2.6, 2.4)</code>: stereo, 2.6 s, decay exponent 2.4, 7 early reflections in the first ~67 ms</td></tr>
+    <tr><td>return</td><td>GainNode</td><td>0.9, convolver to master</td></tr>
+    <tr><td>analyser</td><td>AnalyserNode</td><td>fftSize 2048, tapped after the limiter; only read by <code>debug()</code></td></tr>
+  </tbody>
+</table>
+
+<h4 id="audio-gain-staging">Gain staging and perceptual volume curves</h4>
+
+<p>Settings sliders are linear 0..1. <code>AudioEngine.applyVolumes()</code> squares them so the slider feels even to the ear, and glides each gain with <code>glide()</code> (cancel, then <code>setTargetAtTime</code>; time constant 80 ms by default, 20 ms at unlock).</p>
+
+<div class="formula">
+  master = v<sub>master</sub><sup>2</sup> &times; 0.9 &nbsp;&nbsp;|&nbsp;&nbsp;
+  sfxVol = rvVol = v<sub>sfx</sub><sup>2</sup> &nbsp;&nbsp;|&nbsp;&nbsp;
+  musicVol = mvVol = v<sub>music</sub><sup>2</sup> &times; 1.8
+</div>
+
+<div class="cards">
+  <div class="card"><h4 id="audio-defaults">Defaults</h4><p><code>vol = { master: 0.8, sfx: 0.9, music: 0.45 }</code>, mirroring <code>src/core/settings.ts</code>. The shell overwrites them on boot via <code>pushSettings()</code>.</p></div>
+  <div class="card"><h4 id="audio-mute">Mute</h4><p><code>?mute</code> in the URL makes <code>pushSettings()</code> pass master 0. Nothing else changes, so the whole graph still runs.</p></div>
+  <div class="card"><h4 id="audio-headroom">Headroom</h4><p>The 0.9 master trim plus the glue compressor keeps stacked explosions out of the limiter most of the time. <code>debug().peak</code> reports the post-limiter peak sample.</p></div>
+</div>
+
+<h4 id="audio-voice-subgraph">Anatomy of one <code>Voice</code></h4>
+
+<p>A <code>Voice</code> is a tiny disposable graph. The constructor creates <code>out</code>, an optional <code>StereoPannerNode</code> (only when <code>opts.x</code> is given), the connection to <code>opts.dest ?? synth.sfxIn</code> and an optional send gain to <code>opts.sendTo ?? synth.reverbIn</code>. Recipes then hang oscillators, noise sources, filters and gains off <code>out</code>. Every node is tracked; when the last source fires <code>onended</code>, <code>dispose()</code> disconnects the lot and removes the voice from the books.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph V["Voice (one recipe call)"]
+    direction LR
+    O1["OscillatorNode&lt;br/&gt;v.osc()"] --&gt; E1["GainNode env&lt;br/&gt;perc / ahr"]
+    N1["AudioBufferSource&lt;br/&gt;v.noise(kind)"] --&gt; F1["Biquad&lt;br/&gt;sweep cutoff"] --&gt; E2["GainNode env"]
+    L1["LFO osc"] --&gt; LG["depth gain"] -.-&gt; O1
+    E1 --&gt; OUT["out gain&lt;br/&gt;opts.gain"]
+    E2 --&gt; OUT
+    OUT --&gt; PAN["StereoPanner&lt;br/&gt;only if opts.x"]
+    PAN --&gt; SEND["send gain&lt;br/&gt;opts.send"]
+  end
+  PAN --&gt; DEST["opts.dest or sfxIn"]
+  SEND --&gt; RV["opts.sendTo or reverbIn"]
+</pre>
+<figcaption>Inside a voice. Every source is scheduled at absolute <code>AudioContext</code> times (<code>v.t = currentTime + 0.005 + delay</code>). The voice snapshots <code>synth.pitch</code> as <code>v.p</code> and <code>synth.stretch</code> as <code>v.s</code> at creation, which is how a recipe started in slow motion stays pitched down for its whole life.</figcaption>
+</figure>
+
+<div class="formula">panForX(x) = clamp( 2&middot;x / WORLD_W &minus; 1, &minus;1, 1 ) &times; 0.8 &nbsp;&nbsp;(nothing is ever hard-panned)</div>
+
+<h3 id="audio-unlock">Unlock and autoplay policy</h3>
+
+<p>
+  Browsers refuse to start audio without a user gesture. Instead of creating a suspended context and hoping,
+  the engine creates <em>nothing</em> until the shell calls <code>unlock()</code> from a gesture. <code>main.ts</code>
+  registers <code>unlockAudio</code> as a <strong>capture-phase</strong> listener for both <code>pointerdown</code> and
+  <code>keydown</code> on <code>window</code>, so it runs before any UI handler can stop propagation, and removes
+  both listeners after the first call.
+</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor P as Player
+  participant W as window (capture)
+  participant M as main.ts unlockAudio
+  participant A as AudioEngine
+  participant S as Synth
+  participant Mu as Music
+  P-&gt;&gt;W: first pointerdown or keydown
+  W-&gt;&gt;M: capture listener fires
+  M-&gt;&gt;A: unlock()
+  alt ctx already exists
+    A-&gt;&gt;A: ctx.resume() if state is not running
+  else first call
+    A-&gt;&gt;A: new AudioContext with latencyHint interactive
+    A-&gt;&gt;S: new Synth(ctx) builds buses and noise buffers
+    A-&gt;&gt;A: new Sfx, new Music, new Loops, AnalyserNode
+    A-&gt;&gt;S: applyVolumes(0.02) and applyDuck(0.02)
+    A-&gt;&gt;S: master gain 0 then setTargetAtTime(masterGain, +0.02, 0.15)
+    A-&gt;&gt;A: ctx.resume() if suspended
+    opt wantMusic is not off
+      A-&gt;&gt;Mu: set(wantMusic, wantBiome)
+    end
+    A-&gt;&gt;A: setInterval(tick, 250)
+  end
+  M-&gt;&gt;W: removeEventListener for pointerdown and keydown
+</pre>
+<figcaption>The unlock handshake. The key design choice is <em>remember, then replay</em>: <code>setMusic()</code> before unlock only records <code>wantMusic</code> and <code>wantBiome</code>, and <code>setVolumes()</code> only records <code>vol</code>. The first gesture replays both, so the menu music starts on the very click that unlocked audio.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; NoContext : new AudioEngine()
+  NoContext --&gt; NoContext : any call is a no-op, setMusic and setVolumes are remembered
+  NoContext --&gt; Running : unlock() from a gesture
+  NoContext --&gt; NoContext : unlock() with no AudioContext constructor or a throwing constructor
+  Running --&gt; Suspended : browser suspends the context
+  Suspended --&gt; Running : unlock() again calls ctx.resume()
+  Running --&gt; Closed : dispose()
+  Suspended --&gt; Closed : dispose()
+  Closed --&gt; [*]
+</pre>
+<figcaption>Engine lifecycle. <code>unlock()</code> is idempotent, and the <code>webkitAudioContext</code> fallback covers older Safari. <code>dispose()</code> clears the housekeeping interval and pending chimes, stops music and loops, and closes the context. It is used by tests and sandboxes; the shell never calls it.</figcaption>
+</figure>
+
+<div class="callout tip">
+  <p><strong>Debugging unlock.</strong> In the browser console, <code>__cc.audio.debug()</code> returns <code>{ state, voices, groups, loops, music, peak }</code>. <code>state: 'none'</code> means no gesture has reached the window yet.</p>
+</div>
+
+<h3 id="audio-synthesis">Synthesis approach</h3>
+
+<p>Every sound combines three kinds of ingredient: <strong>sources</strong> (oscillators and looping noise buffers), <strong>shapers</strong> (biquad filters with swept cutoffs and gain envelopes), and <strong>randomization</strong> (<code>vary(x, amount)</code>, random buffer offsets, a few ms of start jitter), so no two explosions sound the same.</p>
+
+<h4 id="audio-noise-buffers">Noise buffers (generated once per context)</h4>
+
+<table class="data">
+  <thead><tr><th>Kind</th><th>Length</th><th>Algorithm (<code>makeNoise</code>)</th><th>Used for</th></tr></thead>
+  <tbody>
+    <tr><td><code>white</code></td><td>2 s</td><td>Uniform <code>Math.random()*2-1</code></td><td>Clicks, hats, hiss, zaps</td></tr>
+    <tr><td><code>pink</code></td><td>3 s</td><td>Paul Kellet's refined 7-pole pink filter</td><td>Explosion bodies, whooshes, wind</td></tr>
+    <tr><td><code>brown</code></td><td>3 s</td><td>Leaky integrator <code>(last + 0.02 w) / 1.02</code>, &times;3.5</td><td>Rumbles, heavy bodies, space sub</td></tr>
+    <tr><td><code>crackle</code></td><td>2.5 s</td><td>Poisson impulses at 140/s, 6&ndash;36 sample noisy ticks</td><td>Fire, fireworks, electric crackle</td></tr>
+    <tr><td><code>rubble</code></td><td>2.5 s</td><td>Poisson impulses at 55/s, 120&ndash;620 sample soft sine lumps</td><td>Debris, dirt, tread clatter</td></tr>
+  </tbody>
+</table>
+
+<p><code>Voice.noise()</code> plays a buffer with <code>loop = true</code> from a random offset in <code>[0, duration - 0.1)</code>, so two bursts from the same buffer rarely line up.</p>
+
+<h4 id="audio-envelopes">Envelope helpers</h4>
+
+<figure>
+<svg viewBox="0 0 720 220" role="img" aria-labelledby="env-svg-title" style="width:100%;max-width:720px">
+  <title id="env-svg-title">Envelope shapes: perc and ahr, plus sweep</title>
+  <rect x="0" y="0" width="720" height="220" fill="none"/>
+  <g font-family="var(--font-ui, sans-serif)" font-size="12" fill="currentColor">
+    <text x="20" y="20" font-weight="700">perc(p, t, peak, attack, decay)</text>
+    <line x1="20" y1="180" x2="330" y2="180" stroke="currentColor" opacity="0.35"/>
+    <line x1="20" y1="40" x2="20" y2="180" stroke="currentColor" opacity="0.35"/>
+    <path d="M20 180 L40 50 C 70 140, 120 172, 300 179 L 304 180" fill="none" stroke="#ffc457" stroke-width="2.5"/>
+    <text x="22" y="200">t</text><text x="36" y="200">+attack</text><text x="250" y="200">+attack+decay</text>
+    <text x="46" y="48">peak (linear ramp)</text>
+    <text x="120" y="120" opacity="0.8">exponential to 0.0001</text>
+
+    <text x="380" y="20" font-weight="700">ahr(p, t, peak, attack, hold, release)</text>
+    <line x1="380" y1="180" x2="700" y2="180" stroke="currentColor" opacity="0.35"/>
+    <line x1="380" y1="40" x2="380" y2="180" stroke="currentColor" opacity="0.35"/>
+    <path d="M380 180 L430 50 L560 50 C 590 140, 620 172, 690 179 L 694 180" fill="none" stroke="#3fc1ff" stroke-width="2.5"/>
+    <text x="382" y="200">t</text><text x="420" y="200">attack</text><text x="490" y="200">hold</text><text x="610" y="200">release</text>
+  </g>
+</svg>
+<figcaption>Both helpers write a full automation curve up front and return the time at which the param is silent (+10 ms), which recipes use as the source's stop time. A trailing <code>setValueAtTime(0, ...)</code> kills the exponential tail exactly. <code>sweep()</code> is an exponential ramp clamped above <code>EPS = 0.0001</code>; <code>glide()</code> is the cancel-then-<code>setTargetAtTime</code> helper for always-on params.</figcaption>
+</figure>
+
+<h4 id="audio-building-blocks">Building blocks in <code>sfx.ts</code></h4>
+
+<table class="data">
+  <thead><tr><th>Helper</th><th>Graph</th><th>Character</th></tr></thead>
+  <tbody>
+    <tr><td><code>tone(v, type, f, t, gain, a, d, lp?)</code></td><td>osc &rarr; [lowpass] &rarr; perc gain</td><td>Blips, ticks, UI tones</td></tr>
+    <tr><td><code>bell(v, f, t, gain, decay, ratio=1.4, index=1.6)</code></td><td>sine modulator &rarr; carrier frequency (FM) &rarr; perc gain; modulation index decays to 2%</td><td>Glassy chimes, score ladder, stingers</td></tr>
+    <tr><td><code>noiseBurst(v, kind, t, gain, a, d, type, fFrom, fTo, q, rate)</code></td><td>noise &rarr; biquad with exponential cutoff sweep &rarr; perc gain</td><td>The workhorse: bodies, whooshes, clicks</td></tr>
+    <tr><td><code>drop(v, t, gain, from, to, dur)</code></td><td>sine with exponential pitch drop &rarr; perc gain</td><td>Kicks, thuds, sub-bass</td></tr>
+    <tr><td><code>metal(v, f, t, gain, decay)</code></td><td>inharmonic partials <code>METAL = [1, 2.76, 5.4, 8.93]</code></td><td>Clanks, ricochet, shield hits</td></tr>
+    <tr><td><code>SCORE_LADDER</code></td><td><code>[0, 2, 4, 7, 9, 12, 14, 16, 19]</code> semitones (major pentatonic)</td><td>Score chimes climb it by points and combo</td></tr>
+  </tbody>
+</table>
+
+<h4 id="audio-explosion-recipe">Recipe walkthrough: <code>Sfx.explosion</code></h4>
+
+<p>Explosions are <em>data-driven</em>: <code>BOOMS</code> holds one <code>BoomSpec</code> per <code>ExplosionKind</code>, and one function renders any of them as five stacked layers plus a per-kind extra.</p>
+
+<pre><code class="language-ts">explosion(kind: ExplosionKind, x: number, radius: number, primary: boolean): void {
+  if (kind === 'none') return;
+  const spec = BOOMS[kind];
+  const size = clamp(radius / 42, 0.4, 2.4);
+  const small = !primary || kind === 'small';
+  const lvl = (primary ? 1.45 : 0.75) * this.stackGain() * clamp(0.6 + size * 0.4, 0.6, 1.4)
+            * (kind === 'firework' ? 1.4 : 1);
+  const v = this.s.voice({ group: small ? 'small' : 'boom', x, gain: lvl * vary(0.85, 0.08), send: spec.send });
+  const t = v.t + Math.random() * 0.01;
+  const st = Math.sqrt(size) * v.s;                 // time scaling (and slow-mo stretch)
+  const pf = Math.pow(size, -0.3) * vary(1, 0.07);  // pitch scaling: bigger = deeper
+  const lf = Math.pow(size, -0.4) * vary(1, 0.1);   // filter scaling
+
+  if (spec.click &gt; 0) noiseBurst(v, 'white', t, spec.click, 0.0008, 0.03, 'highpass', 1800, 900);
+  const bf = noiseBurst(v, spec.noise, t, spec.body, 0.004, spec.bodyDur * st, 'lowpass',
+                        spec.lpFrom * lf, spec.lpTo * lf, 1.0);
+  bf.Q.value = 1.4; // slight resonance gives the sweep its "whump"
+  drop(v, t, spec.sub, spec.subFrom * pf, spec.subTo * pf, spec.subDur * st, 0.004);
+  if (spec.crackle &gt; 0) noiseBurst(v, 'crackle', t + 0.06 * st, /* ... */);
+  if (spec.rumble &gt; 0)  noiseBurst(v, 'brown', t + 0.03, /* ... */);
+  switch (kind) { /* heavy: second stage, electric: 4 zap layers, void: implosion, ... */ }
+}</code></pre>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  IN["explosion event&lt;br/&gt;kind, x, radius, primary"] --&gt; SZ["size = clamp(radius / 42, 0.4, 2.4)"]
+  SZ --&gt; LV["lvl = base x stackGain x sizeGain"]
+  LV --&gt; GRP{"primary and not small kind?"}
+  GRP -- yes --&gt; GB["voice group boom (cap 7)"]
+  GRP -- no --&gt; GS["voice group small (cap 8)"]
+  GB --&gt; LAYERS
+  GS --&gt; LAYERS
+  subgraph LAYERS["Layers sharing one Voice"]
+    direction LR
+    C1["1 click&lt;br/&gt;white HP 30 ms"]
+    C2["2 body&lt;br/&gt;spec.noise LP sweep, Q 1.4"]
+    C3["3 sub drop&lt;br/&gt;sine subFrom to subTo"]
+    C4["4 crackle tail&lt;br/&gt;crackle HP"]
+    C5["5 rumble tail&lt;br/&gt;brown LP 420 to 70 Hz"]
+  end
+  LAYERS --&gt; EX{"kind extra"}
+  EX -- heavy --&gt; H1["delayed deeper drop + rubble"]
+  EX -- electric --&gt; H2["4 sawtooth zap layers"]
+  EX -- void --&gt; H3["inward pink suck + 18 Hz implosion"]
+  EX -- beam --&gt; H4["white bandpass sizzle"]
+  EX -- firework --&gt; H5["6 random cracks + bell"]
+  EX -- dirt --&gt; H6["rubble lowpass"]
+  EX -- "standard, small, fire" --&gt; H7["generic rubble debris"]
+</pre>
+<figcaption>Explosion synthesis pipeline. Every layer lives inside a <em>single</em> voice, so the voice cap counts a whole blast as one. Time constants scale with <code>sqrt(size)</code>, pitches with <code>size^-0.3</code>: a big crater is longer and deeper, not just louder.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Kind</th><th>Body noise</th><th>Body LP sweep (Hz)</th><th>Sub drop (Hz)</th><th>Crackle</th><th>Rumble</th><th>Reverb send</th></tr></thead>
+  <tbody>
+    <tr><td><code>standard</code></td><td>pink 0.55 s</td><td>5200 &rarr; 260</td><td>120 &rarr; 38</td><td>0.25</td><td>0.35 / 0.9 s</td><td>0.28</td></tr>
+    <tr><td><code>heavy</code></td><td>brown 0.9 s</td><td>4200 &rarr; 140</td><td>95 &rarr; 26</td><td>0.30</td><td>0.7 / 2.2 s</td><td>0.36</td></tr>
+    <tr><td><code>small</code></td><td>pink 0.28 s</td><td>6500 &rarr; 500</td><td>170 &rarr; 60</td><td>0.12</td><td>none</td><td>0.20</td></tr>
+    <tr><td><code>electric</code></td><td>white 0.35 s</td><td>9000 &rarr; 900</td><td>140 &rarr; 50</td><td>0.35</td><td>none</td><td>0.35</td></tr>
+    <tr><td><code>fire</code></td><td>pink 0.7 s</td><td>3800 &rarr; 300</td><td>110 &rarr; 40</td><td>0.45</td><td>0.3 / 0.9 s</td><td>0.30</td></tr>
+    <tr><td><code>void</code></td><td>brown 0.8 s</td><td>2400 &rarr; 90</td><td>70 &rarr; 22</td><td>none</td><td>0.6 / 1.6 s</td><td>0.50</td></tr>
+    <tr><td><code>beam</code></td><td>white 0.6 s</td><td>7000 &rarr; 600</td><td>90 &rarr; 35</td><td>0.30</td><td>0.4 / 1.2 s</td><td>0.40</td></tr>
+    <tr><td><code>dirt</code></td><td>brown 0.5 s</td><td>1600 &rarr; 180</td><td>90 &rarr; 35</td><td>none</td><td>0.5 / 1.0 s</td><td>0.18</td></tr>
+    <tr><td><code>firework</code></td><td>pink 0.4 s</td><td>8000 &rarr; 700</td><td>150 &rarr; 60</td><td>0.50</td><td>none</td><td>0.45</td></tr>
+  </tbody>
+</table>
+
+<div class="formula">
+  stackGain = 1 / &radic;(1 + 0.7&middot;n), &nbsp; n = blasts that started in the last 180 ms (16-slot ring buffer <code>boomTimes</code>)
+</div>
+
+<h4 id="audio-fire-recipes">Firing: profile plus weapon character</h4>
+
+<p><code>Sfx.fire(profile, weapon, x, power)</code> allocates one <code>boom</code>-group voice, runs <code>FIRE[WEAPONS[id].sound]</code>, then layers <code>FIRE_EXTRA[weapon]</code> if present. Loudness scales with power: <code>k = 0.55 + 0.45 &times; clamp(power / 100, 0, 1)</code>. Instant weapons (<code>def.instant</code>) are skipped here and voiced by their <code>utility</code>/<code>shieldUp</code> events.</p>
+
+<table class="data">
+  <thead><tr><th><code>SoundProfile</code></th><th>Layers</th></tr></thead>
+  <tbody>
+    <tr><td><code>thump</code></td><td>sine drop 150 &rarr; 48 Hz, brown lowpass burst, rubble bandpass</td></tr>
+    <tr><td><code>boom</code></td><td>white HP click, pink LP body 4200 &rarr; 240, drop 165 &rarr; 46, delayed brown tail</td></tr>
+    <tr><td><code>heavy</code></td><td>click, brown body, drop 120 &rarr; 30, <code>metal</code> clank at ~96 Hz, pink tail</td></tr>
+    <tr><td><code>pop</code></td><td>drop from ~620 Hz, pink bandpass, brown tail</td></tr>
+    <tr><td><code>zap</code></td><td>sawtooth 1900 &rarr; 140 Hz through a swept bandpass, square LFO, drop, crackle</td></tr>
+    <tr><td><code>whoosh</code></td><td>pink bandpass rising 600 &rarr; 3600, low drop, soft 220 Hz sine</td></tr>
+    <tr><td><code>chime</code></td><td>drop, pink tick, two FM bells (~1318 and ~1976 Hz)</td></tr>
+    <tr><td><code>drill</code></td><td><code>boom</code> at 75%, then a rising sawtooth 70 &rarr; 260 Hz</td></tr>
+  </tbody>
+</table>
+
+<p><code>FIRE_EXTRA</code> adds character for 12 weapons: <code>seeker</code>, <code>magma</code>, <code>trident</code>, <code>starfall</code>, <code>fireworks</code>, <code>tesla</code>, <code>singularity</code>, <code>blink</code>, <code>skipper</code>, <code>ricochet</code>, <code>earthmaker</code>, <code>thunderhead</code>. A new weapon gets a sensible sound just by choosing a <code>sound</code> profile in <code>src/core/weapons.ts</code>; an extra layer is optional.</p>
+
+<h3 id="audio-events">Event-to-sound mapping</h3>
+
+<p>
+  <code>main.ts</code>'s <code>onEvent</code> forwards every <code>GameEvent</code>, synchronously and in a fixed order:
+  renderer, then <code>audio.handleEvent</code>, then HUD, then menus. <code>AudioEngine.handleEvent</code> is a single
+  <code>switch (e.type)</code> whose <code>default</code> branch assigns the event to <code>never</code>. Adding a
+  <code>GameEvent</code> variant without handling it (or listing it as a no-op) is therefore a <strong>compile error</strong>.
+</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  G["Game.events.emit(e)"] --&gt; OE["main.ts onEvent(e)"]
+  OE --&gt; R["renderer.handleEvent"]
+  OE --&gt; AE["audio.handleEvent"]
+  OE --&gt; H["hud.handleEvent"]
+  OE --&gt; MN["menus.handleEvent"]
+  AE --&gt; SW{"switch e.type"}
+  SW -- "one-shot" --&gt; GT{"rate gate passes?"}
+  GT -- yes --&gt; SFX["Sfx recipe&lt;br/&gt;allocates Voice"]
+  GT -- no --&gt; DROP["dropped"]
+  SW -- "drill, dirtFall" --&gt; LP["Loops state&lt;br/&gt;drillFlag, addDirt"]
+  SW -- "singularity, beam" --&gt; HV["held Voice&lt;br/&gt;voidVoice, beamVoice"]
+  SW -- damage --&gt; CH["queueChing&lt;br/&gt;85 ms gather"]
+  SW -- matchOver --&gt; ST["stinger + end music"]
+  SW -- "matchStart, turnEnd" --&gt; NO["no sound"]
+</pre>
+<figcaption>Event dispatch into audio. Most events become one <code>Sfx</code> call. Three special paths exist: <em>state</em> handed to <code>Loops</code>, <em>held voices</em> kept as fields and released later, and <em>deferred</em> score chimes gathered on a timer.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Event</th><th>Audio action</th><th>Voice group</th><th>Rate gate (key, interval)</th></tr></thead>
+  <tbody>
+    <tr><td><code>roundStart</code></td><td><code>releaseHeld()</code>, <code>loops.reset()</code>, clear chimes and <code>endMusic</code>; then <code>sfx.roundStart()</code> riser unless attract</td><td>sfx</td><td>&ndash;</td></tr>
+    <tr><td><code>tankLanded</code></td><td><code>landed(x, fallDistance, intro)</code>: heavier clank for intro drops</td><td>sfx</td><td>&ndash;</td></tr>
+    <tr><td><code>turnStart</code></td><td>Resets CPU-aim tracking; <code>turnChime(player, cpu)</code>: Azure rises, Blaze falls</td><td>chime</td><td>&ndash;</td></tr>
+    <tr><td><code>turnSkip</code></td><td><code>turnSkip(x)</code></td><td>chime</td><td>&ndash;</td></tr>
+    <tr><td><code>weaponSelect</code></td><td><code>weaponSelect()</code></td><td>ui</td><td><code>weapon</code>, 60 ms</td></tr>
+    <tr><td><code>drive</code></td><td><code>drive(x, moving)</code> start or stop clunk (the engine itself is a loop)</td><td>sfx</td><td>&ndash;</td></tr>
+    <tr><td><code>fire</code></td><td><code>fire(def.sound, weapon, x, power)</code>, skipped when <code>def.instant</code></td><td>boom</td><td>&ndash;</td></tr>
+    <tr><td><code>lastShot</code></td><td><code>lastShot()</code> riser with heartbeat</td><td>chime</td><td>&ndash;</td></tr>
+    <tr><td><code>explosion</code></td><td><code>explosion(kind, x, radius, primary)</code></td><td>boom or small</td><td>stackGain only</td></tr>
+    <tr><td><code>split</code> / <code>quake</code></td><td><code>split(x, count)</code> / <code>quake(x, step)</code></td><td>small</td><td>&ndash;</td></tr>
+    <tr><td><code>bounce</code></td><td><code>bounce(weapon, x, speed)</code></td><td>metal</td><td>&ndash;</td></tr>
+    <tr><td><code>lockOn</code></td><td><code>lockOn(x)</code> seeker ping</td><td>chime</td><td>&ndash;</td></tr>
+    <tr><td><code>bodyImpact</code></td><td><code>bodyImpact(kind, x)</code>: black hole whoosh, gas giant whump, planet or moon boom</td><td>boom</td><td><code>body</code>, 70 ms</td></tr>
+    <tr><td><code>slingshot</code></td><td><code>slingshot(x, speed)</code> doppler whoosh</td><td>sling (cap 1)</td><td><code>sling</code>, 300 ms</td></tr>
+    <tr><td><code>mound</code></td><td><code>mound(x, radius)</code></td><td>boom</td><td>&ndash;</td></tr>
+    <tr><td><code>damage</code></td><td><code>shieldHit</code> if <code>absorbed &gt; 0</code>; if <code>amount &gt; 0</code>: <code>damage(x, amount, weapon === 'fall')</code>, then <code>queueChing(scorer, amount, by !== scorer, x)</code></td><td>metal, then score</td><td><code>dmg0</code>/<code>dmg1</code>, 110 ms (clank only)</td></tr>
+    <tr><td><code>shieldUp</code> / <code>shieldBreak</code></td><td>Shimmer / shatter</td><td>chime / metal</td><td>&ndash;</td></tr>
+    <tr><td><code>lightning</code></td><td><code>lightning(x2, strike)</code></td><td>zap</td><td><code>arc</code>, 60 ms, bypassed when it hits a tank</td></tr>
+    <tr><td><code>singularity</code></td><td><code>open</code>: held <code>voidHum</code>; any other phase releases it</td><td>held</td><td>&ndash;</td></tr>
+    <tr><td><code>beam</code></td><td><code>mark</code>: <code>beamMark</code> charge; <code>fire</code>: held <code>beamRoar</code>; otherwise release (0.6 s fade)</td><td>held</td><td>&ndash;</td></tr>
+    <tr><td><code>lava</code></td><td><code>spawn</code>: <code>lavaSpawn</code>; cool: <code>lavaCool</code></td><td>grain</td><td><code>lavaS</code> 45 ms / <code>lavaC</code> 90 ms</td></tr>
+    <tr><td><code>teleport</code></td><td>Two voices: departure at <code>fromX</code>, arrival at <code>toX</code> delayed 120 ms</td><td>chime</td><td>&ndash;</td></tr>
+    <tr><td><code>crate</code></td><td><code>spawn</code> / <code>land</code> / collect recipes</td><td>sfx / sfx / chime</td><td>&ndash;</td></tr>
+    <tr><td><code>utility</code>, <code>fizzle</code>, <code>outOfBounds</code></td><td>Recipe of the same name</td><td>sfx</td><td>&ndash;</td></tr>
+    <tr><td><code>drill</code></td><td><code>loops.drillFlag = phase === 'start'</code>, <code>loops.drillX = x</code></td><td>loop</td><td>&ndash;</td></tr>
+    <tr><td><code>dirtFall</code></td><td><code>loops.addDirt(x0, x1, amount)</code></td><td>loop</td><td>&ndash;</td></tr>
+    <tr><td><code>matchOver</code></td><td>Flush both chimes, <code>releaseHeld()</code>, <code>stinger(outcome)</code>, then <code>music.set(END_MUSIC[o], biome, true, 2.1)</code></td><td>held</td><td>&ndash;</td></tr>
+    <tr><td><code>matchStart</code>, <code>turnEnd</code></td><td>No sound</td><td>&ndash;</td><td>&ndash;</td></tr>
+  </tbody>
+</table>
+
+<div class="callout tip">
+  <p><strong>Watch it live.</strong> The <a href="#dm-events-lab">event-stream lab</a> in the Data model section plays a real headless game. Read each event it prints against this table to hear, in your head, what the engine plays.</p>
+</div>
+
+<div class="callout warn">
+  <p><strong>In flux.</strong> Comet, skill-shot bonuses and the Gravity Well asteroid features are being added in parallel. Any new <code>GameEvent</code> type they introduce must get a <code>case</code> here (or the build breaks on the <code>never</code> check). Check <code>src/audio/audio.ts</code> for the current list.</p>
+</div>
+
+<h4 id="audio-score-chime">Score chimes: gather, flush, combo ladder</h4>
+
+<p>Lava ticks and Tesla arcs can emit a dozen <code>damage</code> events in a fraction of a second. Instead of a machine-gun of chimes, damage is <strong>gathered per scorer</strong> for <code>CHING_GATHER_MS = 85</code> ms and played as one chime sized by the total points. Chimes within <code>CHING_COMBO_S = 1.2</code> s of the previous one climb <code>SCORE_LADDER</code>. A <em>gift</em> (a self-hit or unattributed fall that feeds the rival) plays a lower "bonk" and never climbs the ladder.</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant G as Game
+  participant A as AudioEngine
+  participant T as setTimeout 85 ms
+  participant S as Sfx
+  G-&gt;&gt;A: damage(scorer 0, amount 12)
+  A-&gt;&gt;S: damage clank (gate dmg, 110 ms)
+  A-&gt;&gt;T: queueChing creates pending, starts timer
+  G-&gt;&gt;A: damage(scorer 0, amount 8)
+  Note over A: same gift flag, points += 8, no new timer
+  G-&gt;&gt;A: damage(scorer 0, amount 5)
+  Note over A: points = 25
+  T--&gt;&gt;A: flushChing(0)
+  A-&gt;&gt;A: combo = previous chime under 1.2 s ago ? combo + 1 : 0
+  A-&gt;&gt;S: scoreChing(x, 25, gift false, combo)
+  Note over S: group score, pitch climbs SCORE_LADDER
+</pre>
+<figcaption>Rapid damage folds into one chime. If a damage instance arrives with a <em>different</em> gift flag, the pending chime is flushed immediately and a new one starts. <code>matchOver</code> flushes both scorers so the last points always land before the stinger.</figcaption>
+</figure>
+
+<h4 id="audio-cpu-aim">CPU aim ticks</h4>
+
+<p><code>cpuAim()</code> runs every <code>update()</code>. While <code>state.cpuThinking</code> and <code>phase === 'aiming'</code>, it accumulates the absolute change of the active tank's angle and power. Every 3 degrees of angle or 4 points of power (with a 50 ms cooldown) it plays a faint <code>aimTick</code> in the <code>tick</code> group (cap 4), so the CPU audibly "thinks" while its barrel sweeps.</p>
+
+<h3 id="audio-loops">Continuous sounds (<code>Loops</code>)</h3>
+
+<p>
+  One-shots answer events, but some sounds describe an ongoing <em>state</em>: a shell in the air, a tank driving,
+  the wind. <code>Loops.update(dt, state, pitch)</code> runs once per rendered frame from <code>AudioEngine.update</code>
+  and maps state to the level and parameters of nine <code>Loop</code> instances. Each <code>Loop</code> owns a private
+  graph (<code>out</code> gain, <code>StereoPanner</code>, and whatever its builder creates) that is <strong>built lazily</strong>
+  when it becomes audible and <strong>torn down</strong> after 1.5 s of silence, so idle loops cost no nodes.
+</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Idle
+  Idle --&gt; Live : level(target &gt; 0.001) calls build()
+  Live --&gt; Live : target &gt; 0.001, gain and a, b, c Smooth targets
+  Live --&gt; Fading : target &lt;= 0.001
+  Fading --&gt; Live : target rises again, silentFor = 0
+  Fading --&gt; Fading : silentFor += dt
+  Fading --&gt; Idle : silentFor &gt; 1.5 s, teardown()
+  Live --&gt; Idle : kill() on roundStart or reset
+  Fading --&gt; Idle : kill()
+</pre>
+<figcaption>Lifecycle of one <code>Loop</code>. <code>level()</code> returns <code>true</code> only while the graph is live, and callers update modulation (<code>a</code>, <code>b</code>, <code>c</code>, pan) only then. Teardown stops every source and disconnects every node.</figcaption>
+</figure>
+
+<div class="callout tip">
+  <p><strong>No AudioParam spam.</strong> Each modulation target is a <code>Smooth</code>, which writes to its <code>AudioParam</code> (cancel, then <code>setTargetAtTime</code>) only when the value moves by more than a relative epsilon: 2% for gain and pan, 0.4% for <code>a</code>/<code>b</code>, 1% for <code>c</code>. A steady wind therefore schedules nothing frame after frame.</p>
+</div>
+
+<table class="data">
+  <thead><tr><th>Loop</th><th>Bus</th><th>Graph (builder)</th><th>Driver in <code>update()</code></th></tr></thead>
+  <tbody>
+    <tr><td><code>whistles[0..1]</code></td><td>sfxIn</td><td>sine + 2&times; sine partial, 5.5 Hz vibrato on detune, breathy white noise through a tracking bandpass</td><td>The two fastest projectiles, assigned by id and kept "sticky" so a channel does not jump between shells. Classic: by downward speed <code>vy &ge; 160</code>, <code>f = clamp(2500 &minus; 1.45&middot;vy, 780, 2500)</code>. Gravity Well: by total speed &ge; 240, <code>f = clamp(560 + 1.3&middot;speed, 560, 2700) &times; (1 + 0.16&middot;pull)</code>. Drill-mode shells are skipped; fragments are quieter.</td></tr>
+    <tr><td><code>engine</code></td><td>sfxIn</td><td>sawtooth 42 Hz + square 63 Hz through a 320 Hz lowpass, rubble clatter gated by an 11 Hz square LFO, 7 Hz wobble</td><td>Any alive tank with <code>moveDir !== 0</code>; level 0.32, panned to that tank</td></tr>
+    <tr><td><code>drill</code></td><td>sfxIn</td><td>bandpassed sawtooth ~92 Hz, white grind gated at 23 Hz, rubble</td><td>A projectile in <code>mode === 'drill'</code>, or the <code>drill</code> event flag while any projectile exists</td></tr>
+    <tr><td><code>wind</code></td><td><strong>ambIn</strong></td><td>pink through a bandpass + a narrow white "hiss" band</td><td><code>w = |wind| / MAX_WIND</code>; level <code>w^1.15 &times; 0.2 &times; gust</code>, gust = slow product of two sines (0.56..1.0); panned &plusmn;0.25 toward the wind</td></tr>
+    <tr><td><code>dirt</code></td><td>sfxIn</td><td>brown lowpass + rubble bandpass</td><td><code>dirtEnergy</code>: each <code>dirtFall</code> adds <code>clamp(amount / 900, 0.05, 0.6)</code>, capped at 1.2, decays 1.6 per second</td></tr>
+    <tr><td><code>sizzle</code></td><td>sfxIn</td><td>highpassed white + crackle</td><td>Count of <code>lava</code> hazards (<code>min(1, n / 10)</code>), random flicker, panned to their mean x</td></tr>
+    <tr><td><code>space</code></td><td><strong>ambIn</strong></td><td>brown sub below 130 Hz, faint 6.2 kHz hiss swept by a 0.05 Hz LFO, two beating sines at 41.2 Hz and a fifth above</td><td>Present at level 0.11 whenever <code>state.bodies</code> is non-empty</td></tr>
+    <tr><td><code>pull</code></td><td>sfxIn</td><td>triangle 62 Hz + sine an octave up through a resonant lowpass, tremolo LFO, pink band</td><td>Strongest perceptual pull <code>sqrt(clamp((|bodyAccel| &minus; 140) / 2300, 0, 1))</code> on any shell; tremolo speeds from 2 to 13 Hz</td></tr>
+  </tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  F["main.ts tick, draw frame"] --&gt; U["audio.update(dt, state, timeScale)"]
+  U --&gt; SM["slow-mo smoothing&lt;br/&gt;synth.pitch and stretch"]
+  SM --&gt; LPF{"lowpass target moved more than 1 Hz?"}
+  LPF -- yes --&gt; GL["glide sfxFilter.frequency"]
+  LPF -- no --&gt; LU
+  GL --&gt; LU["loops.update(max(dt, 1/120), state, pitch)"]
+  LU --&gt; CA["cpuAim(dt, state)"]
+  CA --&gt; HZ{"held voice but its hazard is gone?"}
+  HZ -- yes --&gt; RL["release beamVoice or voidVoice"]
+  HZ -- no --&gt; DONE(["return"])
+  RL --&gt; DONE
+  T["setInterval 250 ms: tick()"] --&gt; SW["synth.sweep()"]
+  SW --&gt; ST{"no update() for more than 0.3 s?"}
+  ST -- yes --&gt; FO["loops.update(0.25, null, 1)&lt;br/&gt;reset pitch and lowpass"]
+  ST -- no --&gt; IDLE(["wait"])
+</pre>
+<figcaption>Two clocks drive continuous audio. The frame loop (top) runs only while frames are drawn. The 250 ms housekeeping interval (bottom) keeps running when the frame loop stops, for example in a hidden tab, so loops still fade out and pitch returns to normal instead of hanging.</figcaption>
+</figure>
+
+<h3 id="audio-music">Music: the lookahead scheduler</h3>
+
+<p>
+  Music is generative and fully scheduled on the <code>AudioContext</code> clock. It never runs per frame.
+  <code>Music</code> holds one current <code>Score</code> plus a <code>setTimeout</code> loop. Each tick schedules every
+  eighth-note step whose start time falls before <code>now + lookahead</code>, which is the classic "two clocks"
+  pattern: a jittery JS timer feeding a sample-accurate audio clock.
+</p>
+
+<div class="kpis">
+  <div class="kpi"><b>90 ms</b><span>timer period (visible tab)</span></div>
+  <div class="kpi"><b>0.3 s</b><span>lookahead (visible tab)</span></div>
+  <div class="kpi"><b>450 ms</b><span>timer period (hidden tab)</span></div>
+  <div class="kpi"><b>1.6 s</b><span>lookahead (hidden tab)</span></div>
+</div>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant Sh as Shell (main.ts)
+  participant A as AudioEngine
+  participant M as Music
+  participant Old as Score (old)
+  participant New as Score (new)
+  participant AC as AudioContext clock
+  Sh-&gt;&gt;A: setMusic('battle', biome)
+  A-&gt;&gt;M: set('battle', biome)
+  M-&gt;&gt;M: key = battle:biome, return if unchanged
+  M-&gt;&gt;Old: fadeOut(now, 2.2 s, or 0.8 s for end moods)
+  Old-&gt;&gt;Old: stopped = true, setTimeout dispose after fade + 3 s
+  M-&gt;&gt;New: new Score(def, now + 0.05 + delay, skipIntro)
+  New-&gt;&gt;AC: out gain 0 then linear ramp to 1 over 2.5 s (0.15 s with an intro)
+  loop every 90 ms (450 ms when document.hidden)
+    M-&gt;&gt;M: tick()
+    M-&gt;&gt;New: schedule(now, now + 0.3) (1.6 s when hidden)
+    alt next is more than 0.25 s in the past
+      New-&gt;&gt;New: skip ahead, next = now + 0.05
+    end
+    loop while next is before until
+      New-&gt;&gt;AC: playStep(step, next) starts voices at exact times
+      New-&gt;&gt;New: step++, next += stepDur
+    end
+  end
+</pre>
+<figcaption>Lookahead scheduling and crossfades. Two details matter. A stalled context does not "catch up" with a burst of notes, because a backlog larger than 0.25 s is skipped. In a hidden tab browsers throttle timers to roughly 1 Hz, so the window grows to 1.6 s to avoid gaps.</figcaption>
+</figure>
+
+<div class="formula">
+  stepDur = 60 / bpm / 2 &nbsp;(one eighth note) &nbsp;&nbsp;|&nbsp;&nbsp; chord length = chordSteps &times; stepDur &nbsp;&nbsp;|&nbsp;&nbsp; arp echo delay = 3 &times; stepDur
+</div>
+
+<h4 id="audio-score-graph">Inside a <code>Score</code></h4>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph STEP["playStep(step, t)"]
+    direction TB
+    PAD["pad chord&lt;br/&gt;every chordSteps"]
+    COS["cosmos layer&lt;br/&gt;space moods only"]
+    BASS["bass root + pulse"]
+    DR["kick and hats&lt;br/&gt;if drums &gt; 0"]
+    ARP["generative arpeggio"]
+    TW["starlight twinkles&lt;br/&gt;space moods"]
+    MEL["bell melody phrase"]
+  end
+  PAD --&gt; OUT["Score.out"]
+  COS --&gt; OUT
+  BASS --&gt; OUT
+  DR --&gt; OUT
+  ARP --&gt; AB["arpBus"]
+  TW --&gt; AB
+  MEL --&gt; AB
+  AB --&gt; OUT
+  AB --&gt; SND["send 0.3"] --&gt; DL["DelayNode&lt;br/&gt;3 x stepDur"] --&gt; FBF["lowpass 2200 Hz"]
+  FBF --&gt; FB["feedback 0.32"] --&gt; DL
+  FBF --&gt; OUT
+  OUT --&gt; MI["synth.musicIn"]
+  PAD -. "reverb send def.reverb" .-&gt; MRI["musicReverbIn"]
+</pre>
+<figcaption>Per-score graph. Arpeggio, twinkles and melody go through a tempo-synced feedback echo whose repeats darken through a 2.2 kHz lowpass. All score voices are allocated in the <code>music</code> voice group (cap 64) with a reverb send of <code>def.reverb</code> into <code>musicReverbIn</code>. The source comment calls the echo "dotted-eighth"; the delay is actually three eighth steps long.</figcaption>
+</figure>
+
+<h4 id="audio-moods">Moods per biome</h4>
+
+<table class="data">
+  <thead><tr><th>Mood</th><th>BPM</th><th>Root (MIDI)</th><th>Scale</th><th>Progression (degrees)</th><th>Chord length</th><th>Arp timbre</th><th>Drums</th><th>Reverb</th></tr></thead>
+  <tbody>
+    <tr><td><code>MENU</code></td><td>74</td><td>53 (F3)</td><td>Ionian</td><td>0 5 3 4 0 2 3 4</td><td>16 steps, 6.5 s</td><td>pluck</td><td>0</td><td>0.55</td></tr>
+    <tr><td><code>BATTLE.verdant</code></td><td>92</td><td>50 (D3)</td><td>Lydian</td><td>0 4 5 3</td><td>16 steps, 5.2 s</td><td>pluck</td><td>0.7</td><td>0.40</td></tr>
+    <tr><td><code>BATTLE.dunes</code></td><td>84</td><td>52 (E3)</td><td>Phrygian dominant</td><td>0 1 0 6</td><td>16 steps, 5.7 s</td><td>oud, sixteenths</td><td>0.8</td><td>0.45</td></tr>
+    <tr><td><code>BATTLE.frost</code></td><td>86</td><td>54 (F#3)</td><td>Dorian</td><td>0 3 6 4</td><td>16 steps, 5.6 s</td><td>glass</td><td>0.5</td><td>0.60</td></tr>
+    <tr><td><code>BATTLE.cinder</code></td><td>96</td><td>48 (C3)</td><td>Harmonic minor</td><td>0 5 3 4</td><td>16 steps, 5.0 s</td><td>pluck, sixteenths</td><td>1.0</td><td>0.35</td></tr>
+    <tr><td><code>BATTLE.lunar</code></td><td>68</td><td>57 (A3)</td><td>Lydian</td><td>0 1 0 4</td><td>16 steps, 7.1 s</td><td>bell</td><td>0.2</td><td>0.75</td></tr>
+    <tr><td><code>BATTLE.nebula</code> <span class="badge">space</span></td><td>56</td><td>50 (D3)</td><td>Lydian</td><td>0 4 1 5</td><td>32 steps, 17.1 s</td><td>glass</td><td>0</td><td>0.90</td></tr>
+    <tr><td><code>BATTLE.galaxy</code> <span class="badge">space</span></td><td>52</td><td>45 (A2)</td><td>Aeolian</td><td>0 5 2 6</td><td>32 steps, 18.5 s</td><td>bell</td><td>0</td><td>0.90</td></tr>
+    <tr><td><code>VICTORY</code> (intro win)</td><td>80</td><td>55 (G3)</td><td>Ionian</td><td>0 3 5 4</td><td>16 steps, 6.0 s</td><td>pluck</td><td>0</td><td>0.55</td></tr>
+    <tr><td><code>DEFEAT</code> (intro lose)</td><td>64</td><td>50 (D3)</td><td>Aeolian</td><td>0 5 3 4</td><td>16 steps, 7.5 s</td><td>glass</td><td>0</td><td>0.55</td></tr>
+    <tr><td><code>DRAW</code> (intro draw)</td><td>70</td><td>52 (E3)</td><td>Mixolydian</td><td>0 6 3 0</td><td>16 steps, 6.9 s</td><td>glass</td><td>0</td><td>0.55</td></tr>
+    <tr><td><code>DUEL</code> (intro duel)</td><td>88</td><td>53 (F3)</td><td>Lydian</td><td>0 4 1 4</td><td>16 steps, 5.5 s</td><td>bell</td><td>0.35</td><td>0.55</td></tr>
+  </tbody>
+</table>
+
+<p>The two space moods add a <code>SpaceDef</code> and the <code>cosmos()</code> layer: long overlapping pad swells (attack 4.5&ndash;5 s, release 5&ndash;6 s), a sub drone an octave under the bass, a breathing cloud of high partials, rare "starlight" twinkles and band-passed "stellar wind" noise. The end moods spread <code>MENU</code> and override fields. Their <code>intro</code> gesture is skipped when the <code>matchOver</code> stinger has already played.</p>
+
+<h4 id="audio-end-music">End-of-game music handoff</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant G as Game
+  participant Sh as main.ts onEvent
+  participant A as AudioEngine
+  participant S as Sfx
+  participant M as Music
+  G-&gt;&gt;Sh: matchOver(winner)
+  Sh-&gt;&gt;A: handleEvent(matchOver) runs first
+  A-&gt;&gt;A: outcome() gives win, lose, draw, duel, or null in attract
+  A-&gt;&gt;S: stinger(outcome)
+  A-&gt;&gt;M: set(END_MUSIC[outcome], biome, skipIntro true, delay 2.1 s)
+  A-&gt;&gt;A: endMusic = mode plus performance.now()
+  Sh-&gt;&gt;A: setMusic('victory' or 'defeat')
+  alt within END_MUSIC_WINDOW_MS (20 s) of matchOver
+    A-&gt;&gt;M: set(endMusic.mode, biome, true) is a no-op, same key
+  else
+    A-&gt;&gt;M: set(mode) as requested
+  end
+</pre>
+<figcaption>Why the engine overrides the shell. The shell only knows <code>'victory' | 'defeat'</code> (the <code>MusicMode</code> contract), while the engine distinguishes <em>draw</em> and two-human <em>duel</em>. The engine decides at <code>matchOver</code> and redirects the shell's later request to the same score, so music never restarts and the intro never doubles up. <code>STINGER_LEN = 2.1</code> s keeps the score from colliding with the stinger.</figcaption>
+</figure>
+
+<h3 id="audio-dynamics">Ducking, slow-mo and voice limiting</h3>
+
+<h4 id="audio-ducking">Ducking</h4>
+
+<table class="data">
+  <thead><tr><th>Gain</th><th>Normal</th><th>Ducked</th><th>Glide time constant</th></tr></thead>
+  <tbody>
+    <tr><td><code>sfxDuck</code> and <code>rvDuck</code></td><td>1</td><td>0.32</td><td>250 ms</td></tr>
+    <tr><td><code>musicDuck</code> and <code>mvDuck</code></td><td>1</td><td>0.5</td><td>250 ms</td></tr>
+  </tbody>
+</table>
+
+<p>The shell ducks in <code>startAttract()</code> (the live demo battle behind the main menu) and <code>pause()</code>, and un-ducks in <code>startMatch()</code> and <code>resume()</code>. <code>setDucked()</code> returns early when the value has not changed.</p>
+
+<h4 id="audio-slowmo">Slow-motion pitch and lowpass</h4>
+
+<p>During the final-shot cinematic <code>TimeControl.scale</code> drops below 1. <code>AudioEngine.update</code> converts the scale into a pitch factor and a filter cutoff. Hit-stop (<code>scale === 0</code>) is deliberately ignored because it is too short to bend audibly.</p>
+
+<div class="formula">
+  slow = 0 &lt; s &lt; 0.98 &nbsp;&nbsp;&rArr;&nbsp;&nbsp; pitch<sub>target</sub> = 0.55 + 0.45&middot;s, &nbsp;&nbsp; stretch = 1 / pitch, &nbsp;&nbsp; f<sub>LP</sub> = 700 + 5000&middot;s<sup>2</sup> Hz (otherwise 20 kHz)<br/>
+  pitch += (target &minus; pitch)&middot;(1 &minus; e<sup>&minus;max(dt, 1/120)&middot;k</sup>), &nbsp; k = 6 entering slow-mo, 3 recovering
+</div>
+
+<figure>
+<svg viewBox="0 0 680 260" role="img" aria-labelledby="slowmo-svg-title" style="width:100%;max-width:680px">
+  <title id="slowmo-svg-title">Slow-mo pitch factor and SFX lowpass cutoff versus time scale</title>
+  <g font-family="var(--font-ui, sans-serif)" font-size="12" fill="currentColor">
+    <line x1="60" y1="210" x2="600" y2="210" stroke="currentColor" opacity="0.4"/>
+    <line x1="60" y1="20" x2="60" y2="210" stroke="currentColor" opacity="0.4"/>
+    <line x1="600" y1="20" x2="600" y2="210" stroke="currentColor" opacity="0.4"/>
+    <text x="52" y="228">0</text><text x="320" y="228">0.5</text><text x="580" y="228">0.98</text>
+    <text x="250" y="250">time scale s</text>
+    <text x="10" y="24" fill="#ffc457">pitch 1.0</text><text x="10" y="210" fill="#ffc457">0.5</text>
+    <text x="606" y="24" fill="#3fc1ff">5.7 kHz</text><text x="606" y="210" fill="#3fc1ff">0</text>
+    <!-- pitch: 0.55 + 0.45 s, mapped 0.5..1.0 to y 210..20 -->
+    <path d="M60 191 L600 26" fill="none" stroke="#ffc457" stroke-width="2.5"/>
+    <!-- lowpass: 700 + 5000 s^2, mapped 0..5700 to y 210..20 -->
+    <path d="M60 187 Q 330 187 600 26" fill="none" stroke="#3fc1ff" stroke-width="2.5" stroke-dasharray="6 4"/>
+    <text x="80" y="112" fill="#ffc457">pitch = 0.55 + 0.45 s (linear)</text>
+    <text x="300" y="200" fill="#3fc1ff">cutoff = 700 + 5000 s&#178; Hz</text>
+  </g>
+</svg>
+<figcaption>Pitch falls linearly with the time scale, while the cutoff falls quadratically: a gentle slowdown barely muffles, and deep slow motion closes the filter to 700 Hz. Above s = 0.98 the cutoff snaps back to 20 kHz. Because voices snapshot <code>synth.pitch</code> at creation, sounds started in slow motion keep their low pitch, and loops receive the live <code>pitch</code> each frame. The curves are approximate.</figcaption>
+</figure>
+
+<h4 id="audio-voice-limits">Voice limiting and stealing</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  REQ["synth.voice(opts)"] --&gt; CAP["cap = GROUP_CAPS[group] or the sfx cap 20"]
+  CAP --&gt; CNT{"live voices in group &gt;= cap?"}
+  CNT -- yes --&gt; S1["steal oldest voice in group"]
+  CNT -- no --&gt; TOT
+  S1 --&gt; TOT{"total voices &gt;= MAX_VOICES 72?"}
+  TOT -- yes --&gt; S2["steal oldest non-music voice&lt;br/&gt;(or the oldest overall)"]
+  TOT -- no --&gt; NEW
+  S2 --&gt; NEW["new Voice, push to list"]
+  S1 -.-&gt; STEAL
+  S2 -.-&gt; STEAL
+  subgraph STEAL["steal(v)"]
+    direction TB
+    Q{"currentTime &lt;= v.t (not audible yet)?"}
+    Q -- yes --&gt; D1["dispose() immediately"]
+    Q -- no --&gt; D2["release(0.04) 40 ms fade, forget()&lt;br/&gt;setTimeout dispose 120 ms"]
+  end
+</pre>
+<figcaption>Voice allocation. Stealing the oldest voice keeps the newest event audible, which matches what the player is looking at. Stolen voices fade over 40 ms instead of being cut, so there are no clicks.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Group</th><th>Cap</th><th>Typical users</th></tr></thead>
+  <tbody>
+    <tr><td><code>boom</code></td><td>7</td><td>fire, primary explosions, body impacts, mounds</td></tr>
+    <tr><td><code>small</code></td><td>8</td><td>secondary or small explosions, splits, quake steps</td></tr>
+    <tr><td><code>ui</code></td><td>6</td><td>menu and HUD sounds, weapon select</td></tr>
+    <tr><td><code>tick</code></td><td>4</td><td>CPU aim ticks</td></tr>
+    <tr><td><code>metal</code></td><td>5</td><td>bounce, damage clank, shield hit or break</td></tr>
+    <tr><td><code>zap</code></td><td>6</td><td>lightning</td></tr>
+    <tr><td><code>chime</code></td><td>5</td><td>turn chime, lock-on, shield up, teleport, crate collect, last shot</td></tr>
+    <tr><td><code>grain</code></td><td>10</td><td>lava spawn and cool</td></tr>
+    <tr><td><code>sfx</code></td><td>20</td><td>default group for everything unlisted</td></tr>
+    <tr><td><code>held</code></td><td>6</td><td>beam, singularity hum, stinger</td></tr>
+    <tr><td><code>score</code></td><td>5</td><td>score chimes</td></tr>
+    <tr><td><code>sling</code></td><td>1</td><td>slingshot whoosh</td></tr>
+    <tr><td><code>music</code></td><td>64</td><td>all <code>Score</code> voices</td></tr>
+  </tbody>
+</table>
+
+<div class="cards">
+  <div class="card"><h4 id="audio-sweep">Housekeeping sweep</h4><p><code>Synth.sweep()</code> runs every 250 ms. It force-releases held voices older than <code>MAX_HOLD = 12</code> s (0.3 s fade) and disposes voices more than 1 s past their <code>endAt</code>, or any voice with no scheduled end 2 s after it started.</p></div>
+  <div class="card"><h4 id="audio-held-guard">Held-voice guard</h4><p><code>update()</code> also releases <code>beamVoice</code>/<code>voidVoice</code> when no hazard of that kind remains in <code>state.hazards</code>. This covers the case where the sim clears a hazard without emitting its end event.</p></div>
+  <div class="card"><h4 id="audio-ui-gates">UI bursts</h4><p><code>ui('hover')</code> is gated to 35 ms and <code>ui('tick')</code> to 28 ms in the engine. The menus add their own 55 ms hover throttle, and input adds a 65 ms tick cooldown.</p></div>
+</div>
+</section>

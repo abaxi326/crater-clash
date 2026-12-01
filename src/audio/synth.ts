@@ -48,10 +48,11 @@ export function ahr(p: AudioParam, t: number, peak: number, attack: number, hold
   return t + attack + hold + release + 0.01;
 }
 
-/** Exponential sweep from → to over dur (values must be > 0). */
+/** Exponential sweep from → to over dur (values must be > 0; clamped to the param's range, e.g. Nyquist). */
 export function sweep(p: AudioParam, t: number, from: number, to: number, dur: number): void {
-  p.setValueAtTime(Math.max(from, EPS), t);
-  p.exponentialRampToValueAtTime(Math.max(to, EPS), t + Math.max(dur, 0.002));
+  const hi = p.maxValue;
+  p.setValueAtTime(Math.min(Math.max(from, EPS), hi), t);
+  p.exponentialRampToValueAtTime(Math.min(Math.max(to, EPS), hi), t + Math.max(dur, 0.002));
 }
 
 /** Smoothly glide an always-on parameter toward a value (safe to call every frame). */
@@ -237,7 +238,7 @@ export class Voice {
   osc(type: OscillatorType, freq: number, start: number, dur: number, dest: AudioNode | null = this.out): OscillatorNode {
     const o = this.track(this.synth.ctx.createOscillator(), dest);
     o.type = type;
-    o.frequency.value = freq;
+    o.frequency.value = Math.min(freq, o.frequency.maxValue); // high partials / slow-mo bends stay below Nyquist
     this.schedule(o, start, dur > 0 ? start + dur : null);
     return o;
   }
@@ -302,7 +303,7 @@ export class Voice {
 
 /** Per-group concurrency caps. Anything not listed shares the generic 'sfx' cap. */
 const GROUP_CAPS: Record<string, number> = {
-  boom: 7, small: 8, ui: 6, tick: 4, metal: 5, zap: 6, chime: 5, grain: 10, sfx: 20, held: 6, music: 64,
+  boom: 7, small: 8, ui: 6, tick: 4, metal: 5, zap: 6, chime: 5, grain: 10, sfx: 20, held: 6, score: 5, music: 64, sling: 1, fall: 4, erupt: 4,
 };
 const MAX_VOICES = 72;
 /** Held voices are force-released after this long (safety net). */

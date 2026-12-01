@@ -396,7 +396,7 @@ function bones(rng: Rng): DecorSprite {
 
 // --- Rocks (all biomes) -----------------------------------------------------------------
 
-type RockStyle = 'sand' | 'snow' | 'moon' | 'basalt' | 'meadow';
+type RockStyle = 'sand' | 'snow' | 'moon' | 'basalt' | 'meadow' | 'asteroid';
 
 function rock(p: BiomeDef, rng: Rng, style: RockStyle, size = 1): DecorSprite {
   const w = rng.range(16, 34) * size, h = w * rng.range(0.45, 0.72);
@@ -405,6 +405,7 @@ function rock(p: BiomeDef, rng: Rng, style: RockStyle, size = 1): DecorSprite {
     const base = style === 'sand' ? mixHex('#b9784a', p.palette.surfaceDark, 0.3)
       : style === 'snow' ? '#7f8fa3'
       : style === 'moon' ? '#80848f'
+      : style === 'asteroid' ? mixHex(p.palette.strata[0], p.palette.surfaceDark, 0.45)
       : style === 'meadow' ? '#8c8a84' : '#2f2828';
     const light = style === 'basalt' ? '#5a4c4a' : mixHex(base, '#ffffff', 0.38);
     const dark = shadeHex(base, 0.55);
@@ -442,12 +443,26 @@ function rock(p: BiomeDef, rng: Rng, style: RockStyle, size = 1): DecorSprite {
     g.lineWidth = 0.8;
     outline();
     g.stroke();
-    if (style === 'moon') {
-      for (let i = 0; i < 3; i++) {
+    if (style === 'moon' || style === 'asteroid') {
+      // Asteroid rocks get one or two off-centre pits (three evenly sized ones read as a face).
+      const pits = style === 'asteroid' ? r.int(1, 2) : 3;
+      for (let i = 0; i < pits; i++) {
         const cx = r.range(-w * 0.3, w * 0.3), cy = -h * r.range(0.2, 0.55), cr = r.range(1.2, 2.6);
         circle(g, cx, cy, cr, rgba('#000000', 0.22));
         circle(g, cx - 0.4, cy - 0.4, cr * 0.75, rgba('#ffffff', 0.1));
       }
+    }
+    if (style === 'asteroid') {
+      // Glinting mineral flecks and a thin rim of reflected nebula light.
+      for (let i = 0; i < 4; i++) {
+        circle(g, r.range(-w * 0.32, w * 0.32), -h * r.range(0.15, 0.7), r.range(0.5, 1.1), rgba(mixHex(p.palette.accent, '#ffffff', 0.4), r.range(0.55, 0.9)));
+      }
+      g.strokeStyle = rgba(p.palette.rim, 0.35);
+      g.lineWidth = 0.8;
+      g.beginPath();
+      g.moveTo(pts[0][0] * 0.95, pts[0][1] - 0.5);
+      for (let i = 1; i < Math.ceil(n / 2); i++) g.lineTo(pts[i][0], pts[i][1] + 0.6);
+      g.stroke();
     }
     if (style === 'snow') {
       g.fillStyle = '#f7fbff';
@@ -694,6 +709,147 @@ function antennaDish(rng: Rng): DecorSprite {
   return s;
 }
 
+// --- Deep space -------------------------------------------------------------------------
+
+/** Survey beacon: a slim lattice mast with a small solar vane and a blinking light on top. */
+function spaceBeacon(p: BiomeDef, rng: Rng): DecorSprite {
+  const tall = rng.range(34, 46);
+  const s = makeSprite(34, tall + 14, 17, tall + 8, rng, g => {
+    contactShadow(g, 12, 0.4);
+    const metal = '#7b7f93', lit = mixHex('#d9dcea', p.palette.rim, 0.3);
+    // Splayed feet.
+    g.strokeStyle = shadeHex(metal, 0.8);
+    g.lineWidth = 1.4;
+    g.beginPath();
+    g.moveTo(-8, 1); g.lineTo(-1.5, -10);
+    g.moveTo(8, 1); g.lineTo(1.5, -10);
+    g.stroke();
+    // Lattice mast.
+    g.strokeStyle = metal;
+    g.lineWidth = 1.1;
+    g.beginPath();
+    g.moveTo(-2, 0); g.lineTo(-1, -tall);
+    g.moveTo(2, 0); g.lineTo(1, -tall);
+    for (let y = -4; y > -tall + 3; y -= 5) { g.moveTo(-1.8, y); g.lineTo(1.8, y - 5); }
+    g.stroke();
+    g.strokeStyle = rgba(lit, 0.6);
+    g.lineWidth = 0.5;
+    g.beginPath();
+    g.moveTo(-2, -1); g.lineTo(-1, -tall);
+    g.stroke();
+    // Solar vane.
+    g.save();
+    g.translate(0, -tall * 0.55);
+    g.rotate(-0.25);
+    g.fillStyle = hgrad(g, 2, 14, '#2a3a7a', '#141b3c');
+    g.fillRect(2, -4, 12, 8);
+    g.strokeStyle = rgba(p.palette.accent, 0.55);
+    g.lineWidth = 0.4;
+    g.beginPath();
+    for (let x = 5; x < 14; x += 3) { g.moveTo(x, -4); g.lineTo(x, 4); }
+    g.moveTo(2, 0); g.lineTo(14, 0);
+    g.stroke();
+    g.restore();
+    // Beacon housing.
+    circle(g, 0, -tall - 1.5, 2.4, '#3b3f50');
+    circle(g, -0.6, -tall - 2.1, 1, rgba('#ffffff', 0.35));
+  });
+  s.beacon = [0, -tall - 1.5];
+  return s;
+}
+
+/** A crashed deep-space probe half buried in regolith: gold-foil bus, bent solar wing, dish. */
+function crashedProbe(p: BiomeDef, rng: Rng): DecorSprite {
+  const s = makeSprite(78, 50, 39, 40, rng, (g, r) => {
+    contactShadow(g, 30, 0.45);
+    // Furrow of disturbed regolith.
+    g.fillStyle = rgba(p.palette.surfaceDark, 0.9);
+    g.beginPath();
+    g.ellipse(-6, 1, 32, 3.2, 0, Math.PI, TAU);
+    g.fill();
+    g.save();
+    g.translate(-4, -7);
+    g.rotate(-0.32);
+    // Bent solar wing behind the bus.
+    g.save();
+    g.translate(12, -6);
+    g.rotate(-0.55);
+    g.fillStyle = hgrad(g, 0, 26, '#2c3e86', '#121a3a');
+    g.beginPath();
+    g.moveTo(0, -4); g.lineTo(26, -7); g.lineTo(27, 3); g.lineTo(0, 4);
+    g.closePath();
+    g.fill();
+    g.strokeStyle = rgba(p.palette.accent, 0.5);
+    g.lineWidth = 0.45;
+    g.beginPath();
+    for (let x = 4; x < 26; x += 4) { g.moveTo(x, -4.5 - x * 0.1); g.lineTo(x, 3.6); }
+    g.stroke();
+    g.restore();
+    // Gold-foil bus.
+    const foil = g.createLinearGradient(-14, -12, 10, 8);
+    foil.addColorStop(0, '#ffe6a0');
+    foil.addColorStop(0.35, '#d9a441');
+    foil.addColorStop(0.7, '#9c6a22');
+    foil.addColorStop(1, '#5a3a14');
+    g.fillStyle = foil;
+    g.beginPath();
+    g.moveTo(-15, 6); g.lineTo(-15, -10); g.lineTo(-10, -14); g.lineTo(11, -14); g.lineTo(14, -10); g.lineTo(14, 6);
+    g.closePath();
+    g.fill();
+    // Crinkles in the foil.
+    g.strokeStyle = rgba('#fff2c0', 0.5);
+    g.lineWidth = 0.5;
+    g.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const x = r.range(-12, 10), y = r.range(-11, 3);
+      g.moveTo(x, y); g.lineTo(x + r.range(2, 5), y + r.range(-2, 2));
+    }
+    g.stroke();
+    g.strokeStyle = rgba('#000000', 0.35);
+    g.lineWidth = 0.8;
+    g.strokeRect(-15, -14, 29, 20);
+    // High-gain dish on top, knocked askew.
+    g.save();
+    g.translate(-3, -15);
+    g.rotate(0.5);
+    const dg = g.createLinearGradient(-11, -4, 11, 4);
+    dg.addColorStop(0, '#f4f6fb');
+    dg.addColorStop(1, '#7a8094');
+    g.fillStyle = dg;
+    g.beginPath();
+    g.ellipse(0, 0, 11, 4.2, 0, Math.PI, TAU);
+    g.quadraticCurveTo(0, 6, -11, 0);
+    g.fill();
+    g.strokeStyle = '#9aa1b3';
+    g.lineWidth = 0.8;
+    g.beginPath();
+    g.moveTo(0, 1); g.lineTo(0, -8);
+    g.stroke();
+    g.restore();
+    // Thruster bell.
+    g.fillStyle = hgrad(g, -21, -15, '#4a4e5c', '#9196a6');
+    g.beginPath();
+    g.moveTo(-15, -6); g.lineTo(-21, -9); g.lineTo(-21, 3); g.lineTo(-15, 0);
+    g.closePath();
+    g.fill();
+    g.restore();
+    // Regolith piled over the nose.
+    g.fillStyle = p.palette.surface;
+    g.beginPath();
+    g.moveTo(-34, 2);
+    g.quadraticCurveTo(-26, -8, -16, -3);
+    g.quadraticCurveTo(-10, 0, -4, 2);
+    g.closePath();
+    g.fill();
+    g.fillStyle = rgba(p.palette.rim, 0.35);
+    g.beginPath();
+    g.ellipse(-24, -4.5, 6, 1.2, -0.3, 0, TAU);
+    g.fill();
+  });
+  s.beacon = [20, -26];
+  return s;
+}
+
 // --- Placement recipes ------------------------------------------------------------------
 
 interface Kind {
@@ -772,6 +928,25 @@ function recipe(biome: BiomeDef, rng: Rng): Recipe {
         bigStep: [70, 170],
         smallStep: [34, 80],
       };
+    case 'nebula':
+    case 'galaxy': {
+      // Glowing crystal clusters in the biome accent (cyan in the nebula, gold at the core).
+      const glass = mixHex(accent, '#ffffff', 0.18), edge = 'rgba(255,255,255,0.9)';
+      return {
+        big: [
+          kind(0.5, 0, 0.75, 4, () => crystals(rng, glass, edge, accent, 1.55, 0.88), accent),
+          kind(0.4, 0, 0.7, 4, () => rock(p, rng, 'asteroid', 1.75)),
+          kind(0.1, 0, 0.35, 2, () => spaceBeacon(p, rng)),
+        ],
+        small: [
+          kind(0.62, 0, 0.85, 5, () => rock(p, rng, 'asteroid', 1.05)),
+          kind(0.38, 0, 0.9, 4, () => crystals(rng, mixHex(accent, '#ffffff', 0.3), edge, accent, 0.85, 0.85), accent),
+        ],
+        bigStep: [90, 210],
+        smallStep: [30, 78],
+        landmark: kind(1, 0, 0.3, 1, () => crashedProbe(p, rng)),
+      };
+    }
     case 'lunar':
     default:
       return {
@@ -833,6 +1008,9 @@ export interface Mat {
 const MAX_PUFFS = 64;
 const SPAWN_CLEAR = 70;
 
+/** World px of solid ground required under a decoration's footprint. */
+const SOLID_BELOW = 16;
+
 export class Decor {
   private items: Deco[] = [];
   private readonly puffs: Puff[] = [];
@@ -877,6 +1055,12 @@ export class Decor {
       const yl = sAt(x - hw), yc = sAt(x), yr = sAt(x + hw);
       if (yc >= terrain.bedrockTop - 4) return false;
       if (Math.abs(yr - yl) / (hw * 2) > k.maxSlope) return false;
+      // Only on real ground: solid rock under the whole footprint (never a thin arch lip, a cave
+      // ceiling crust or the edge of an overhang with a hollow right below).
+      for (const ox of [-hw, 0, hw]) {
+        const top = sAt(x + ox);
+        if (!terrain.isSolid(x + ox, top + SOLID_BELOW * 0.5) || !terrain.isSolid(x + ox, top + SOLID_BELOW)) return false;
+      }
       const y = Math.max(yl, yc, yr) + 2;
       const d: Deco = {
         sprite, kind: k, x, y, scale, flip: rng.chance(0.5) ? -1 : 1, phase: rng.range(0, TAU),
@@ -897,11 +1081,23 @@ export class Decor {
       return kinds[kinds.length - 1];
     };
 
+    // Big decorations keep clear of the landmark so it stays readable.
+    let markL = -1e9, markR = -1e9;
     if (rec.landmark) {
-      for (let i = 0; i < 12; i++) if (tryPlace(rec.landmark, rng.range(0.3, 0.7) * WORLD_W)) break;
+      for (let i = 0; i < 12; i++) {
+        if (tryPlace(rec.landmark, rng.range(0.3, 0.7) * WORLD_W)) {
+          const d = this.items[this.items.length - 1];
+          const half = d.sprite.w * d.scale * 0.5 + 18;
+          markL = d.x - half;
+          markR = d.x + half;
+          break;
+        }
+      }
     }
     for (let x = rng.range(20, 120); x < WORLD_W - 20; x += rng.range(rec.bigStep[0], rec.bigStep[1]) * density) {
-      tryPlace(pick(rec.big), x);
+      const k = pick(rec.big);
+      if (x > markL && x < markR) continue;
+      tryPlace(k, x);
     }
     for (let x = rng.range(10, 30); x < WORLD_W - 10; x += rng.range(rec.smallStep[0], rec.smallStep[1]) * density) {
       tryPlace(pick(rec.small), x);

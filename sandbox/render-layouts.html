@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sandbox · layout previews</title>
+    <style>
+      html, body { margin: 0; background: #07090f; color: #dfe6f3; font: 12px system-ui; }
+      #stage { position: fixed; left: -4000px; top: 0; width: 640px; height: 360px; }
+      #grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; padding: 10px; }
+      figure { margin: 0; }
+      figure canvas { width: 100%; height: auto; display: block; border-radius: 8px; }
+      figcaption { padding: 3px 2px; opacity: 0.8; }
+    </style>
+  </head>
+  <body>
+    <div id="stage"></div>
+    <div id="grid"></div>
+    <script type="module" src="./render-layouts.ts"></script>
+  </body>
+</html>

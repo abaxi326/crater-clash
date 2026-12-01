@@ -1,6 +1,6 @@
 /**
  * Render-side per-tank animation state: antenna and suspension springs, facing flip, shield
- * formation and wreck timers. Driven purely by observing TankState changes frame to frame.
+ * formation and hit timers. Driven purely by observing TankState changes frame to frame.
  */
 import { DEG, clamp, damp } from '../../core/math.ts';
 import type { TankState } from '../../core/types.ts';
@@ -24,8 +24,6 @@ export class TankAnim {
   air = 0;
   /** Shield bubble formation 0..1 and the last shield value seen. */
   shieldForm = 0;
-  /** Seconds since the tank was destroyed (cools embers). */
-  deadT = 0;
   /** Seconds since the last hit (shield ripple timing). */
   hitT = 9;
 
@@ -44,7 +42,6 @@ export class TankAnim {
     this.speed = 0;
     this.air = t.airborne ? 1 : 0;
     this.shieldForm = t.shield > 0 ? 1 : 0;
-    this.deadT = t.alive ? 0 : 10;
     this.hitT = 9;
     this.prevPhase = t.treadPhase;
     this.prevRecoil = t.recoil;
@@ -58,8 +55,6 @@ export class TankAnim {
     if (!this.init || Math.abs(t.treadPhase - this.prevPhase) > 60) this.reset(t);
     if (t.angle < 84) this.facing = 1;
     else if (t.angle > 96) this.facing = -1;
-    if (!t.alive) this.deadT += dt;
-    else this.deadT = 0;
     this.hitT += dt;
     if (dt <= 0) return;
 
@@ -111,7 +106,7 @@ export class TankAnim {
     this.sy = clamp(this.sy, -2.2, 2.6);
     this.pitch = clamp(this.pitch, -0.09, 0.09);
 
-    const shieldTarget = t.shield > 0 && t.alive ? 1 : 0;
+    const shieldTarget = t.shield > 0 ? 1 : 0;
     this.shieldForm = shieldTarget > this.shieldForm ? Math.min(1, this.shieldForm + dt * 2.6) : shieldTarget;
 
     this.prevPhase = t.treadPhase;

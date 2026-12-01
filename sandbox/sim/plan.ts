@@ -4,7 +4,7 @@ import { Rng } from '../../src/core/rng.ts';
 import { BIOME_IDS } from '../../src/core/biomes.ts';
 for (const biome of BIOME_IDS) {
   const g = new Game();
-  g.newMatch({ players: [{ name: 'A', kind: 'human', difficulty: 'hard' }, { name: 'B', kind: 'human', difficulty: 'normal' }], biome, roundsToWin: 2, crates: true, seed: 3, attract: false });
+  g.newMatch({ players: [{ name: 'A', kind: 'human', difficulty: 'hard' }, { name: 'B', kind: 'human', difficulty: 'normal' }], biome, crates: true, seed: 3, attract: false });
   for (let i = 0; i < 300; i++) g.update(1 / 60);
   const rng = new Rng(5);
   let worst = 0, sum = 0;

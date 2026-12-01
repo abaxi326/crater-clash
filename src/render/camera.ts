@@ -11,8 +11,28 @@ import { makeNoise1D } from '../core/rng.ts';
 const SKY_BIAS = 0.8;
 /** Lowest auto zoom while a projectile climbs above the view. */
 const MIN_AUTO_ZOOM = 0.7;
-/** World units kept between a high projectile and the top of the view. */
-const HIGH_MARGIN = 110;
+/** World units kept between a high projectile and the bottom of the HUD's top band. */
+const HIGH_MARGIN = 80;
+/** Auto zoom rates (1/s): zooming out to follow a shell, and easing back once it comes down. */
+const ZOOM_OUT_RATE = 3.2;
+const ZOOM_IN_RATE = 2.6;
+/** Lowest auto zoom while a projectile swings out past the left/right edge (Gravity Well slingshots). */
+const MIN_SIDE_ZOOM = 0.62;
+/**
+ * Gravity Well: the calm view is lifted by at most MAX_LIFT_FRAC of its height so the highest body
+ * clears the HUD's top band (score cards, turn pill). HEADROOM_FRAC stands in for that band when no
+ * HUD inset is known (attract mode). When the lift is not enough, or would push a tank under the
+ * bottom dock, the calm view zooms out instead (never below MIN_FIT_ZOOM; letterbox shows sky/bedrock).
+ */
+const HEADROOM_FRAC = 0.13;
+const MAX_LIFT_FRAC = 0.08;
+const MIN_FIT_ZOOM = 0.8;
+/** World units kept between a tank's ground contact and the top of the bottom dock. */
+const LOW_MARGIN = 18;
+/** World units kept between the lowest interspace content (rock keel, body) and the bottom dock. */
+const CONTENT_MARGIN = 10;
+/** World units kept between a projectile and the side of the view. */
+const SIDE_MARGIN = 70;
 
 export class Camera {
   // --- Output (valid after update) --------------------------------------------------
@@ -40,6 +60,24 @@ export class Camera {
   private attract = false;
   /** Highest (smallest y) projectile, or +Infinity when none. */
   private highY = Infinity;
+  /** Leftmost / rightmost projectile x (±Infinity when none). */
+  private spanL = Infinity;
+  private spanR = -Infinity;
+  /** Gravity Well: topmost world y of any body (+Infinity for none); the base zoom keeps it below the HUD. */
+  private headroomY = Infinity;
+  /** Lowest tank ground contact (-Infinity for none); kept above the bottom dock. */
+  private lowY = -Infinity;
+  /** Interspace: lowest floating rock keel or body (-Infinity for none); also kept above the dock. */
+  private contentY = -Infinity;
+  /** HUD bands in device px: top band bottom edge, bottom dock height. */
+  private insetTop = 0;
+  private insetBottom = 0;
+  /** Calm-view zoom (1 = contain fit) that resolves HUD conflicts; damped like the lift. */
+  private fit = 1;
+  /** Snap the lift on the next update (new battlefield). */
+  private snapLift = false;
+  /** Current upward shift of the calm view in world units (Gravity Well headroom). */
+  private lift = 0;
 
   // --- Animated state --------------------------------------------------------------
   private autoZoom = 1;
@@ -80,6 +118,53 @@ export class Camera {
   /** Smallest projectile y this frame (+Infinity for none); drives the auto zoom-out. */
   setHighPoint(y: number): void {
     this.highY = y;
+  }
+
+  /** Horizontal projectile extent this frame (+Infinity / -Infinity for none); zooms out for side excursions. */
+  setSpan(minX: number, maxX: number): void {
+    this.spanL = minX;
+    this.spanR = maxX;
+  }
+
+  /** Lowest tank ground-contact y (-Infinity for none): the calm view keeps it above the bottom dock. */
+  setLowPoint(y: number): void {
+    this.lowY = y;
+  }
+
+  /**
+   * Interspace (Gravity Well): lowest world y of the scenery that must stay in view above the
+   * bottom dock (asteroid keels, bodies); -Infinity for none. A new value snaps the framing.
+   */
+  setContentBottom(y: number): void {
+    if (Math.abs(y - this.contentY) > 0.5 && !(y === -Infinity && this.contentY === -Infinity)) this.snapLift = true;
+    this.contentY = y;
+  }
+
+  /** World y that must stay above the bottom dock: the lowest tank contact or interspace content. */
+  private lowLimit(): number {
+    return Math.max(this.lowY + LOW_MARGIN, this.contentY + CONTENT_MARGIN);
+  }
+
+  /** HUD bands in device px (0 = none): the top band's bottom edge and the bottom dock's height. */
+  setInsets(top: number, bottom: number): void {
+    this.insetTop = Math.max(0, top);
+    this.insetBottom = Math.max(0, bottom);
+  }
+
+  /** Device px of the top HUD band (0 when none is known). */
+  get safeTop(): number {
+    return this.insetTop;
+  }
+
+  /** Turn start: finish a nearly-complete zoom return at once so aiming never starts mid-drift. */
+  settle(): void {
+    if (this.autoZoom > 0.97) this.autoZoom = 1;
+  }
+
+  /** Gravity Well: topmost world y of the bodies, rings and halos included (+Infinity for none). A new value snaps the framing. */
+  setHeadroom(topY: number): void {
+    if (Math.abs(topY - this.headroomY) > 0.5 && !(topY === Infinity && this.headroomY === Infinity)) this.snapLift = true;
+    this.headroomY = topY;
   }
 
   addTrauma(amount: number): void {
@@ -128,20 +213,37 @@ export class Camera {
     this.t += dt;
     const W = WORLD_W, H = WORLD_H, cw = this.cw, ch = this.ch;
 
-    // Contain fit; vertical slack mostly goes to the sky.
-    const s0 = Math.min(cw / W, ch / H);
+    // Calm view: contain fit (vertical slack mostly goes to the sky), then HUD-aware lift / zoom.
+    const sFit = Math.min(cw / W, ch / H);
+    const fitTarget = this.solveFit(sFit);
+    if (this.snapLift) this.fit = fitTarget;
+    this.fit = damp(this.fit, fitTarget, 2, dt);
+    const s0 = sFit * this.fit;
     const viewW0 = cw / s0, viewH0 = ch / s0;
-    const bottom0 = H + (viewH0 - H) * (1 - SKY_BIAS);
-    this.calmTop = bottom0 - viewH0;
-
-    // Auto zoom-out while a projectile is above the calm view (anchored at the ground).
-    let zTarget = 1;
-    if (this.highY < this.calmTop + HIGH_MARGIN) {
-      const needH = bottom0 - (this.highY - HIGH_MARGIN);
-      zTarget = clamp(viewH0 / needH, MIN_AUTO_ZOOM, 1);
+    const bottomFit = H + (viewH0 - H) * (1 - SKY_BIAS);
+    const liftTarget = bottomFit - this.calmBottom(s0, bottomFit);
+    if (this.snapLift) {
+      this.snapLift = false;
+      this.lift = liftTarget;
     }
+    this.lift = damp(this.lift, liftTarget, 2, dt);
+    const bottom0 = bottomFit - this.lift;
+    this.calmTop = bottom0 - viewH0;
+    // World height hidden under the top HUD band / bottom dock at the calm scale.
+    const bandTop = this.insetTop / s0, bandBottom = this.insetBottom / s0;
+
+    // Auto zoom-out while a projectile nears the top band (anchored at the ground).
+    let zTarget = 1;
+    if (this.highY < this.calmTop + bandTop + HIGH_MARGIN) {
+      const needH = bottom0 - (this.highY - HIGH_MARGIN);
+      zTarget = clamp((viewH0 - bandTop) / needH, MIN_AUTO_ZOOM, 1);
+    }
+    // Also when a projectile swings out past either side of the calm view (centred on the world).
+    const halfW0 = viewW0 / 2;
+    const out = Math.max(W / 2 - this.spanL, this.spanR - W / 2) + SIDE_MARGIN;
+    if (Number.isFinite(out) && out > halfW0) zTarget = Math.min(zTarget, clamp(halfW0 / out, MIN_SIDE_ZOOM, 1));
     if (this.reducedMotion) zTarget = Math.max(zTarget, 0.86);
-    this.autoZoom = damp(this.autoZoom, zTarget, zTarget < this.autoZoom ? 3.2 : 1.4, dt);
+    this.autoZoom = damp(this.autoZoom, zTarget, zTarget < this.autoZoom ? ZOOM_OUT_RATE : ZOOM_IN_RATE, dt);
 
     let z = this.autoZoom;
     let cx = W / 2;
@@ -179,7 +281,9 @@ export class Camera {
       const fz = this.focusZoom;
       const hw = viewW0 / fz / 2, hh = viewH0 / fz / 2;
       const fx = hw < W / 2 ? clamp(this.focusX, hw, W - hw) : W / 2;
-      const fy = Math.min(this.focusY - hh * 0.12, bottom0 - hh);
+      // Never past the calm bottom, but always keep the focus point itself clear of the dock.
+      const dockF = bandBottom / fz;
+      const fy = Math.max(Math.min(this.focusY - hh * 0.12, bottom0 - hh), this.focusY + LOW_MARGIN * 3 + dockF - hh);
       const w = this.focusW;
       z = lerp(z, fz, w);
       cx = lerp(cx, fx, w);
@@ -217,6 +321,45 @@ export class Camera {
     this.right = this.cx + bw;
     this.top = this.cy - bh;
     this.bottom = this.cy + bh;
+  }
+
+  /** Device px kept clear above the bodies: the HUD's top band plus a little air (fallback without a HUD). */
+  private bodyBand(): number {
+    return this.insetTop > 0 ? this.insetTop + this.ch * 0.015 : HEADROOM_FRAC * this.ch;
+  }
+
+  /**
+   * Calm-view zoom (relative to the contain fit) that satisfies the HUD constraints: the lowest tank
+   * above the dock with the whole world height in view, and in Gravity Well games the bodies below
+   * the top band within the lift cap. Closed form, using bottomFit(s) = SKY_BIAS·H + (1 − SKY_BIAS)·ch/s.
+   */
+  private solveFit(sFit: number): number {
+    const ch = this.ch, H = WORLD_H, ti = this.bodyBand(), bi = this.insetBottom;
+    const low = this.lowLimit(), body = this.headroomY;
+    const hasLow = Number.isFinite(low) && bi > 0 && low > 0, hasBody = Number.isFinite(body);
+    let s = sFit;
+    // World top still in view and the tank above the dock: [0, low] fits in ch − bi.
+    if (hasLow) s = Math.min(s, (ch - bi) / low);
+    if (hasBody) {
+      // Bodies under the band and the tank above the dock at once.
+      if (hasLow && low > body) s = Math.min(s, (ch - ti - bi) / (low - body));
+      // Bodies under the band with at most MAX_LIFT_FRAC of lift.
+      const num = ch * (SKY_BIAS + MAX_LIFT_FRAC) - ti, den = SKY_BIAS * H - body;
+      if (den > 0 && num > 0) s = Math.min(s, num / den);
+    }
+    return clamp(s / sFit, MIN_FIT_ZOOM, 1);
+  }
+
+  /** World y at the bottom of the calm view for scale s0: lifted for bodies (capped), lowered for a deep tank. */
+  private calmBottom(s0: number, bottomFit: number): number {
+    const viewH0 = this.ch / s0;
+    let b = bottomFit;
+    if (Number.isFinite(this.headroomY)) b = Math.min(b, this.headroomY + viewH0 - this.bodyBand() / s0);
+    b = Math.max(b, bottomFit - MAX_LIFT_FRAC * viewH0);
+    // A tank resting deep wins over everything else: never leave it under the dock.
+    const low = this.lowLimit();
+    if (Number.isFinite(low) && this.insetBottom > 0) b = Math.max(b, low + this.insetBottom / s0);
+    return b;
   }
 
   /** Applies world → device transform. */

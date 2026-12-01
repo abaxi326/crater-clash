@@ -1,18 +1,20 @@
 // Sandbox: the HUD + Input over a painted backdrop with a fake game. URL params:
-//   ?sky=bright|dark|dunes  ?dev=1 (buttons)  ?fps=1  ?scene=cpu|low|shield|picker|banner
+//   ?sky=bright|dark|dunes|space  ?mode=gravity (Gravity Well: space sky, bodies)  ?dev=1 (buttons)  ?fps=1  ?scene=mid|cpu|shield|tie|final
 import type { UiActions } from '../src/contracts.ts';
 import { WORLD_H, WORLD_W } from '../src/core/constants.ts';
 import { turretPivot } from '../src/core/geometry.ts';
 import { DEFAULT_SETTINGS, type Settings } from '../src/core/settings.ts';
 import { TEAMS } from '../src/core/teams.ts';
-import type { MatchConfig, PlayerIndex } from '../src/core/types.ts';
+import type { GravityBody, MatchConfig, PlayerIndex, SkillKind } from '../src/core/types.ts';
+import { shotsLeft } from '../src/core/rules.ts';
 import type { WeaponId } from '../src/core/weapons.ts';
 import { Hud } from '../src/ui/hud.ts';
 import { Input } from '../src/ui/input.ts';
 import { FakeGame, GROUND_Y, makeState } from './hud/fake.ts';
 
 const q = new URLSearchParams(location.search);
-const sky = q.get('sky') ?? 'bright';
+const gravityMode = q.get('mode') === 'gravity';
+const sky = q.get('sky') ?? (gravityMode ? 'space' : 'bright');
 const settings: Settings = { ...DEFAULT_SETTINGS, showFps: q.get('fps') === '1' };
 const logEl = document.getElementById('log')!;
 const lines: string[] = [];
@@ -28,17 +30,28 @@ const config: MatchConfig = {
     { name: q.get('p0') ?? 'Nova', kind: 'human', difficulty: 'normal' },
     { name: q.get('p1') ?? 'Brick', kind: q.get('hotseat') === '1' ? 'human' : 'cpu', difficulty: 'hard' },
   ],
-  biome: 'verdant', roundsToWin: 3, crates: true, seed: 7, attract: false,
+  mode: gravityMode ? 'gravity' : 'classic',
+  biome: 'verdant', crates: true, seed: Number(q.get('seed') ?? 7), attract: false,
+  // ?arsenal=10|15|all (default all) · ?wind=off|on|strong (default on in the sandbox) · ?terrain=<layout>
+  arsenal: q.get('arsenal') === '10' ? 10 : q.get('arsenal') === '15' ? 15 : 'all',
+  wind: (q.get('wind') as MatchConfig['wind']) ?? 'on',
+  terrain: (q.get('terrain') as MatchConfig['terrain']) ?? 'canyon',
 };
 const state = makeState(config);
-state.wins = [1, 0];
-state.round = 2;
-state.turn = 3;
+if (config.wind === 'off') state.wind = 0;
+if (gravityMode) {
+  state.biome = 'nebula';
+  state.wind = 0;
+  const body = (id: number, kind: GravityBody['kind'], x: number, y: number, radius: number, ring = false): GravityBody =>
+    ({ id, kind, x, y, radius, mu: 1, seed: id, ring, tilt: -0.3 });
+  state.bodies = [body(1, 'gasGiant', 760, 300, 70, true), body(2, 'moon', 1130, 220, 22), body(3, 'blackHole', 1240, 420, 16)];
+}
+state.turn = 1;
 const game = new FakeGame(state);
 game.log = m => log('game.' + m);
 
 const actions: UiActions = {
-  startMatch: () => log('startMatch'), nextRound: () => log('nextRound'), rematch: () => log('rematch'),
+  startMatch: () => log('startMatch'), rematch: () => log('rematch'),
   quitToMenu: () => log('quit'), pause: () => log('actions.pause'), resume: () => log('resume'),
   applySettings: () => {}, getSettings: () => settings, uiSound: s => log('sound ' + s), thumbnail: () => null,
 };
@@ -53,6 +66,7 @@ const SKIES: Record<string, string[]> = {
   bright: ['#7cc6ff', '#bfe6ff', '#f2fbff'],
   dark: ['#05060f', '#141a3a', '#2a2350'],
   dunes: ['#3d2a6b', '#e2725b', '#ffd28a'],
+  space: ['#05030d', '#160a2e', '#2a1550'],
 };
 function resize(): void {
   const dpr = Math.min(2, devicePixelRatio || 1);
@@ -83,14 +97,22 @@ function draw(): void {
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.setTransform(scale, 0, 0, scale, ox, oy);
+  for (const b of state.bodies ?? []) {
+    const glow = ctx.createRadialGradient(b.x, b.y, b.radius * 0.8, b.x, b.y, b.radius * 2.2);
+    const c = b.kind === 'blackHole' ? '#ffb35c' : b.kind === 'gasGiant' ? '#ffcf8a' : b.kind === 'moon' ? '#d6d0ec' : '#7fd8ff';
+    glow.addColorStop(0, c + '66'); glow.addColorStop(1, c + '00');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(b.x, b.y, b.radius * 2.2, 0, 7); ctx.fill();
+    ctx.fillStyle = b.kind === 'blackHole' ? '#030206' : c;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.radius, 0, 7); ctx.fill();
+  }
   // Far hills + ground
-  ctx.fillStyle = sky === 'dark' ? '#1b1f3d' : sky === 'dunes' ? '#a65a4a' : '#9fd4b8';
+  ctx.fillStyle = sky === 'space' ? '#211640' : sky === 'dark' ? '#1b1f3d' : sky === 'dunes' ? '#a65a4a' : '#9fd4b8';
   ctx.beginPath();
   ctx.moveTo(-200, WORLD_H);
   for (let x = -200; x <= WORLD_W + 200; x += 20) ctx.lineTo(x, 640 + 60 * Math.sin(x / 300 + 2));
   ctx.lineTo(WORLD_W + 200, WORLD_H);
   ctx.fill();
-  ctx.fillStyle = sky === 'dark' ? '#2a2236' : sky === 'dunes' ? '#d99a5b' : '#5aa04a';
+  ctx.fillStyle = sky === 'space' ? '#6f6c8a' : sky === 'dark' ? '#2a2236' : sky === 'dunes' ? '#d99a5b' : '#5aa04a';
   ctx.beginPath();
   ctx.moveTo(-200, WORLD_H + 200);
   for (let x = -200; x <= WORLD_W + 200; x += 10) ctx.lineTo(x, ground(x));
@@ -167,9 +189,28 @@ function turn(p: PlayerIndex, wind?: number): void {
   state.phase = 'aiming';
   state.phaseTime = 0;
   state.turn++;
-  state.wind = wind ?? Math.round(Math.max(-10, Math.min(10, prev + (Math.random() * 6 - 3))) * 10) / 10;
+  state.wind = config.wind === 'off' ? 0 : wind ?? Math.round(Math.max(-10, Math.min(10, prev + (Math.random() * 6 - 3))) * 10) / 10;
   state.cpuThinking = config.players[p].kind === 'cpu';
-  game.events.emit({ type: 'turnStart', player: p, turn: state.turn, wind: state.wind, previousWind: prev });
+  game.events.emit({ type: 'turnStart', player: p, turn: state.turn, wind: state.wind, previousWind: prev, shotsLeft: left() });
+}
+
+function left(): [number, number] {
+  return [shotsLeft(state.tanks[0]), shotsLeft(state.tanks[1])];
+}
+
+/** Marks the first n weapons (in a shuffled-looking order) of player p as fired. */
+function spend(p: PlayerIndex, n: number): void {
+  const t = state.tanks[p];
+  const order = state.arsenal.slice().sort((a, b) => ((a.length * 7 + p * 3) % 5) - ((b.length * 7 + p * 3) % 5));
+  for (const id of order) {
+    if (n <= 0) break;
+    if (t.ammo[id] > 0) {
+      t.ammo[id]--;
+      t.stats.shots++;
+      n--;
+    }
+  }
+  if (t.ammo[t.weapon] <= 0) t.weapon = state.arsenal.find(id => t.ammo[id] > 0) ?? t.weapon;
 }
 
 function damage(p: PlayerIndex, amount: number): void {
@@ -178,9 +219,13 @@ function damage(p: PlayerIndex, amount: number): void {
   t.shield -= absorbed;
   if (absorbed > 0 && t.shield <= 0) game.events.emit({ type: 'shieldBreak', target: p, x: t.x, y: t.y });
   const dmg = amount - absorbed;
-  t.hp = Math.max(0, t.hp - dmg);
-  t.alive = t.hp > 0;
-  game.events.emit({ type: 'damage', target: p, amount: dmg, absorbed, x: t.x, y: t.y, weapon: 'ember', direct: false, hpAfter: t.hp, by: p === 0 ? 1 : 0 });
+  const scorer: PlayerIndex = p === 0 ? 1 : 0;
+  t.damageTaken += dmg;
+  state.tanks[scorer].score += dmg;
+  game.events.emit({
+    type: 'damage', target: p, amount: dmg, absorbed, x: t.x, y: t.y, weapon: 'ember', direct: false,
+    by: scorer, scorer, scoreAfter: state.tanks[scorer].score,
+  });
 }
 
 function shield(p: PlayerIndex, amount: number): void {
@@ -193,10 +238,9 @@ function crate(p: PlayerIndex, weapon: WeaponId): void {
   game.events.emit({ type: 'crate', phase: 'collect', id: 1, x: 0, y: 0, weapon, amount: 1, by: p });
 }
 
-function round(n: number): void {
-  state.round = n;
+function start(): void {
   state.turn = 0;
-  game.events.emit({ type: 'roundStart', round: n, biome: state.biome, seed: 1 });
+  game.events.emit({ type: 'roundStart', round: 1, biome: state.biome, seed: 1 });
 }
 
 function phase(ph: typeof state.phase): void {
@@ -204,38 +248,64 @@ function phase(ph: typeof state.phase): void {
   state.phaseTime = 0;
 }
 
+/** A skill shot by p: damage on the rival, then one skillShot event per instance (like the sim). */
+function skill(p: PlayerIndex, kinds: SkillKind[] = ['slingshot', 'orbit'], bonus = 0.75, amounts: number[] = [24]): void {
+  const t = state.tanks[p];
+  game.events.emit({ type: 'fire', player: p, weapon: t.weapon, x: t.x, y: t.y - 30, angle: t.angle, power: t.power });
+  amounts.forEach((a, i) => {
+    setTimeout(() => {
+      damage(p === 0 ? 1 : 0, a);
+      const pts = Math.round(a * bonus);
+      t.score += pts;
+      t.stats.skillPoints += pts;
+      game.events.emit({ type: 'skillShot', player: p, kinds, bonus, points: pts, x: 0, y: 0 });
+    }, i * 380);
+  });
+}
+
 const api = {
-  state, game, hud, turn, damage, shield, crate, round, phase,
+  state, game, hud, turn, damage, shield, crate, start, phase, spend, left, skill,
   wind: (w: number) => {
     const prev = state.wind;
     state.wind = w;
-    game.events.emit({ type: 'turnStart', player: state.activePlayer, turn: state.turn, wind: w, previousWind: prev });
+    game.events.emit({ type: 'turnStart', player: state.activePlayer, turn: state.turn, wind: w, previousWind: prev, shotsLeft: left() });
   },
   biome: (b: typeof state.biome) => { state.biome = b; },
   picker: (open = true) => hud.toggleWeaponPicker(open),
   auto: (on: boolean) => { autoTurn = on; },
   visible: (v: boolean) => hud.setVisible(v),
-  heal: (p: PlayerIndex, n: number) => {
-    state.tanks[p].hp = Math.min(100, state.tanks[p].hp + n);
-    game.events.emit({ type: 'heal', target: p, amount: n, x: 0, y: 0 });
+  skip: (p: PlayerIndex) => game.events.emit({ type: 'turnSkip', player: p }),
+  last: (p: PlayerIndex) => game.events.emit({ type: 'lastShot', player: p, weapon: state.tanks[p].weapon }),
+  over: () => {
+    phase('matchOver');
+    const [a, b] = state.tanks;
+    game.events.emit({ type: 'matchOver', winner: a.score === b.score ? null : a.score > b.score ? 0 : 1, scores: [a.score, b.score] });
   },
 };
 (window as unknown as { __hud: typeof api }).__hud = api;
 
 // Initial scene presets for screenshots.
 const scene = q.get('scene');
-if (scene === 'cpu') {
+if (scene === 'mid' || scene === 'cpu' || scene === 'shield' || scene === 'tie') {
+  spend(0, 8);
+  spend(1, scene === 'cpu' ? 8 : 7);
+  state.tanks[0].score = scene === 'tie' ? 96 : 142;
+  state.tanks[1].score = scene === 'tie' ? 96 : 87;
+  state.tanks[0].ammo.thunderhead++;
+  state.tanks[0].fuel = 380;
+  state.tanks[1].fuel = 70;
+  if (scene === 'cpu') {
+    state.activePlayer = 1;
+    state.cpuThinking = true;
+  }
+  if (scene === 'shield') state.tanks[0].shield = 40;
+} else if (scene === 'final') {
+  spend(0, 17);
+  spend(1, 16);
+  state.tanks[0].score = 231;
+  state.tanks[1].score = 244;
   state.activePlayer = 1;
-  state.cpuThinking = true;
-  state.tanks[0].hp = 62;
-  state.tanks[1].hp = 81;
-} else if (scene === 'low') {
-  state.tanks[0].hp = 18;
-  state.tanks[1].hp = 47;
-  state.tanks[0].fuel = 30;
-} else if (scene === 'shield') {
-  state.tanks[0].shield = 40;
-  state.tanks[1].hp = 55;
+  state.config.players[1].kind = 'human';
 }
 if (scene) hud.reset(state);
 
@@ -253,11 +323,15 @@ btn('CPU turn', () => turn(1));
 btn('Hit P1 -18', () => damage(0, 18));
 btn('Hit P2 -32', () => damage(1, 32));
 btn('Shield P1', () => shield(0, 40));
-btn('Heal P1', () => api.heal(0, 25));
+btn('Skip P2', () => api.skip(1));
+btn('Last shot', () => api.last(0));
+btn('Game over', () => api.over());
 btn('Wind ±', () => api.wind(Math.round((Math.random() * 20 - 10) * 10) / 10));
 btn('No wind', () => { api.biome('lunar'); api.wind(0); });
 btn('Crate', () => crate(0, 'thunderhead'));
-btn('Round', () => round(state.round + 1));
+btn('Skill P1', () => skill(0, ['slingshot', 'orbit'], 0.75, [18, 9]));
+btn('Skill P2', () => skill(1, ['eventHorizon', 'longShot'], 0.6, [30]));
+btn('Start', () => start());
 btn('Picker', () => hud.toggleWeaponPicker());
 btn('Intro', () => phase('intro'));
 btn('Hide/Show', () => hud.setVisible(!(document.querySelector('.cc-hud')?.classList.contains('is-visible'))));
@@ -265,7 +339,7 @@ btn('Hide/Show', () => hud.setVisible(!(document.querySelector('.cc-hud')?.class
 // ?icons=1 → icon gallery (weapon icons tinted by their colour, UI icons in white and accent).
 if (q.get('icons') === '1') {
   void import('../src/ui/icons.ts').then(({ UI_ICONS, weaponIcon }) => {
-    void import('../src/core/weapons.ts').then(({ WEAPON_ORDER, WEAPONS }) => {
+    void import('../src/core/weapons.ts').then(({ ALL_WEAPON_IDS: WEAPON_ORDER, WEAPONS }) => {
       const g = document.createElement('div');
       g.style.cssText = 'position:fixed;inset:0;z-index:200;background:#0b0f1c;color:#eef;display:grid;grid-template-columns:repeat(9,1fr);gap:10px;padding:16px;font:12px system-ui;overflow:auto;align-content:start';
       const cell = (html: string, label: string, extra = ''): void => {

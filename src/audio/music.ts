@@ -9,6 +9,11 @@ import type { MusicMode } from '../contracts.ts';
 import { ahr, midiHz, perc, rnd, type Synth, type Voice } from './synth.ts';
 
 type Timbre = 'pluck' | 'bell' | 'glass' | 'oud';
+type Intro = 'win' | 'lose' | 'draw' | 'duel';
+
+/** Internal music modes: the contract's MusicMode plus the result-specific game-end moods. */
+export type ScoreMode = MusicMode | 'draw' | 'duel';
+const END_MODES: readonly ScoreMode[] = ['victory', 'defeat', 'draw', 'duel'];
 
 interface MoodDef {
   bpm: number;
@@ -30,14 +35,34 @@ interface MoodDef {
   /** Chance per bar of a bell melody phrase. */
   melody: number;
   reverb: number;
-  /** One-shot opening gesture (victory/defeat). */
-  intro?: 'win' | 'lose';
+  /** One-shot opening gesture (game-end moods). */
+  intro?: Intro;
+  /**
+   * Deep-space bed (Gravity Well biomes): pads swell in and out slowly, a sub drone sits an octave under
+   * the bass, a cloud of shimmering high partials breathes over each chord and rare starlight twinkles fall.
+   */
+  space?: SpaceDef;
+}
+
+interface SpaceDef {
+  /** Pad attack / release in seconds (long, overlapping swells). */
+  attack: number;
+  release: number;
+  /** Shimmer partial cloud level (0 = none). */
+  shimmer: number;
+  /** Sub drone level an octave below the bass root. */
+  sub: number;
+  /** Chance per eighth step of a high starlight twinkle. */
+  twinkle: number;
+  /** Airy band-passed "stellar wind" noise level (a cosmic breath, not weather). */
+  breath: number;
 }
 
 const IONIAN = [0, 2, 4, 5, 7, 9, 11];
 const LYDIAN = [0, 2, 4, 6, 7, 9, 11];
 const DORIAN = [0, 2, 3, 5, 7, 9, 10];
 const AEOLIAN = [0, 2, 3, 5, 7, 8, 10];
+const MIXOLYDIAN = [0, 2, 4, 5, 7, 9, 10];
 const HARM_MINOR = [0, 2, 3, 5, 7, 8, 11];
 const PHRYGIAN_DOM = [0, 1, 4, 5, 7, 8, 10];
 
@@ -79,6 +104,21 @@ const BATTLE: Record<BiomeId, MoodDef> = {
     arp: { timbre: 'bell', density: 0.35, octave: 2, gain: 0.08, sixteenths: false },
     bass: { gain: 0.12, type: 'sine', pulse: false }, drums: 0.2, melody: 0.4, reverb: 0.75,
   },
+  // Gravity Well: vast, slow deep-space beds. No pulse, no drums: weightless time, ~17 s per chord.
+  nebula: {
+    bpm: 56, root: 50, scale: LYDIAN, progression: [0, 4, 1, 5], chordSteps: 32, chordSize: 4,
+    pad: { type: 'sine', cutoff: 1900, gain: 0.07, detune: 7 },
+    arp: { timbre: 'glass', density: 0.16, octave: 2, gain: 0.065, sixteenths: false },
+    bass: { gain: 0.11, type: 'sine', pulse: false }, drums: 0, melody: 0.2, reverb: 0.9,
+    space: { attack: 4.5, release: 5, shimmer: 1, sub: 0.09, twinkle: 0.06, breath: 0.022 },
+  },
+  galaxy: {
+    bpm: 52, root: 45, scale: AEOLIAN, progression: [0, 5, 2, 6], chordSteps: 32, chordSize: 4,
+    pad: { type: 'triangle', cutoff: 1300, gain: 0.07, detune: 9 },
+    arp: { timbre: 'bell', density: 0.14, octave: 2, gain: 0.055, sixteenths: false },
+    bass: { gain: 0.12, type: 'sine', pulse: false }, drums: 0, melody: 0.16, reverb: 0.9,
+    space: { attack: 5, release: 6, shimmer: 0.85, sub: 0.12, twinkle: 0.045, breath: 0.03 },
+  },
 };
 
 const VICTORY: MoodDef = {
@@ -87,6 +127,17 @@ const VICTORY: MoodDef = {
 const DEFEAT: MoodDef = {
   ...MENU, bpm: 64, root: 50, scale: AEOLIAN, progression: [0, 5, 3, 4], arp: { ...MENU.arp, density: 0.25, timbre: 'glass' },
   pad: { ...MENU.pad, cutoff: 650 }, melody: 0.15, intro: 'lose',
+};
+/** Draw: suspended, unhurried Mixolydian; open voicings that neither celebrate nor mourn. */
+const DRAW: MoodDef = {
+  ...MENU, bpm: 70, root: 52, scale: MIXOLYDIAN, progression: [0, 6, 3, 0], chordSize: 3,
+  arp: { ...MENU.arp, density: 0.3, timbre: 'glass' }, pad: { ...MENU.pad, cutoff: 800 }, melody: 0.2, intro: 'draw',
+};
+/** Duel result: a bright, impartial celebration of the game itself (no single point of view). */
+const DUEL: MoodDef = {
+  ...MENU, bpm: 88, root: 53, scale: LYDIAN, progression: [0, 4, 1, 4], chordSize: 3,
+  arp: { ...MENU.arp, density: 0.5, timbre: 'bell' }, bass: { gain: 0.13, type: 'triangle', pulse: true }, drums: 0.35,
+  melody: 0.35, intro: 'duel',
 };
 
 /** MIDI note of scale degree d (any integer) above root. */
@@ -191,14 +242,27 @@ class Score {
     return this.synth.voice({ group: 'music', dest, gain, send: this.def.reverb, sendTo: this.synth.musicReverbIn });
   }
 
-  /** Victory / defeat opening gesture; returns when the loop should begin. */
-  private intro(kind: 'win' | 'lose', t: number): number {
+  /** Game-end opening gesture; returns when the loop should begin. */
+  private intro(kind: Intro, t: number): number {
     const d = this.def;
     const v = this.voice(this.out);
     if (kind === 'win') {
       const steps = [0, 2, 4, 7, 9, 11, 14];
       steps.forEach((deg, i) => pluckNote(v, 'bell', midiHz(degree(d, deg) + 12), t + i * 0.09, 0.09));
       this.pad(t + 0.5, [0, 2, 4, 7].map(x => degree(d, x)), 3.2, 0.3);
+      return t + 3.4;
+    }
+    if (kind === 'draw') {
+      // Rocking open fifths that settle on the tonic without a third.
+      [4, 0, 4, 0, 3, 0].forEach((deg, i) => pluckNote(v, 'glass', midiHz(degree(d, deg) + 12), t + i * 0.26, 0.09));
+      this.pad(t + 0.2, [0, 4, 7].map(x => degree(d, x) - 12), 3.2, 0.6);
+      return t + 3.6;
+    }
+    if (kind === 'duel') {
+      // Heraldic call on the fifth, then a bright rising arpeggio.
+      [4, 4, 4, 7].forEach((deg, i) => pluckNote(v, 'pluck', midiHz(degree(d, deg) + 12), t + i * 0.12, 0.12));
+      [0, 2, 4, 7, 9, 11].forEach((deg, i) => pluckNote(v, 'bell', midiHz(degree(d, deg) + 12), t + 0.6 + i * 0.08, 0.08));
+      this.pad(t + 0.6, [0, 2, 4, 7].map(x => degree(d, x)), 3, 0.3);
       return t + 3.4;
     }
     const steps = [7, 5, 4, 2, 0];
@@ -212,10 +276,12 @@ class Score {
     const p = this.def.pad;
     const v = this.voice(this.out);
     const g = v.gain(0);
-    const atk = attack > 0 ? attack : Math.min(1.6, dur * 0.35);
-    ahr(g.gain, t, p.gain, atk, Math.max(0.1, dur - atk), 1.8);
+    const sp = this.def.space;
+    const atk = attack > 0 ? attack : sp ? sp.attack : Math.min(1.6, dur * 0.35);
+    const rel = sp ? sp.release : 1.8;
+    ahr(g.gain, t, p.gain, atk, Math.max(0.1, dur - atk), rel);
     const lp = v.filter('lowpass', p.cutoff, 0.8, g);
-    const total = dur + 1.9;
+    const total = dur + rel + 0.1;
     v.lfo(0.08 + Math.random() * 0.08, p.cutoff * 0.35, lp.frequency, t, total);
     for (const n of notes) {
       const f = midiHz(n);
@@ -223,6 +289,57 @@ class Score {
         const o = v.osc(p.type, f, t, total, lp);
         o.detune.value = det + rnd() * 3;
       }
+    }
+  }
+
+  /**
+   * Deep-space layers under/over one chord: a sub drone, a cloud of high partials that each breathe on
+   * their own slow tremolo (the shimmer), and an airy band of "stellar wind" whose colour drifts.
+   * Everything swells in and out with the pad so consecutive chords crossfade into one endless bed.
+   */
+  private cosmos(t: number, chord: readonly number[], dur: number, sp: SpaceDef): void {
+    const total = dur + sp.release + 0.1;
+    const hold = Math.max(0.1, dur - sp.attack);
+    // Sub drone (kept above ~40 Hz so small speakers still imply it).
+    let subNote = chord[0] - 24;
+    while (subNote < 28) subNote += 12;
+    const sv = this.voice(this.out);
+    const sg = sv.gain(0);
+    ahr(sg.gain, t, sp.sub, sp.attack, hold, sp.release);
+    const sub = sv.osc('sine', midiHz(subNote), t, total, sg);
+    sv.lfo(0.05 + Math.random() * 0.05, 4, sub.detune, t, total);
+    // A fifth above the sub, very quiet: the "vastness" interval.
+    sv.osc('sine', midiHz(subNote + 7), t, total, sv.gain(0.28, sg));
+
+    // Shimmer: chord tones two octaves up plus their twelfths, root three octaves up.
+    if (sp.shimmer > 0) {
+      const v = this.synth.voice({ group: 'music', dest: this.out, gain: 1, send: 0.95, sendTo: this.synth.musicReverbIn });
+      const env = v.gain(0);
+      ahr(env.gain, t, 1, sp.attack * 1.2, hold, sp.release * 1.1);
+      const hp = v.filter('highpass', 900, 0.6, env);
+      const partials: number[] = [];
+      for (const n of chord) partials.push(n + 24, n + 31);
+      partials.push(chord[0] + 36);
+      for (let i = 0; i < partials.length; i++) {
+        const base = 0.0055 * sp.shimmer * (i === partials.length - 1 ? 0.7 : 1) * (0.7 + Math.random() * 0.6);
+        const pg = v.gain(base, hp);
+        // Each partial breathes independently (0..2×base) so the cloud glitters rather than drones.
+        v.lfo(0.06 + Math.random() * 0.3, base, pg.gain, t, total);
+        const o = v.osc('sine', midiHz(partials[i]), t, total, pg);
+        o.detune.value = (Math.random() * 2 - 1) * 5;
+        if (i % 2 === 0) v.lfo(0.1 + Math.random() * 0.15, 7, o.detune, t, total);
+      }
+    }
+
+    // Stellar wind: a slow, resonant band of pink noise drifting across the upper mids.
+    if (sp.breath > 0) {
+      const v = this.voice(this.out);
+      const g = v.gain(0);
+      ahr(g.gain, t, sp.breath, sp.attack, hold, sp.release);
+      const centre = 1400 + Math.random() * 1600;
+      const bp = v.filter('bandpass', centre, 5, g);
+      v.lfo(0.03 + Math.random() * 0.04, centre * 0.45, bp.frequency, t, total);
+      v.noise('pink', t, total, bp);
     }
   }
 
@@ -248,6 +365,7 @@ class Score {
       this.chord.length = 0;
       for (let i = 0; i < d.chordSize; i++) this.chord.push(degree(d, rootDeg + i * 2));
       this.pad(t, this.chord, d.chordSteps * sd);
+      if (d.space) this.cosmos(t, this.chord, d.chordSteps * sd, d.space);
       // Long bass root under each chord.
       const bv = this.voice(this.out);
       const g = bv.gain(0);
@@ -300,6 +418,12 @@ class Score {
       pluckNote(this.voice(this.arpBus), d.arp.timbre, midiHz(note), human() + s * sd * 0.5, vel);
     }
 
+    // Starlight: rare, very high glass twinkles (through the echo) over the space bed.
+    if (d.space && this.chord.length && Math.random() < d.space.twinkle) {
+      const note = this.chord[(Math.random() * this.chord.length) | 0] + 36 + (Math.random() < 0.3 ? 7 : 0);
+      pluckNote(this.voice(this.arpBus), 'glass', midiHz(note), human(), 0.018 + Math.random() * 0.018);
+    }
+
     // Occasional bell melody: a short random walk on the scale, resolving toward chord tones.
     if (step % 8 === 0 && this.melodyLeft === 0 && Math.random() < d.melody) this.melodyLeft = 3 + ((Math.random() * 3) | 0);
     if (this.melodyLeft > 0 && step % 2 === 0) {
@@ -347,18 +471,19 @@ export class Music {
     return this.key;
   }
 
-  /** Crossfades to a new mood. Same mood + biome again is a no-op. */
-  set(mode: MusicMode, biome: BiomeId = 'verdant', skipIntro = false): void {
+  /** Crossfades to a new mood (starting `delay` s from now, e.g. after a stinger). Same mood + biome again is a no-op. */
+  set(mode: ScoreMode, biome: BiomeId = 'verdant', skipIntro = false, delay = 0): void {
     const key = mode === 'battle' ? `battle:${biome}` : mode;
     if (key === this.key) return;
     this.key = key;
     const now = this.synth.now;
-    const sting = mode === 'victory' || mode === 'defeat';
+    const sting = END_MODES.includes(mode);
     if (this.current) this.current.fadeOut(now, sting ? 0.8 : 2.2);
     this.current = null;
     if (mode === 'off') return;
-    const def = mode === 'menu' ? MENU : mode === 'battle' ? BATTLE[biome] : mode === 'victory' ? VICTORY : DEFEAT;
-    this.current = new Score(this.synth, def, now + 0.05, skipIntro);
+    const def = mode === 'menu' ? MENU : mode === 'battle' ? BATTLE[biome] : mode === 'victory' ? VICTORY
+      : mode === 'defeat' ? DEFEAT : mode === 'draw' ? DRAW : DUEL;
+    this.current = new Score(this.synth, def, now + 0.05 + Math.max(0, delay), skipIntro);
     this.tick();
   }
 

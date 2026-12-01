@@ -37,6 +37,12 @@ export const F_DUST_ON_BOUNCE = 4;
 export const F_BOUNCE = 8;
 /** Additive particle that also paints a normal-blend colour body (keeps hue over bright skies). */
 export const F_BODY = 16;
+/**
+ * Pulled toward its own attractor point (ptx, pty) with a = pk / d² (capped at pk / pr²) instead of
+ * base gravity; dies on reaching radius pr (debris landing back on a planet, sparks swallowed by a
+ * black hole). Set via Particles.attract().
+ */
+export const F_ATTRACT = 32;
 
 /** Wind acceleration on drifting particles, px/s² per wind unit. */
 const WIND_DRIFT = 5.5;
@@ -50,6 +56,8 @@ export class Particles {
   rot!: Float32Array; vrot!: Float32Array;
   drag!: Float32Array; grav!: Float32Array; wind!: Float32Array;
   alpha!: Float32Array; seed!: Float32Array;
+  /** Attractor centre, strength (px³/s², a = pk / d²) and absorb radius (F_ATTRACT particles). */
+  ptx!: Float32Array; pty!: Float32Array; pk!: Float32Array; pr!: Float32Array;
   /** Sprite id, or packed terrain colour for debris. */
   spr!: Int32Array;
   kind!: Uint8Array; layer!: Uint8Array; flags!: Uint8Array;
@@ -92,6 +100,7 @@ export class Particles {
     this.rot = f32(this.rot); this.vrot = f32(this.vrot);
     this.drag = f32(this.drag); this.grav = f32(this.grav); this.wind = f32(this.wind);
     this.alpha = f32(this.alpha); this.seed = f32(this.seed);
+    this.ptx = f32(this.ptx); this.pty = f32(this.pty); this.pk = f32(this.pk); this.pr = f32(this.pr);
     this.spr = i32(this.spr);
     this.kind = u8(this.kind); this.layer = u8(this.layer); this.flags = u8(this.flags);
     this.capacity = capacity;
@@ -142,6 +151,21 @@ export class Particles {
     return n;
   }
 
+  /**
+   * Makes particle i fall toward (cx, cy) with surface acceleration `accel` at radius `r` (inverse-square
+   * beyond it) instead of base gravity. On reaching radius r it vanishes (debris settles and fades).
+   */
+  attract(i: number, cx: number, cy: number, r: number, accel: number): void {
+    if (i < 0) return;
+    this.flags[i] |= F_ATTRACT;
+    this.flags[i] &= ~F_BOUNCE;
+    this.grav[i] = 0;
+    this.wind[i] = 0;
+    this.ptx[i] = cx; this.pty[i] = cy;
+    this.pr[i] = r;
+    this.pk[i] = accel * r * r;
+  }
+
   private kill(i: number): void {
     const last = --this.count;
     if (i === last) return;
@@ -151,6 +175,7 @@ export class Particles {
     this.rot[i] = this.rot[last]; this.vrot[i] = this.vrot[last];
     this.drag[i] = this.drag[last]; this.grav[i] = this.grav[last]; this.wind[i] = this.wind[last];
     this.alpha[i] = this.alpha[last]; this.seed[i] = this.seed[last];
+    this.ptx[i] = this.ptx[last]; this.pty[i] = this.pty[last]; this.pk[i] = this.pk[last]; this.pr[i] = this.pr[last];
     this.spr[i] = this.spr[last]; this.kind[i] = this.kind[last]; this.layer[i] = this.layer[last]; this.flags[i] = this.flags[last];
   }
 
@@ -179,6 +204,22 @@ export class Particles {
       let nvx = (vx[i] + this.wind[i] * windAcc) * k;
       let nvy = (vy[i] + grav[i] * gravity * dt) * k;
       const px = x[i], py = y[i];
+      if (flags[i] & F_ATTRACT) {
+        const dx = this.ptx[i] - px, dy = this.pty[i] - py;
+        const r = this.pr[i];
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= r * r && a > 0.05) {
+          if (kind[i] !== P_DEBRIS) { this.kill(i--); continue; }
+          // Debris lands on the body's surface, rests briefly and fades.
+          flags[i] &= ~F_ATTRACT;
+          vx[i] = 0; vy[i] = 0; this.vrot[i] = 0; drag[i] = 0;
+          if (life[i] - a > 0.35) life[i] = a + 0.35;
+          continue;
+        }
+        const d = Math.sqrt(d2) || 1;
+        const acc = this.pk[i] / Math.max(d2, r * r) * dt / d;
+        nvx += dx * acc; nvy += dy * acc;
+      }
       let nx = px + nvx * dt, ny = py + nvy * dt;
       const kd = kind[i];
       if (terrain && (kd === P_DEBRIS || (kd === P_SPARK && flags[i] & F_BOUNCE) || kd === P_SHARD) && nvy > 0 && terrain.isSolid(nx, ny)) {

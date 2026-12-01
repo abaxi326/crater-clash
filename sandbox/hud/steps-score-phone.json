@@ -1,0 +1,12 @@
+[
+ {"wait": 1800},
+ {"eval": "__hud.auto(false); __hud.damage(1, 12); setTimeout(() => __hud.damage(1, 9), 150)"},
+ {"wait": 420},
+ {"shot": "shots/hudsm/phone-chip.png"},
+ {"eval": "__hud.picker(true)"},
+ {"wait": 900},
+ {"shot": "shots/hudsm/phone-picker.png"},
+ {"eval": "__hud.picker(false); __hud.last(0)"},
+ {"wait": 500},
+ {"shot": "shots/hudsm/phone-final.png"}
+]

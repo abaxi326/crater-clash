@@ -1,7 +1,8 @@
-// Sandbox: TankRenderer in isolation. ?scene=grid|zoom|anim  &debug=1 draws muzzlePoint()/turretPivot() dots.
+// Sandbox: TankRenderer in isolation. ?scene=grid|zoom|wear|crop|macro|anim  &debug=1 draws muzzlePoint()/turretPivot() dots.
 import type { TankDrawInfo } from '../src/contracts.ts';
 import { BIOMES, type BiomeId } from '../src/core/biomes.ts';
 import { muzzlePoint, turretPivot } from '../src/core/geometry.ts';
+import { FUEL_PER_GAME, WEAR_FULL_DAMAGE } from '../src/core/constants.ts';
 import { TEAMS } from '../src/core/teams.ts';
 import type { PlayerIndex, TankState } from '../src/core/types.ts';
 import { TankRenderer } from '../src/render/tanks.ts';
@@ -16,7 +17,7 @@ const dpr = Math.min(2, window.devicePixelRatio || 1);
 function makeTank(index: PlayerIndex, p: Partial<TankState> = {}): TankState {
   return {
     index, x: 0, y: 0, vy: 0, airborne: false, fallStartY: 0, tilt: 0, angle: index === 0 ? 45 : 135, power: 60,
-    hp: 100, maxHp: 100, shield: 0, fuel: 240, alive: true, weapon: 'ember',
+    score: 0, damageTaken: 0, shield: 0, burn: 0, fuel: FUEL_PER_GAME, alive: true, weapon: 'ember',
     ammo: {} as TankState['ammo'], moveDir: 0, treadPhase: 0, recoil: 0, hitFlash: 0,
     stats: { shots: 0, hits: 0, damageDealt: 0 }, ...p,
   };
@@ -41,6 +42,9 @@ let view = { x: 0, y: 0 };
 // One renderer per cell so per-tank spring state (keyed by index) doesn't collide in the grid.
 const renderers = new Map<Cell, TankRenderer>();
 
+/** Cosmetic battle wear (0..1, see tankWear()) expressed as damage taken. */
+const wear = (w: number): Partial<TankState> => ({ damageTaken: w * WEAR_FULL_DAMAGE });
+
 function band(biome: BiomeId, y0: number, y1: number): void { bands.push({ biome, y0, y1 }); }
 
 function buildGrid(): void {
@@ -57,10 +61,10 @@ function buildGrid(): void {
       [1, { angle: 135, recoil: 0.8 }, '135 recoil'],
       [0, { angle: 180, hitFlash: 0.8 }, '180 hitFlash'],
       [1, { angle: 120, shield: 45 }, 'shield'],
-      [0, { angle: 60, hp: 50 }, 'hp 50'],
-      [1, { angle: 150, hp: 20 }, 'hp 20', true, true],
-      [0, { angle: 30, alive: false, hp: 0 }, 'destroyed'],
-      [1, { angle: 110, hp: 80 }, 'active', true, false],
+      [0, { angle: 60, ...wear(0.4) }, 'wear 0.4'],
+      [1, { angle: 150, ...wear(0.9) }, 'wear 0.9', true, true],
+      [0, { angle: 30, ...wear(0.7) }, 'wear 0.7'],
+      [1, { angle: 110, ...wear(0.2) }, 'active', true, false],
     ];
     specs.forEach(([i, p, label, active, aiming], c) => {
       const x = (W / specs.length) * (c + 0.5);
@@ -75,9 +79,20 @@ function buildZoom(): void {
   band('cinder', 450, 900);
   const k = 1 / scale;
   cells.push({ tank: makeTank(0, { x: 400 * k, y: 330 * k, angle: 38 }), biome: 'verdant', label: 'azure', active: true, aiming: true });
-  cells.push({ tank: makeTank(1, { x: 1150 * k, y: 330 * k, angle: 150, hp: 45, shield: 30 }), biome: 'verdant', label: 'blaze shield' });
-  cells.push({ tank: makeTank(1, { x: 400 * k, y: 780 * k, angle: 120, hp: 25, tilt: 0.15 }), biome: 'cinder', label: 'blaze hp 25' });
-  cells.push({ tank: makeTank(0, { x: 1150 * k, y: 780 * k, angle: 60, alive: false, hp: 0 }), biome: 'cinder', label: 'wreck' });
+  cells.push({ tank: makeTank(1, { x: 1150 * k, y: 330 * k, angle: 150, ...wear(0.4), shield: 30 }), biome: 'verdant', label: 'blaze shield wear 0.4' });
+  cells.push({ tank: makeTank(1, { x: 400 * k, y: 780 * k, angle: 120, ...wear(0.7), tilt: 0.15 }), biome: 'cinder', label: 'blaze wear 0.7' });
+  cells.push({ tank: makeTank(0, { x: 1150 * k, y: 780 * k, angle: 60, ...wear(0.9) }), biome: 'cinder', label: 'azure wear 0.9' });
+}
+
+/** Battle-wear tiers side by side at 4x: wear 0 / 0.4 / 0.7 / 0.9 (&biome=). */
+function buildWear(): void {
+  scale = 4;
+  const b = (params.get('biome') as BiomeId) ?? 'verdant';
+  band(b, 0, 900);
+  const k = 1 / scale;
+  [0, 0.4, 0.7, 0.9].forEach((w, i) => {
+    cells.push({ tank: makeTank((i % 2) as PlayerIndex, { x: (200 + i * 400) * k, y: 560 * k, angle: i % 2 ? 140 : 40, ...wear(w) }), biome: b, label: `wear ${w}` });
+  });
 }
 
 function buildAnim(): void {
@@ -115,7 +130,7 @@ function buildAnim(): void {
   // Falls and lands repeatedly.
   const ground = 780 * k;
   cells.push({
-    tank: makeTank(0, { x: 1150 * k, y: ground, angle: 70, hp: 30 }), biome: 'lunar', label: 'fall',
+    tank: makeTank(0, { x: 1150 * k, y: ground, angle: 70, ...wear(0.7) }), biome: 'lunar', label: 'fall',
     tick: (t, time, dt) => {
       const ph = time % 2.4;
       if (ph < 1.2) { t.airborne = false; t.y = ground; t.vy = 0; return; }
@@ -132,10 +147,10 @@ function buildMacro(): void {
   const b = (params.get('biome') as BiomeId) ?? 'verdant';
   band(b, 0, 900);
   const k = 1 / scale;
-  const hp = Number(params.get('hp') ?? 100);
+  const w = Number(params.get('wear') ?? 0);
   const angle = Number(params.get('angle') ?? 35);
-  cells.push({ tank: makeTank(0, { x: 400 * k, y: 640 * k, angle, hp, recoil: Number(params.get('recoil') ?? 0) }), biome: b, label: '', active: true, aiming: true });
-  cells.push({ tank: makeTank(1, { x: 1200 * k, y: 640 * k, angle: 180 - angle, hp: Math.min(hp, 30) }), biome: b, label: '' });
+  cells.push({ tank: makeTank(0, { x: 400 * k, y: 640 * k, angle, ...wear(w), recoil: Number(params.get('recoil') ?? 0) }), biome: b, label: '', active: true, aiming: true });
+  cells.push({ tank: makeTank(1, { x: 1200 * k, y: 640 * k, angle: 180 - angle, ...wear(Math.max(w, 0.9)) }), biome: b, label: '' });
 }
 
 /** 3x crop: angle sweep on frost, states on lunar. */
@@ -149,10 +164,10 @@ function buildCrop(): void {
   });
   const states: [Partial<TankState>, string][] = [
     [{ tilt: -0.3, angle: 70, recoil: 0.7 }, 'tilt -0.3 recoil'],
-    [{ tilt: 0.3, angle: 110, hp: 55 }, 'tilt +0.3 hp 55'],
+    [{ tilt: 0.3, angle: 110, ...wear(0.4) }, 'tilt +0.3 wear 0.4'],
     [{ angle: 40, shield: 45, hitFlash: 0.6 }, 'shield hit'],
-    [{ angle: 150, hp: 20, hitFlash: 0.5 }, 'hp 20 flash'],
-    [{ angle: 60, alive: false, hp: 0 }, 'destroyed'],
+    [{ angle: 150, ...wear(0.9), hitFlash: 0.5 }, 'wear 0.9 flash'],
+    [{ angle: 60, ...wear(0.7) }, 'wear 0.7'],
   ];
   states.forEach(([p, label], i) => {
     cells.push({ tank: makeTank(((i + 1) % 2) as PlayerIndex, { x: (160 + i * 320) * k, y: 810 * k, ...p }), biome: 'lunar', label });
@@ -161,6 +176,7 @@ function buildCrop(): void {
 
 if (scene === 'zoom') buildZoom();
 else if (scene === 'crop') buildCrop();
+else if (scene === 'wear') buildWear();
 else if (scene === 'macro') buildMacro();
 else if (scene === 'anim') buildAnim();
 else buildGrid();

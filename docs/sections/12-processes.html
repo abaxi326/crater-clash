@@ -1,0 +1,1120 @@
+<section id="processes" data-title="System &amp; process view">
+<h2 id="proc-title">System &amp; process view: frontend, backend and how everything communicates</h2>
+
+<p class="lead">This chapter answers three questions engineers ask first about any app: <b>is there a frontend and a backend?</b>,
+<b>which processes and threads run the game?</b>, and <b>how do they talk to each other?</b> The short answers are
+<em>no backend</em>, <em>one JavaScript thread plus the browser's own helpers</em>, and <em>mostly plain function calls</em>.
+The rest of the chapter makes each answer precise, step by step, with the real function names from <code>src/</code>
+and timings measured on this machine.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>0</b><span>runtime network calls: no <code>fetch</code>, XHR, WebSocket or beacon in <code>src/</code></span></div>
+  <div class="kpi"><b>1</b><span>JavaScript thread runs everything (no Web Workers, no AudioWorklet)</span></div>
+  <div class="kpi"><b>2</b><span>browser storage keys: one in <code>localStorage</code>, one in <code>sessionStorage</code></span></div>
+  <div class="kpi"><b>~2.0 ms</b><span>main-thread JS per frame, measured (of a ~9.1 ms frame interval)</span></div>
+  <div class="kpi"><b>10</b><span>WebGL2 full-screen passes per frame on the <code>high</code> tier</span></div>
+  <div class="kpi"><b>5180 / 4180 / 8080</b><span>ports: Vite dev, Vite preview, Docker (nginx on 80 inside)</span></div>
+</div>
+
+<div class="callout tip"><p><b>How to read this chapter.</b> Sections 1 to 3 build the mental model (system context, processes and threads,
+channels). Section 4 replays six concrete scenarios as sequence diagrams. Section 5 covers the processes you run as a developer,
+and section 6 shows where a frame's time actually goes. The live <code>events</code> lab in section 3 lets you watch the main
+channel, the <code>EventBus</code>, in real time.</p></div>
+
+<!-- ============================================================================================ -->
+<h3 id="proc-frontend-backend">1. Is there a frontend and a backend?</h3>
+
+<p><b>No backend.</b> Crater Clash is a 100% client-side application. Everything the game does at run time (physics, CPU opponent,
+rendering, sound synthesis, menus, settings) happens inside the player's browser tab. The only server is a <b>static file host</b>
+that delivers <code>index.html</code>, the JavaScript and CSS bundles and two font files over HTTP, once, when the page loads.
+After that the game would keep running if the server disappeared.</p>
+
+<ul>
+  <li><b>Development:</b> the Vite dev server (a Node.js process) on <code>http://127.0.0.1:5180</code>
+  (<code>server: { host: '127.0.0.1', port: 5180, strictPort: true }</code> in <code>vite.config.ts</code>).</li>
+  <li><b>Production:</b> nginx inside the Docker image serves the files that <code>npm run build</code> wrote to <code>dist/</code>
+  (<code>docker/nginx.conf</code>, <code>root /usr/share/nginx/html</code>).</li>
+  <li><b>No</b> REST or GraphQL API, no database, no accounts, no matchmaking, no telemetry, no analytics. Two-player
+  <em>duel</em> mode is hot-seat: both humans share one device and one <code>Game</code> instance.</li>
+</ul>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  P(["Player"])
+  subgraph DEV["Player's device"]
+    subgraph BR["Web browser"]
+      APP["Crater Clash&lt;br/&gt;(all game logic, rendering,&lt;br/&gt;audio, UI in one tab)"]
+      LS[("localStorage&lt;br/&gt;crater-clash:settings:v1")]
+      SS[("sessionStorage&lt;br/&gt;cc.gameMode")]
+    end
+    SCR(["Display"])
+    SPK(["Speakers"])
+  end
+  subgraph HOST["Static file host (one of)"]
+    VITE["Vite dev server&lt;br/&gt;Node, :5180"]
+    NGX["nginx in Docker&lt;br/&gt;:80 inside, :8080 outside"]
+  end
+  P -- "keyboard, mouse, touch" --> APP
+  APP -- "frames" --> SCR
+  APP -- "PCM audio" --> SPK
+  APP &lt;-- "get / set (sync JS API)" --> LS
+  APP &lt;-- "get / set" --> SS
+  HOST -- "HTTP GET once at load:&lt;br/&gt;HTML, JS, CSS, 2 fonts" --> APP
+</pre>
+<figcaption>System context. The one arrow that crosses the network goes <em>from</em> the host <em>to</em> the browser, once, at page
+load. Nothing ever flows back to a server. In development Vite additionally opens a hot-module-reload WebSocket (section 3);
+that is tooling injected by Vite, not code from <code>src/</code>.</figcaption>
+</figure>
+
+<h4 id="proc-proof">The proof: grepping <code>src/</code> for every way a page can talk to the outside</h4>
+
+<p>A claim like "no backend" should be checked, not trusted. The command below searches every source file for each browser API that
+can send or receive data outside the tab, or start another thread:</p>
+
+<pre><code class="language-bash">grep -rnE '\bfetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|\bWorker\b|SharedWorker|serviceWorker|
+  OffscreenCanvas|postMessage|BroadcastChannel|indexedDB|sessionStorage|localStorage|AudioWorklet|audioWorklet|import\(' src/</code></pre>
+
+<table class="data">
+<thead><tr><th>API</th><th class="num">Hits in <code>src/</code></th><th>Where</th><th>Verdict</th></tr></thead>
+<tbody>
+<tr><td><code>fetch(</code>, <code>XMLHttpRequest</code></td><td class="num">0</td><td>&ndash;</td><td>No HTTP API calls at run time</td></tr>
+<tr><td><code>WebSocket</code>, <code>EventSource</code></td><td class="num">0</td><td>&ndash;</td><td>No push channel from any server</td></tr>
+<tr><td><code>navigator.sendBeacon</code></td><td class="num">0</td><td>&ndash;</td><td>No telemetry or analytics</td></tr>
+<tr><td><code>Worker</code>, <code>SharedWorker</code>, <code>serviceWorker</code></td><td class="num">0</td><td>&ndash;</td><td>No extra JS threads, no offline cache layer</td></tr>
+<tr><td><code>postMessage</code>, <code>BroadcastChannel</code></td><td class="num">0</td><td>&ndash;</td><td>No cross-thread or cross-tab messaging</td></tr>
+<tr><td><code>AudioWorklet</code></td><td class="num">0</td><td>&ndash;</td><td>All sound is built from native WebAudio nodes</td></tr>
+<tr><td><code>indexedDB</code></td><td class="num">0</td><td>&ndash;</td><td>No large client-side database</td></tr>
+<tr><td>dynamic <code>import(</code></td><td class="num">0</td><td>&ndash;</td><td>The game loads as one static module graph (the docs portal is the one that lazy-loads Mermaid)</td></tr>
+<tr><td><code>OffscreenCanvas</code></td><td class="num">2</td><td><code>src/render/sprites.ts</code> (<code>makeCanvas</code>)</td><td>Only a fallback when <code>document</code> is undefined (headless use); in the browser sprites are ordinary <code>&lt;canvas&gt;</code> elements. Never transferred to a worker</td></tr>
+<tr><td><code>localStorage</code></td><td class="num">2</td><td><code>src/core/settings.ts</code> (<code>loadSettings</code>, <code>saveSettings</code>)</td><td>The only persistent state: the <code>Settings</code> object as JSON</td></tr>
+<tr><td><code>sessionStorage</code></td><td class="num">2</td><td><code>src/ui/menus/setupScreen.ts</code> (<code>loadMode</code>, <code>saveMode</code>)</td><td>Remembers the last chosen game mode for the tab's lifetime</td></tr>
+</tbody>
+</table>
+
+<p>The search for timers and frame callbacks (<code>setTimeout|setInterval|requestAnimationFrame</code>) finds the main loop in
+<code>src/main.ts</code>, two one-frame focus helpers in the HUD and menus, and four timers in <code>src/audio/</code>; they are all
+on the same main thread and appear in the channel table of section 3.</p>
+
+<h4 id="proc-assets">What the static host actually delivers</h4>
+
+<p>The production build (<code>npm run build</code> &rarr; <code>dist/</code>) is the entire "server side". The game page
+(<code>dist/index.html</code>) references these files; sizes are from the build in this workspace at the time of writing:</p>
+
+<table class="data">
+<thead><tr><th>File</th><th class="num">Raw</th><th class="num">gzip</th><th>Contents</th><th>nginx cache rule</th></tr></thead>
+<tbody>
+<tr><td><code>index.html</code></td><td class="num">2.0 KB</td><td class="num">&ndash;</td><td>Three mount points <code>#stage</code>, <code>#hud</code>, <code>#overlay</code>; font preloads; one module script</td><td><code>no-cache</code> (revalidate)</td></tr>
+<tr><td><code>assets/main-*.js</code></td><td class="num">488 KB</td><td class="num">164 KB</td><td>Shell, renderer, audio, UI</td><td rowspan="5"><code>max-age=31536000, immutable</code> (content-hashed names)</td></tr>
+<tr><td><code>assets/game-*.js</code></td><td class="num">48 KB</td><td class="num">17 KB</td><td>Simulation chunk</td></tr>
+<tr><td><code>assets/terrainGen-*.js</code>, <code>assets/bodies-*.js</code></td><td class="num">21 + 14 KB</td><td class="num">&ndash;</td><td>Shared chunks (also used by the docs page), modulepreloaded</td></tr>
+<tr><td><code>assets/modulepreload-polyfill-*.js</code></td><td class="num">0.7 KB</td><td class="num">&ndash;</td><td>Vite helper</td></tr>
+<tr><td><code>assets/main-*.css</code></td><td class="num">115 KB</td><td class="num">23 KB</td><td>HUD, menus, base tokens</td></tr>
+<tr><td><code>fonts/*.woff2</code></td><td class="num">37 + 32 KB</td><td class="num">&ndash;</td><td>DM Sans and Outfit variable fonts</td><td><code>max-age=2592000</code> (30 days)</td></tr>
+</tbody>
+</table>
+
+<p class="muted small">There are no images, sprite sheets or audio files: every pixel and every sound is generated in code at run time.
+The hashes in the file names change on every build; the shared chunks exist because Vite builds the game and this portal as two
+pages of one build (<code>rollupOptions.input</code> in <code>vite.config.ts</code>).</p>
+
+<h4 id="proc-compare">Compared with a typical client/server game</h4>
+
+<table class="data">
+<thead><tr><th>Concern</th><th>Typical online multiplayer game</th><th>Crater Clash</th></tr></thead>
+<tbody>
+<tr><td>Who owns the truth</td><td>Authoritative game server; clients predict and reconcile</td><td><code>Game</code> in the tab (<code>src/sim/game.ts</code>) is the only writer of <code>GameState</code></td></tr>
+<tr><td>Transport</td><td>WebSocket / UDP, tick-rate snapshots, delta compression</td><td>None at run time. Inside the tab: function calls and a synchronous <code>EventBus</code></td></tr>
+<tr><td>Second player</td><td>Remote client via matchmaking service</td><td>CPU planner (<code>planShot</code>, same thread) or a second human on the same device</td></tr>
+<tr><td>Persistence</td><td>Database: accounts, progress, leaderboards</td><td><code>localStorage</code>: 10 settings fields as JSON (178 bytes with the defaults)</td></tr>
+<tr><td>Latency budget</td><td>Network RTT (30&ndash;150 ms) plus server tick</td><td>A key press mutates the state inside the DOM event handler; the result is on screen at the next frame (<td>Input is applied in the next frame (&le; one frame interval)</td>le; one frame interval)</td></tr>
+<tr><td>Cheating</td><td>Server validation needed</td><td>Not a concern: nothing is shared</td></tr>
+<tr><td>Offline play</td><td>Usually impossible</td><td>Works once the page has loaded</td></tr>
+<tr><td>Running cost</td><td>Servers scale with players</td><td>A static host (or a CDN) with cacheable files</td></tr>
+<tr><td>Determinism</td><td>Needed for lockstep / replay, often hard</td><td>Seeded RNG and a fixed 1/240 s step; used by the CPU planner and the aim guide, not for networking</td></tr>
+</tbody>
+</table>
+
+<div class="callout note"><p><b>Why "frontend" still has layers.</b> Even without a backend, the client is structured like a small
+system: a <em>model</em> (<code>src/sim</code> + <code>src/core</code>, DOM-free and testable in Node), several <em>views</em>
+(<code>src/render</code>, <code>src/audio</code>, <code>src/ui</code>) and a <em>controller/shell</em> (<code>src/main.ts</code>).
+The simulation is so independent of the browser that <code>npm test</code> runs it directly in Node (section 5). In that sense the
+simulation is the "backend" of the tab, and the boundary between them is the typed contract file <code>src/contracts.ts</code>.</p></div>
+
+<!-- ============================================================================================ -->
+<h3 id="proc-threads">2. Process and thread view of the running app</h3>
+
+<p>"No backend" does not mean "one process". A modern browser splits every tab across several operating-system processes, and the
+game's work lands on a few of their threads. The model below uses <b>Chromium</b> (Chrome, Edge) as the reference because the QA
+harnesses run it; Firefox and Safari have the same roles under different names. On this machine Chrome reports its WebGL renderer as
+<code>ANGLE (Intel, Intel(R) Arc(TM) Pro 140T GPU ... Direct3D11 ...)</code>, so WebGL2 calls end up as Direct3D 11 in the GPU process.</p>
+
+<ol>
+  <li><b>Browser process.</b> Window, tabs, navigation, permissions, and the storage backend that persists <code>localStorage</code> to disk.</li>
+  <li><b>Network service.</b> Performs the HTTP requests for the page's files at load time. Idle afterwards.</li>
+  <li><b>Renderer process</b> (one per site, sandboxed). Runs Blink and V8. Its <b>main thread</b> executes <em>all</em> of the game's
+  JavaScript: DOM events, <code>requestAnimationFrame</code> callbacks, timers, simulation, Canvas2D command recording, WebGL calls
+  and DOM updates for the HUD and menus. Its <b>compositor thread</b> combines the canvas layer with the HUD/menu DOM layers and
+  runs compositor-only animations. Its <b>WebAudio rendering thread</b> (real-time priority) runs the audio node graph the main
+  thread built.</li>
+  <li><b>GPU process.</b> Receives command buffers from the renderer: rasterises the accelerated 2D canvas, executes the WebGL2 post-FX
+  passes, composites the final frame (Viz) and presents it on the display.</li>
+  <li><b>Audio service</b> (a utility process in Chromium). Owns the output device stream; it pulls the PCM blocks rendered by the
+  WebAudio thread.</li>
+</ol>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  subgraph BRP["Browser process"]
+    UIB["Tab UI, navigation"]
+    STO[("DOM storage backend&lt;br/&gt;(localStorage on disk)")]
+  end
+  subgraph NET["Network service"]
+    HTTP["HTTP fetch of&lt;br/&gt;HTML, JS, CSS, fonts"]
+  end
+  subgraph RP["Renderer process (sandboxed)"]
+    subgraph MT["Main thread: ALL game JavaScript"]
+      LOOP["loop() / tick()&lt;br/&gt;src/main.ts"]
+      SIM["Game.update&lt;br/&gt;src/sim"]
+      REC["Renderer.render&lt;br/&gt;Canvas2D recording"]
+      GLC["PostFx.render&lt;br/&gt;WebGL2 calls"]
+      AUD["AudioEngine.update&lt;br/&gt;nodes + AudioParam automation"]
+      DOM["Hud / Menus / Input&lt;br/&gt;DOM + events"]
+    end
+    COMP["Compositor thread&lt;br/&gt;layers: canvas + #hud + #overlay"]
+    WA["WebAudio rendering thread&lt;br/&gt;(real-time, 128-frame quanta)"]
+  end
+  subgraph GPUP["GPU process"]
+    RAST["Canvas2D raster (Skia)"]
+    WGL["WebGL2 execution&lt;br/&gt;ANGLE to D3D11 here"]
+    VIZ["Display compositor (Viz)&lt;br/&gt;present at vsync"]
+  end
+  subgraph AS["Audio service"]
+    DEVOUT["Output device stream"]
+  end
+  HTTP -- "bytes (IPC)" --> MT
+  DOM -- "localStorage.setItem (IPC)" --> STO
+  REC -- "2D command buffer" --> RAST
+  GLC -- "GL command buffer" --> WGL
+  RAST --> WGL
+  MT -- "commit" --> COMP
+  COMP -- "compositor frame" --> VIZ
+  WGL --> VIZ
+  VIZ -- "BeginFrame (vsync)" --> LOOP
+  AUD -- "graph edits, param events" --> WA
+  WA -- "PCM blocks" --> DEVOUT
+</pre>
+<figcaption>Processes (outer boxes) and threads (inner boxes) while a match runs. Every arrow is asynchronous message passing
+implemented by the browser; the game never sees it. From the game's point of view there is exactly <em>one</em> thread, and all the
+module-to-module communication of section 3 is ordinary synchronous JavaScript on that thread.</figcaption>
+</figure>
+
+<h4 id="proc-where">Which code runs where</h4>
+
+<table class="data">
+<thead><tr><th>Process / thread</th><th>Game code or work</th><th>Driven by</th></tr></thead>
+<tbody>
+<tr><td>Renderer: main thread</td><td><code>src/main.ts</code> (<code>loop</code>, <code>tick</code>, <code>onEvent</code>, <code>actions</code>),
+<code>Game.update</code> and the CPU planner (<code>src/sim/*</code>), <code>RendererCore.render</code> and every <code>src/render</code> module,
+<code>PostFx.render</code> (issues GL calls), <code>AudioEngine</code> with <code>Synth</code>, <code>Sfx</code>, <code>Loops</code>, <code>Music</code>
+(build nodes, schedule parameters), <code>Hud</code>, <code>Menus</code>, <code>Input</code></td>
+<td><code>requestAnimationFrame</code>, DOM events, <code>setTimeout</code>/<code>setInterval</code>, <code>ResizeObserver</code></td></tr>
+<tr><td>Renderer: compositor thread</td><td>No game code. Layers the visible canvas (scene or post-FX output) under the <code>#hud</code> and <code>#overlay</code> DOM</td><td>Main-thread commits, vsync</td></tr>
+<tr><td>Renderer: WebAudio rendering thread</td><td>No game JS. Executes the native nodes the game created: oscillators, buffer sources, <code>BiquadFilter</code>s, the <code>ConvolverNode</code> reverb and the two <code>DynamicsCompressor</code>s (glue, limiter) built by <code>Synth</code></td><td>The audio device clock (<code>AudioContext.currentTime</code>)</td></tr>
+<tr><td>GPU process</td><td>Rasterising the 2D scene canvas (class <code>cc-scene</code>), the terrain layer's <code>putImageData</code> dirty rects and the sprite canvases; the bloom and composite shader passes from <code>src/render/postfx/shaders.ts</code>; final composition</td><td>Command buffers from the renderer</td></tr>
+<tr><td>Network service</td><td>Loading the files listed in section 1</td><td>Page load only</td></tr>
+<tr><td>Browser process</td><td>Persisting <code>crater-clash:settings:v1</code></td><td><code>saveSettings</code></td></tr>
+</tbody>
+</table>
+
+<h4 id="proc-single-thread">Why everything fits on one JavaScript thread</h4>
+
+<p>There are no Web Workers, no transferred <code>OffscreenCanvas</code> and no <code>AudioWorklet</code>. That is a deliberate
+trade-off, and the measurements in section 6 back it up:</p>
+
+<div class="cards">
+  <div class="card"><h4 id="proc-card-cheap">The work is small</h4><p>Measured over about 1,100 frames: the simulation averages
+  <b>0.12 ms</b> per frame and all main-thread game JS about <b>2.0 ms</b>. A worker could not make a 2 ms frame noticeably faster.</p></div>
+  <div class="card"><h4 id="proc-card-shared">State is shared, not copied</h4><p>The renderer, audio and HUD read <code>GameState</code>
+  directly, including the 1920&times;1080 terrain bitmap (8.3 MB). Across a worker boundary that would need copying, transferring, or a
+  <code>SharedArrayBuffer</code> (which requires cross-origin isolation headers on the host).</p></div>
+  <div class="card"><h4 id="proc-card-sync">Events must be synchronous</h4><p>A hit-stop must freeze the very next frame, and a crater
+  glow must appear in the same frame the crater was carved. Synchronous dispatch on one thread guarantees both for free.</p></div>
+  <div class="card"><h4 id="proc-card-spike">The one spike is bounded</h4><p>The CPU opponent's <code>planShot</code> (<code>src/sim/ai.ts</code>)
+  runs inside <code>Game.update</code> (stage <code>CPU_PLAN</code>) under a deterministic work budget. It is the largest single call
+  measured (21&ndash;27 ms, once per CPU turn) and the natural candidate for a worker if it ever grows.</p></div>
+</div>
+
+<h4 id="proc-swimlane">One frame across threads and processes</h4>
+
+<figure>
+<svg viewBox="0 0 780 300" role="img" aria-label="Timeline of one frame across main thread, compositor, GPU process and audio thread" style="width:100%;max-width:780px">
+  <defs>
+    <marker id="procArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#cfd8e3"/></marker>
+  </defs>
+  <g font-family="sans-serif" font-size="11.5" fill="#eef2f6">
+    <text x="10" y="58" font-weight="700">Main thread</text>
+    <text x="10" y="118" font-weight="700">Compositor</text>
+    <text x="10" y="178" font-weight="700">GPU process</text>
+    <text x="10" y="238" font-weight="700">Audio thread</text>
+    <line x1="120" y1="80" x2="770" y2="80" stroke="#2a3644"/>
+    <line x1="120" y1="140" x2="770" y2="140" stroke="#2a3644"/>
+    <line x1="120" y1="200" x2="770" y2="200" stroke="#2a3644"/>
+    <line x1="140" y1="26" x2="140" y2="262" stroke="#ffc457" stroke-dasharray="4 4"/>
+    <line x1="686" y1="26" x2="686" y2="262" stroke="#ffc457" stroke-dasharray="4 4"/>
+    <text x="144" y="20" fill="#ffc457">rAF callback: loop(now)</text>
+    <text x="580" y="20" fill="#ffc457">next rAF (+9.1 ms)</text>
+    <rect x="140" y="40" width="4" height="28" rx="1" fill="#7fd6ff"><title>time.step + input.update: about 0.01 ms</title></rect>
+    <rect x="145" y="40" width="8" height="28" rx="2" fill="#7dffb0"><title>game.update: 0.12 ms average</title></rect>
+    <rect x="154" y="40" width="81" height="28" rx="2" fill="#3fc1ff"><title>renderer.render, Canvas2D recording: about 1.35 ms</title></rect>
+    <rect x="236" y="40" width="27" height="28" rx="2" fill="#ff7448"><title>PostFx.render, texture upload + 10 passes: 0.45 ms</title></rect>
+    <rect x="264" y="40" width="3" height="28" rx="1" fill="#c79bff"><title>audio.update: 0.03 ms</title></rect>
+    <rect x="268" y="40" width="5" height="28" rx="1" fill="#ffd36e"><title>hud.update + menus.update: 0.08 ms</title></rect>
+    <text x="154" y="35" font-size="10.5">renderer.render 1.8 ms (incl. post-FX)</text>
+    <text x="282" y="58" font-size="10.5" fill="#9fb0c2">then style/layout/paint of changed DOM, commit, idle until the next frame</text>
+    <rect x="300" y="100" width="40" height="28" rx="2" fill="#3a4a5c"><title>composite layers</title></rect>
+    <text x="346" y="118" font-size="10.5" fill="#9fb0c2">layer tree: canvas + #hud + #overlay</text>
+    <rect x="170" y="160" width="90" height="28" rx="2" fill="#2f6f99"><title>rasterise 2D canvas commands</title></rect>
+    <rect x="262" y="160" width="60" height="28" rx="2" fill="#a24d33"><title>bloom + composite shader passes</title></rect>
+    <rect x="345" y="160" width="40" height="28" rx="2" fill="#3a4a5c"><title>Viz composite + present</title></rect>
+    <text x="392" y="178" font-size="10.5" fill="#9fb0c2">present at vsync</text>
+    <g fill="#5b3f86">
+      <rect x="140" y="220" width="22" height="28" rx="2"/><rect x="164" y="220" width="22" height="28" rx="2"/><rect x="188" y="220" width="22" height="28" rx="2"/>
+      <rect x="300" y="220" width="22" height="28" rx="2"/><rect x="460" y="220" width="22" height="28" rx="2"/><rect x="620" y="220" width="22" height="28" rx="2"/>
+    </g>
+    <text x="330" y="238" font-size="10.5" fill="#9fb0c2">128-sample quanta on the device clock (2.67 ms each at 48 kHz)</text>
+    <path d="M195,68 C200,120 196,140 200,160" fill="none" stroke="#cfd8e3" stroke-width="1.4" marker-end="url(#procArrow)"/>
+    <path d="M265,68 C280,140 296,190 306,220" fill="none" stroke="#c79bff" stroke-width="1.4" marker-end="url(#procArrow)"/>
+    <text x="120" y="288" font-size="10.5" fill="#9fb0c2">Main-thread block widths are to scale (1 ms = 60 px, measured averages, section 6); the other lanes are schematic.</text>
+  </g>
+</svg>
+<figcaption>Time flows to the right. The main thread finishes all game work in about 2 ms; the GPU process consumes the command
+buffers in parallel and presents at the next vsync; the audio thread runs continuously on its own clock and only receives parameter
+changes and new nodes from <code>audio.update</code> and <code>audio.handleEvent</code>. Hover a block for its label.</figcaption>
+</figure>
+
+<!-- ============================================================================================ -->
+<h3 id="proc-channels">3. Communication channels</h3>
+
+<p>Inside the tab, modules communicate over a small, fixed set of channels. The table lists every one of them, from the most used
+(direct calls) to the dev-only ones. "Sync" means the caller waits for the callee to return on the same thread; "async" means the
+message is queued and handled later, possibly on another thread or process.</p>
+
+<table class="data">
+<thead><tr><th>#</th><th>Channel</th><th>From &rarr; to</th><th>Sync?</th><th>Data</th><th>Code</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Typed direct calls</td><td>Shell, <code>Input</code>, HUD dock &rarr; <code>Game</code>, <code>Renderer</code>, <code>AudioEngine</code>, <code>Hud</code>, <code>Menus</code></td><td>sync</td><td>Method arguments (<code>setAngle</code>, <code>fire</code>, <code>render</code>, <code>setMusic</code> ...)</td><td><code>src/contracts.ts</code> interfaces, wired in <code>src/main.ts</code></td></tr>
+<tr><td>2</td><td>State pull</td><td><code>GameState</code> &rarr; renderer, audio, HUD, menus</td><td>sync (read)</td><td>The live state object, read every frame, never written</td><td><code>game.state</code> passed to <code>render</code>, <code>update</code></td></tr>
+<tr><td>3</td><td><code>EventBus</code></td><td><code>Game</code> (and <code>src/sim/weapons.ts</code> via <code>ctx.emit</code>) &rarr; <code>onEvent</code> &rarr; renderer, FX, audio, HUD, menus</td><td>sync</td><td>33 <code>GameEvent</code> variants</td><td><code>src/core/events.ts</code>; subscriber <code>game.events.on(onEvent)</code></td></tr>
+<tr><td>4</td><td>DOM events</td><td>Browser &rarr; <code>Input</code>, HUD controls, menu screens</td><td>async (queued task)</td><td><code>keydown</code>, <code>pointer*</code>, <code>wheel</code>, <code>click</code>, <code>blur</code>, <code>visibilitychange</code></td><td><code>Input.attach</code> in <code>src/ui/input.ts</code>; <code>src/ui/hud/dock.ts</code>; <code>Menus</code> capture-phase <code>keydown</code></td></tr>
+<tr><td>5</td><td><code>UiActions</code> callbacks</td><td>HUD, menus &rarr; shell</td><td>sync</td><td><code>startMatch</code>, <code>rematch</code>, <code>quitToMenu</code>, <code>pause</code>, <code>resume</code>, <code>applySettings</code>, <code>getSettings</code>, <code>uiSound</code>, <code>thumbnail</code></td><td><code>const actions: UiActions</code> in <code>src/main.ts</code></td></tr>
+<tr><td>6</td><td><code>InputDeps</code> callbacks</td><td><code>Input</code> &rarr; shell, HUD</td><td>sync</td><td><code>onPause</code>, <code>onToggleWeapons</code>, <code>isBlocked</code>, <code>screenToWorld</code></td><td><code>new Input({...})</code> in <code>src/main.ts</code></td></tr>
+<tr><td>7</td><td><code>requestAnimationFrame</code></td><td>Browser (vsync) &rarr; <code>loop(now)</code></td><td>async</td><td>A high-resolution timestamp</td><td><code>src/main.ts</code>; paused on <code>visibilitychange</code></td></tr>
+<tr><td>8</td><td><code>FxHooks</code> &rarr; <code>TimeControl</code></td><td>FX, camera &rarr; frame clock &rarr; sim</td><td>sync write, read next frame</td><td><code>hitStop(s)</code>, <code>slowMo(scale, s)</code>; becomes <code>simDt</code></td><td><code>this.hooks</code> in <code>src/render/core/rendererCore.ts</code>; <code>src/core/time.ts</code></td></tr>
+<tr><td>9</td><td>Canvas &rarr; WebGL texture</td><td>2D scene canvas &rarr; WebGL2 context &rarr; GPU</td><td>async (GPU)</td><td>The full scene image every frame</td><td><code>PostFx.upload</code>: <code>texImage2D</code> on resize, else <code>texSubImage2D</code> (<code>src/render/postfx.ts</code>)</td></tr>
+<tr><td>10</td><td>WebAudio graph + automation</td><td>Main thread &rarr; audio rendering thread</td><td>async</td><td>New nodes, <code>connect</code>, <code>AudioParam</code> events (<code>setValueAtTime</code>, <code>setTargetAtTime</code> via <code>glide</code>)</td><td><code>src/audio/synth.ts</code>, <code>audio.ts</code>, <code>sfx.ts</code>, <code>loops.ts</code></td></tr>
+<tr><td>11</td><td>Audio timers</td><td>Main-thread timers &rarr; audio scheduling code</td><td>async</td><td>Music lookahead every 90 ms (450 ms hidden); housekeeping every 250 ms; 85 ms score-chime gather</td><td><code>Music.tick</code> (<code>src/audio/music.ts</code>), <code>AudioEngine.tick</code>, <code>queueChing</code></td></tr>
+<tr><td>12</td><td><code>localStorage</code> / <code>sessionStorage</code></td><td>Shell, setup screen &rarr; browser storage</td><td>sync API</td><td>Settings JSON (<code>crater-clash:settings:v1</code>); last mode (<code>cc.gameMode</code>)</td><td><code>src/core/settings.ts</code>; <code>src/ui/menus/setupScreen.ts</code></td></tr>
+<tr><td>13</td><td>HTTP asset loading</td><td>Static host &rarr; browser</td><td>async, once</td><td>HTML, JS modules, CSS, 2 fonts</td><td><code>index.html</code>; served by Vite or nginx</td></tr>
+<tr><td>14</td><td>Vite HMR WebSocket (dev only)</td><td>Vite dev server &harr; <code>/@vite/client</code> in the page</td><td>async</td><td>"file changed" notifications; CSS hot swap or full reload</td><td>Injected by Vite; absent from <code>dist/</code></td></tr>
+<tr><td>15</td><td>CDP (QA only)</td><td>Node + Playwright &harr; headless Chrome</td><td>async</td><td>Navigation, <code>page.evaluate</code> scripts, input events, screenshots</td><td><code>scripts/shot.mjs</code>, <code>scripts/qa-*.mjs</code>; page side <code>window.__cc</code></td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph SHELL["Shell: src/main.ts"]
+    LOOPF["loop / tick"]
+    ONE["onEvent"]
+    ACTS["actions: UiActions"]
+  end
+  BROWSER(["Browser&lt;br/&gt;rAF, DOM events, timers"])
+  INP["Input"]
+  HUDN["Hud (dock)"]
+  MENU["Menus"]
+  GAME["Game"]
+  BUS{{"EventBus"}}
+  TC["TimeControl"]
+  REND["Renderer + Fx"]
+  PFX["PostFx (WebGL2)"]
+  AUDN["AudioEngine"]
+  STORE[("localStorage")]
+  BROWSER -- "7 rAF" --> LOOPF
+  BROWSER -- "4 DOM events" --> INP
+  BROWSER -- "4 click / pointer" --> HUDN
+  BROWSER -- "4 keydown, click" --> MENU
+  INP -- "1 GameApi" --> GAME
+  HUDN -- "1 GameApi" --> GAME
+  INP -- "6 InputDeps" --> SHELL
+  HUDN -- "5 UiActions" --> ACTS
+  MENU -- "5 UiActions" --> ACTS
+  LOOPF -- "1 update(simDt)" --> GAME
+  LOOPF -- "1 render" --> REND
+  LOOPF -- "1 update" --> AUDN
+  GAME -- "3 emit" --> BUS
+  BUS --> ONE
+  ONE -- "handleEvent x4" --> REND
+  ONE --> AUDN
+  ONE --> HUDN
+  ONE --> MENU
+  REND -- "8 FxHooks" --> TC
+  TC -- "8 simDt" --> LOOPF
+  REND -- "9 scene canvas" --> PFX
+  ACTS -- "12 saveSettings" --> STORE
+</pre>
+<figcaption>The channels as a graph; edge labels carry the channel number from the table. Every arrow except those from the
+browser is a synchronous call on the main thread.</figcaption>
+</figure>
+
+<h4 id="proc-ch-contracts">Channel 1: direct calls through typed contracts</h4>
+
+<p><code>src/contracts.ts</code> declares one interface per module boundary. The shell constructs the concrete classes and passes
+them around <em>as interfaces</em>, so the HUD only knows <code>GameApi</code> and <code>UiActions</code>, never <code>Game</code> or
+<code>main.ts</code>. TypeScript checks every call at build time (<code>tsc --noEmit</code> in <code>npm run build</code>); at run
+time a call is just a JavaScript method call, with no serialisation.</p>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class GameApi {
+    &lt;&lt;interface&gt;&gt;
+    +state: GameState
+    +events: EventBus
+    +newMatch(config)
+    +update(dt)
+    +setPaused(paused)
+    +canControl() bool
+    +setAngle(deg) / adjustAngle(d)
+    +setPower(p) / adjustPower(d)
+    +setMove(dir)
+    +selectWeapon(id) / cycleWeapon(dir)
+    +fire() bool
+    +aimGuide(maxLength) Vec2[]
+  }
+  class RendererApi {
+    &lt;&lt;interface&gt;&gt;
+    +hooks: FxHooks
+    +render(state, game, frame)
+    +handleEvent(e, state)
+    +onRoundStart(state)
+    +screenToWorld(x, y) Vec2
+    +applySettings(s)
+    +thumbnail(biome, w, h)
+  }
+  class AudioApi {
+    &lt;&lt;interface&gt;&gt;
+    +unlock()
+    +setVolumes(master, sfx, music)
+    +setMusic(mode, biome)
+    +handleEvent(e, state)
+    +update(dt, state, timeScale)
+    +ui(sound)
+    +setDucked(ducked)
+  }
+  class HudApi {
+    &lt;&lt;interface&gt;&gt;
+    +mount(root)
+    +update(state, game, dt)
+    +handleEvent(e, state)
+  }
+  class MenusApi {
+    &lt;&lt;interface&gt;&gt;
+    +mount(root)
+    +show(screen, state)
+    +update(dt, state)
+    +handleEvent(e, state)
+  }
+  class InputApi {
+    &lt;&lt;interface&gt;&gt;
+    +attach(target)
+    +update(dt)
+  }
+  class UiActions {
+    &lt;&lt;interface&gt;&gt;
+    +startMatch(config)
+    +pause() / resume()
+    +applySettings(s)
+    +getSettings()
+    +uiSound(s)
+  }
+  class FxHooks {
+    &lt;&lt;interface&gt;&gt;
+    +shake(t)
+    +flash(color, i)
+    +hitStop(s)
+    +slowMo(scale, s)
+    +focus(x, y, zoom, s)
+  }
+  GameApi &lt;|.. Game
+  RendererApi &lt;|.. Renderer
+  AudioApi &lt;|.. AudioEngine
+  HudApi &lt;|.. Hud
+  MenusApi &lt;|.. Menus
+  InputApi &lt;|.. Input
+  Hud ..&gt; UiActions : calls
+  Menus ..&gt; UiActions : calls
+  Hud ..&gt; GameApi : dock calls
+  Input ..&gt; GameApi : calls
+  Renderer *-- FxHooks : owns
+</pre>
+<figcaption>The main contracts (members abbreviated) and their implementers. <code>UiActions</code> is implemented by an object
+literal in <code>src/main.ts</code>; <code>FxHooks</code> by an object literal in the <code>RendererCore</code> constructor. Not shown:
+<code>PostFxApi</code>, <code>FxApi</code>, <code>BackgroundApi</code>, <code>EntityRendererApi</code>, <code>TankRendererApi</code>,
+which are internal to the renderer.</figcaption>
+</figure>
+
+<h4 id="proc-ch-bus">Channels 2 and 3: pull the state, push the events</h4>
+
+<p>Presentation learns about the simulation in two ways. It <b>pulls</b> <code>GameState</code> every frame for anything continuous
+(positions, aim, wind, scores). The simulation <b>pushes</b> a <code>GameEvent</code> for anything that happens at an instant. The
+whole push channel is 27 lines of code:</p>
+
+<pre><code class="language-ts">// src/core/events.ts
+export class EventBus {
+  private handlers: GameEventHandler[] = [];
+
+  /** Subscribe to all events; returns an unsubscribe function. */
+  on(handler: GameEventHandler): () =&gt; void { /* push, return splice-closure */ }
+
+  /** Dispatch synchronously. A throwing handler is logged and never breaks the simulation. */
+  emit(event: GameEvent): void {
+    for (const handler of this.handlers.slice()) {
+      try {
+        handler(event);
+      } catch (error) {
+        console.error('[events] handler failed for', event.type, error);
+      }
+    }
+  }
+}</code></pre>
+
+<p>Four properties follow directly from this code, and each matters for the design:</p>
+
+<ol>
+  <li><b>Synchronous and re-entrant.</b> <code>emit</code> returns only after every handler ran. When <code>Game.blast</code> emits
+  <code>explosion</code> in the middle of a 1/240 s substep, the FX burst, the boom voice and the HUD reaction have all been
+  <em>created</em> before the next line of <code>blast</code> carves the crater. The sim is paused mid-statement while presentation runs.</li>
+  <li><b>Hence: handlers must not write <code>GameState</code>.</b> They run while the simulation is in an intermediate state.
+  The only allowed feedback is time (channel 8), which takes effect at the next frame. (The QA override <code>?weapon=</code> in
+  <code>onRoundStart</code> is the single, deliberate exception, done at a safe point.)</li>
+  <li><b>Fault isolation.</b> A bug in a sound recipe throws inside its handler, is logged, and the game continues.</li>
+  <li><b>Snapshot of subscribers.</b> <code>handlers.slice()</code> lets a handler unsubscribe during dispatch without skipping the next one.</li>
+</ol>
+
+<p>The game has one subscriber, <code>onEvent</code> in <code>src/main.ts</code>, which forwards each event in a fixed order:
+<code>onRoundStart</code> (for <code>roundStart</code> only) &rarr; <code>renderer.handleEvent</code> &rarr; <code>audio.handleEvent</code>
+&rarr; <code>hud.handleEvent</code> &rarr; <code>menus.handleEvent</code> &rarr; the shell's own <code>matchOver</code> logic. A fixed
+order makes the output reproducible: the renderer has already rebuilt its terrain caches when the HUD resets.</p>
+
+<div class="callout note"><p><b>Try it.</b> The lab below runs a real, headless <code>Game</code> (CPU vs CPU) and subscribes to the
+same <code>game.events</code> bus. Every row is one synchronous <code>emit</code>. Notice the bursts: a single substep can emit
+<code>explosion</code>, several <code>damage</code> events and a <code>crate</code> collect back to back.</p></div>
+
+<div class="lab" data-lab="events"></div>
+
+<h4 id="proc-ch-time">Channel 8: the only feedback loop, time</h4>
+
+<p>Presentation never writes state, but it may bend <em>time</em>. Effects call <code>FxHooks.hitStop</code> or
+<code>FxHooks.slowMo</code>; the hooks (in the <code>RendererCore</code> constructor) forward to <code>TimeControl</code> unless
+<code>reducedMotion</code> is on; the next <code>loop()</code> converts real time into simulation time through
+<code>time.step(realDt)</code>:</p>
+
+<pre><code class="language-ts">// src/main.ts, loop(now)
+const realDt = Math.min(Math.max((now - last) / 1000, 0), 0.1);   // clamp 1: shell
+const simDt = game.state.paused ? 0 : time.step(realDt) * debugScale;
+tick(realDt, simDt, true);                                          // game.update clamps to 0.1 again</code></pre>
+
+<p><b>Worked example 1: a heavy explosion with a direct hit at 60 Hz.</b> In one substep, <code>Game.blast</code> emits
+<code>explosion</code> (kind <code>heavy</code>, primary) and then <code>damage</code> with <code>direct: true</code>.
+<code>src/render/fx/explosions.ts</code> calls <code>k.hitStop(0.07)</code>, then <code>src/render/fx/events.ts</code> calls
+<code>k.hitStop(0.06)</code>. <code>TimeControl.hitStop</code> keeps the <em>maximum</em>
+(<code>stopLeft = max(stopLeft, clamp(s, 0, 0.25))</code>), so the request is 0.07 s, not 0.13 s. The current frame already received
+its <code>simDt</code>, so the freeze starts at the next frame. <code>step()</code> tests <code>stopLeft &gt; 0</code> <em>before</em>
+subtracting, which makes the freeze last a whole number of frames, rounded up:</p>
+
+<figure>
+<svg viewBox="0 0 780 290" role="img" aria-label="Hit-stop frames and slow motion time scale plots" style="width:100%;max-width:780px">
+  <g font-family="sans-serif" font-size="11" fill="#eef2f6">
+    <text x="40" y="22" font-weight="700" font-size="12.5">hitStop(0.07) at 60 Hz: simDt per frame</text>
+    <line x1="50" y1="230" x2="370" y2="230" stroke="#5b6b7c"/>
+    <line x1="50" y1="60" x2="50" y2="230" stroke="#5b6b7c"/>
+    <text x="16" y="74">1/60</text>
+    <text x="34" y="234">0</text>
+    <line x1="50" y1="70" x2="370" y2="70" stroke="#2a3644" stroke-dasharray="3 4"/>
+    <rect x="58" y="70" width="22" height="160" rx="3" fill="#3fc1ff"/>
+    <rect x="88" y="226" width="22" height="4" rx="1" fill="#ff7448"/>
+    <rect x="118" y="226" width="22" height="4" rx="1" fill="#ff7448"/>
+    <rect x="148" y="226" width="22" height="4" rx="1" fill="#ff7448"/>
+    <rect x="178" y="226" width="22" height="4" rx="1" fill="#ff7448"/>
+    <rect x="208" y="226" width="22" height="4" rx="1" fill="#ff7448"/>
+    <rect x="238" y="70" width="22" height="160" rx="3" fill="#3fc1ff"/>
+    <rect x="268" y="70" width="22" height="160" rx="3" fill="#3fc1ff"/>
+    <rect x="298" y="70" width="22" height="160" rx="3" fill="#3fc1ff"/>
+    <rect x="328" y="70" width="22" height="160" rx="3" fill="#3fc1ff"/>
+    <g font-size="10" fill="#cfd8e3" text-anchor="middle">
+      <text x="69" y="246">F0</text><text x="99" y="246">F1</text><text x="129" y="246">F2</text><text x="159" y="246">F3</text><text x="189" y="246">F4</text>
+      <text x="219" y="246">F5</text><text x="249" y="246">F6</text><text x="279" y="246">F7</text><text x="309" y="246">F8</text><text x="339" y="246">F9</text>
+      <text x="99" y="214">.070</text><text x="129" y="214">.053</text><text x="159" y="214">.037</text><text x="189" y="214">.020</text><text x="219" y="214">.003</text>
+    </g>
+    <text x="69" y="62" font-size="10" text-anchor="middle" fill="#ffc457">blast</text>
+    <text x="88" y="196" font-size="10" fill="#9fb0c2">stopLeft at entry</text>
+    <text x="40" y="270" font-size="10.5" fill="#9fb0c2">5 frozen frames = 83.3 ms (at 120 Hz: 9 frames = 75 ms)</text>
+
+    <text x="420" y="22" font-weight="700" font-size="12.5">slowMo(0.3, 1.4): time.scale vs real time</text>
+    <line x1="420" y1="230" x2="765" y2="230" stroke="#5b6b7c"/>
+    <line x1="420" y1="60" x2="420" y2="230" stroke="#5b6b7c"/>
+    <text x="400" y="74">1</text><text x="390" y="186">0.3</text><text x="408" y="234">0</text>
+    <line x1="420" y1="70" x2="765" y2="70" stroke="#2a3644" stroke-dasharray="3 4"/>
+    <line x1="420" y1="182" x2="765" y2="182" stroke="#2a3644" stroke-dasharray="3 4"/>
+    <path d="M420,230 L420,182 L611.3,182 L621.9,179.9 L632.5,172.1 L643.1,159.8 L653.8,144.6 L664.4,127.8 L675,110.8 L685.6,95.1 L696.3,82.2 L706.9,73.2 L717.5,70 L717.5,230 Z" fill="#3fc1ff" fill-opacity="0.18"/>
+    <path d="M420,182 L611.3,182 L621.9,179.9 L632.5,172.1 L643.1,159.8 L653.8,144.6 L664.4,127.8 L675,110.8 L685.6,95.1 L696.3,82.2 L706.9,73.2 L717.5,70 L760,70" fill="none" stroke="#3fc1ff" stroke-width="2.2"/>
+    <line x1="611.3" y1="60" x2="611.3" y2="230" stroke="#ffc457" stroke-dasharray="3 4"/>
+    <text x="510" y="56" font-size="10" fill="#ffc457">ease starts: slowLeft = 0.35 &#215; 1.4 = 0.49 s</text>
+    <g font-size="10" fill="#cfd8e3" text-anchor="middle">
+      <text x="420" y="246">0</text><text x="526" y="246">0.5</text><text x="632.5" y="246">1.0</text><text x="717.5" y="246">1.4</text><text x="760" y="246">s</text>
+    </g>
+    <text x="470" y="214" font-size="10.5" fill="#cfd8e3">shaded area = 0.59 s of simulation</text>
+    <text x="420" y="270" font-size="10.5" fill="#9fb0c2">1.4 s of real time advances the sim by 0.59 s (0.273 s hold + 0.319 s ease)</text>
+  </g>
+</svg>
+<figcaption>Left: frame F0 runs normally and the blast inside it requests 0.07 s; frames F1 to F5 get <code>simDt = 0</code> while
+<code>stopLeft</code> counts down (values at entry shown), F6 resumes. Right: the final-shot cinematic
+(<code>k.hooks.slowMo(0.3, 1.4)</code> in <code>src/render/fx/events.ts</code>) holds 0.3&times; for 0.91 s, then eases back to 1 with
+a smoothstep over the last 35%. Computed from <code>TimeControl.step</code>.</figcaption>
+</figure>
+
+<p><b>Worked example 2: the slow-mo also reaches the audio thread.</b> <code>tick()</code> passes <code>time.scale</code> to
+<code>audio.update(dt, st, timeScale)</code>. With <code>timeScale = 0.3</code> the engine targets a pitch of
+0.55 + 0.45 &times; 0.3 = <b>0.685</b> and glides the SFX-bus low-pass to 700 + 5000 &times; 0.3&sup2; = <b>1,150 Hz</b>. A hit-stop
+(scale 0) is deliberately ignored: too short to bend pitch. So one call on the main thread turns into a parameter ramp that the
+audio thread applies sample by sample.</p>
+
+<h4 id="proc-ch-dom">Channels 4, 5 and 6: from DOM events to the game and the shell</h4>
+
+<p>All user input arrives as DOM events, queued by the browser and dispatched on the main thread <em>between</em> frames, never in the
+middle of <code>tick()</code>. Three groups of listeners split the work:</p>
+
+<table class="data">
+<thead><tr><th>Listener</th><th>Events</th><th>Calls</th></tr></thead>
+<tbody>
+<tr><td><code>Input</code> (<code>src/ui/input.ts</code>), keyboard on <code>window</code></td><td><code>keydown</code>, <code>keyup</code>, <code>blur</code>, <code>visibilitychange</code></td><td><code>GameApi</code> (<code>fire</code>, <code>cycleWeapon</code> ...) immediately; held arrows are applied in <code>Input.update(dt)</code> with acceleration; <code>InputDeps.onPause</code>, <code>onToggleWeapons</code></td></tr>
+<tr><td><code>Input</code>, pointer on <code>#stage</code></td><td><code>pointerdown/move/up/cancel</code>, <code>lostpointercapture</code>, <code>wheel</code> (non-passive), <code>touchstart/move</code>, <code>gesturestart</code>, <code>dblclick</code>, <code>contextmenu</code></td><td><code>screenToWorld</code> (camera inverse), then <code>setAngle</code>/<code>setPower</code></td></tr>
+<tr><td>HUD (<code>src/ui/hud/dock.ts</code>, <code>hud.ts</code>)</td><td><code>click</code> on FIRE, arrows, weapon button, pause; <code>pointer*</code> on the sliders</td><td><code>GameApi</code> directly (<code>this.game.fire()</code>), or <code>UiActions</code> (<code>pause</code>, <code>uiSound</code>)</td></tr>
+<tr><td><code>Menus</code> (<code>src/ui/menus.ts</code>, <code>menus/*</code>)</td><td>capture-phase <code>keydown</code> on <code>window</code>, <code>click</code></td><td><code>UiActions</code> only: menus never touch the game</td></tr>
+<tr><td>Shell (<code>src/main.ts</code>)</td><td><code>visibilitychange</code>; one-shot <code>pointerdown</code>/<code>keydown</code> (capture)</td><td>Stops/restarts rAF and auto-pauses; <code>audio.unlock()</code> on the first gesture</td></tr>
+</tbody>
+</table>
+
+<p>Two gates keep input honest. <code>Game.canControl()</code> accepts commands only in phase <code>aiming</code>, for a human, while
+not paused. <code>InputDeps.isBlocked()</code> (<code>mode !== 'match' || menus.current() !== 'none' || game.state.paused</code>) stops
+keys from reaching the game while a menu covers it.</p>
+
+<h4 id="proc-ch-gpu">Channel 9: the scene canvas becomes a WebGL texture every frame</h4>
+
+<p>Rendering crosses from Canvas2D to WebGL2 once per frame, inside the same main-thread call. <code>RendererCore</code> draws the
+whole world into one 2D canvas (<code>getContext('2d', { alpha: false })</code>); when post-FX is active,
+<code>renderPost</code> hands that canvas to <code>PostFx.render(source, frame)</code>:</p>
+
+<ol>
+  <li><b>Upload.</b> <code>PostFx.upload</code> binds the scene texture and calls <code>texImage2D</code> only when the canvas size
+  changed, otherwise <code>texSubImage2D</code> (no reallocation). Both canvases live on the GPU, so the browser can usually do this as
+  a GPU-side copy instead of a read-back through the CPU.</li>
+  <li><b>Bloom.</b> If the grade's bloom is above 0.001: one bright pass (full-res scene &rarr; half-res <code>L[0]</code>),
+  <code>LEVELS[quality]</code> downsample passes and as many additive upsample passes. <code>LEVELS</code> is
+  <code>{ high: 4, medium: 3, low: 2 }</code>.</li>
+  <li><b>Composite.</b> One final pass to the default framebuffer: bloom, shockwave refraction, chromatic aberration, grade, flash,
+  vignette, grain and dither.</li>
+</ol>
+
+<div class="formula">draws per frame = 1 (bright) + 2 &times; LEVELS[q] + 1 (composite) = <b>10</b> on high, <b>8</b> on medium, <b>6</b> on low (1 when bloom is off)</div>
+
+<p>Each pass is a single full-screen triangle (<code>gl.drawArrays(gl.TRIANGLES, 0, 3)</code>). Only one canvas is attached to
+<code>#stage</code> at a time: <code>updateCanvasMode</code> inserts either the post-FX output canvas or the scene canvas and removes
+the other. If the GPU process loses the WebGL context (driver reset, too many contexts), the <code>webglcontextlost</code> listener calls
+<code>updateCanvasMode</code>, which swaps the plain scene canvas back in and draws a CPU fallback grade, so the game keeps
+running; <code>webglcontextrestored</code> rebuilds every GL resource and switches back.</p>
+
+<h4 id="proc-ch-audio">Channels 10 and 11: talking to the audio thread</h4>
+
+<p>JavaScript never produces audio samples here. The main thread <em>describes</em> sound to the audio rendering thread in three ways,
+all asynchronous and all timestamped against <code>AudioContext.currentTime</code> (<code>Synth.now</code>):</p>
+
+<ul>
+  <li><b>Graph edits.</b> A one-shot recipe (<code>Sfx</code>) allocates a <code>Voice</code> (<code>Synth.voice</code>, voice caps per
+  group with oldest-voice stealing), creates oscillators, noise buffers and filters, connects them to the SFX bus, and schedules
+  <code>start</code>/<code>stop</code>. The audio thread picks the changes up at its next 128-sample quantum.</li>
+  <li><b>Parameter automation.</b> Volumes, ducking and the slow-mo low-pass use <code>glide(param, value, now, tc)</code> =
+  <code>cancelScheduledValues(now)</code> + <code>setTargetAtTime(value, now, tc)</code>: an exponential approach the audio thread
+  evaluates per sample, so a fade is smooth even if the main thread stalls.</li>
+  <li><b>Lookahead scheduling.</b> Music is not driven by frames. <code>Music.tick</code> runs on <code>setTimeout</code> every 90 ms
+  (450 ms in a hidden tab) and schedules every eighth-note step that falls in the next 0.3 s (1.6 s hidden) at exact audio-clock times.
+  The menu mood runs at 74 bpm, so one step lasts 60 / 74 / 2 = 0.405 s and each tick schedules at most one step, well ahead of time.</li>
+</ul>
+
+<p>Two more main-thread timers belong to audio: <code>AudioEngine.tick</code> (<code>setInterval</code>, 250 ms) sweeps finished voices
+and fades loops out when frames stop calling <code>update</code> for more than 0.3 s; and score chimes gather damage for 85 ms
+(<code>CHING_GATHER_MS</code>, a <code>setTimeout</code>) so a stream of lava or tesla ticks becomes one chime. No
+<code>AudioContext</code> exists until <code>unlock()</code> runs on the first <code>pointerdown</code> or <code>keydown</code>
+(browser autoplay policy); before that every audio call is a cheap no-op.</p>
+
+<h4 id="proc-ch-storage">Channel 12: storage</h4>
+
+<table class="data">
+<thead><tr><th>Key</th><th>Storage</th><th>Value</th><th>Written by</th><th>Lifetime</th></tr></thead>
+<tbody>
+<tr><td><code>crater-clash:settings:v1</code></td><td><code>localStorage</code></td><td><code>JSON.stringify(Settings)</code>: 10 fields (3 volumes, <code>quality</code>, <code>postFx</code>, <code>screenShake</code>, <code>reducedMotion</code>, <code>aimGuide</code>, <code>showFps</code>, <code>playerName</code>)</td><td><code>saveSettings</code>, called only by <code>applySettings</code> in <code>src/main.ts</code></td><td>Permanent, per origin</td></tr>
+<tr><td><code>cc.gameMode</code></td><td><code>sessionStorage</code></td><td><code>'classic'</code> or <code>'gravity'</code></td><td><code>saveMode</code> in the setup screen</td><td>Until the tab closes</td></tr>
+</tbody>
+</table>
+
+<p>Both are synchronous JavaScript APIs wrapped in <code>try/catch</code> (private browsing may refuse writes). Reads are sanitised:
+<code>loadSettings</code> passes the parsed JSON through <code>sanitizeSettings</code>, which clamps volumes to 0..1, validates enums
+and trims the name to 16 characters, so a corrupted or hand-edited value can never crash the boot. With no stored value, the
+OS-level <code>prefers-reduced-motion: reduce</code> preference seeds <code>reducedMotion</code>. Because storage is per
+<em>origin</em>, <code>127.0.0.1:5180</code> (dev), <code>127.0.0.1:4180</code> (preview) and <code>localhost:8080</code> (Docker)
+each keep separate settings.</p>
+
+<!-- ============================================================================================ -->
+<h3 id="proc-sequences">4. Six scenarios, message by message</h3>
+
+<p>The sequence diagrams below use the real function names. Solid arrows are synchronous calls on the main thread unless the
+participant is another process or thread; dashed arrows are returns or asynchronous replies.</p>
+
+<h4 id="proc-seq-boot">(a) Page load and boot</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant Br as Browser
+  participant Host as Static host
+  participant Main as main.ts
+  participant G as Game
+  participant R as Renderer
+  participant A as AudioEngine
+  participant UI as Hud + Menus + Input
+  Br-&gt;&gt;Host: GET / (index.html)
+  Host--&gt;&gt;Br: HTML with stage, hud, overlay divs
+  Br-&gt;&gt;Host: GET main module, CSS, preloaded fonts
+  Host--&gt;&gt;Br: JS module graph (dev: /src/main.ts, prod: /assets/main-hash.js)
+  Br-&gt;&gt;Main: evaluate module top level
+  Main-&gt;&gt;Main: parse URL params, loadSettings() + overrides
+  Main-&gt;&gt;G: new Game()
+  Note over G: constructor calls newMatch(DEFAULT_CONFIG), its events have no subscriber yet
+  Main-&gt;&gt;R: new Renderer(stage, time)
+  Note over R: scene canvas + 2D context, ResizeObserver, applySettings, createPostFx (WebGL2 context)
+  Main-&gt;&gt;A: new AudioEngine()
+  Note over A: no AudioContext until unlock()
+  Main-&gt;&gt;UI: new Hud(actions).mount(hud), new Menus(actions).mount(overlay)
+  Main-&gt;&gt;UI: new Input(deps).attach(stage)
+  Main-&gt;&gt;G: game.events.on(onEvent)
+  Main-&gt;&gt;Main: window.__cc = cc (QA hooks)
+  Main-&gt;&gt;R: pushSettings(): renderer.applySettings(settings)
+  Main-&gt;&gt;A: audio.setVolumes(...)
+  Main-&gt;&gt;Main: startAttract()
+  Main-&gt;&gt;G: game.newMatch(attractConfig())
+  G--&gt;&gt;Main: emit matchStart, emit roundStart (sync)
+  Main-&gt;&gt;R: onRoundStart: renderer.onRoundStart(state)
+  Main-&gt;&gt;A: setDucked(true), setMusic('menu') (remembered)
+  Main-&gt;&gt;UI: menus.show('main')
+  Main-&gt;&gt;Br: document.fonts.load('700 32px Outfit')
+  Main-&gt;&gt;Br: requestAnimationFrame(loop)
+  Br-&gt;&gt;Main: first pointerdown or keydown (capture)
+  Main-&gt;&gt;A: audio.unlock(): new AudioContext, Synth, Music starts 'menu'
+</pre>
+<figcaption>Boot is one synchronous run of the module's top level, followed by the first <code>requestAnimationFrame</code>. The
+attract battle (CPU vs CPU behind the main menu) is a real match with <code>attract: true</code>. With <code>?play=cpu</code> or
+<code>?play=duel</code>, <code>startMatch(qaConfig(play))</code> replaces <code>startAttract()</code>.</figcaption>
+</figure>
+
+<h4 id="proc-seq-frame">(b) One frame, end to end</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant Br as Browser (vsync)
+  participant L as loop / tick
+  participant T as TimeControl
+  participant I as Input
+  participant G as Game
+  participant E as onEvent
+  participant R as Renderer
+  participant P as PostFx
+  participant GPU as GPU process
+  participant A as AudioEngine
+  participant UI as Hud + Menus
+  Br-&gt;&gt;L: loop(now)
+  L-&gt;&gt;Br: requestAnimationFrame(loop) (re-arm first)
+  L-&gt;&gt;L: realDt = clamp((now - last) / 1000, 0, 0.1)
+  L-&gt;&gt;T: time.step(realDt)
+  T--&gt;&gt;L: simDt (0 in hit-stop, scaled in slow-mo)
+  L-&gt;&gt;I: input.update(realDt)
+  L-&gt;&gt;G: game.update(simDt)
+  loop while stepAcc holds at least MAX_SUBSTEP (1/240 s)
+    G-&gt;&gt;G: substep(h): tankStep x2, updateProjectile, updateHazard, crateStep
+    opt something happened
+      G-&gt;&gt;E: events.emit(e)
+      E-&gt;&gt;R: renderer.handleEvent (Fx may call hooks.hitStop)
+      E-&gt;&gt;A: audio.handleEvent
+      E-&gt;&gt;UI: hud.handleEvent, menus.handleEvent
+    end
+  end
+  G-&gt;&gt;G: terrain.settle(dt), animation drivers, phaseLogic()
+  L-&gt;&gt;R: renderer.render(st, game, frameInfo)
+  R-&gt;&gt;R: advance camera, background, entities, fx, terrainLayer, decor, bodies, flowLines
+  R-&gt;&gt;R: record draw calls into the scene canvas
+  R-&gt;&gt;P: postfx.render(scene, postFrame)
+  P-&gt;&gt;GPU: texSubImage2D + 10 passes (command buffer)
+  L-&gt;&gt;A: audio.update(dt, st, time.scale)
+  L-&gt;&gt;UI: hud.update(st, game, worldDt), menus.update(realDt, st)
+  GPU--&gt;&gt;Br: composite and present at the next vsync
+</pre>
+<figcaption><code>tick(realDt, simDt, draw)</code> in <code>src/main.ts</code>. The loop re-arms <code>requestAnimationFrame</code>
+first, so an exception later in the frame cannot stop the game. Pause sets <code>simDt</code> and <code>worldDt</code> to 0 but keeps
+input and menus on wall-clock <code>realDt</code>.</figcaption>
+</figure>
+
+<p><b>Worked example: how many substeps does a frame run?</b> <code>Game.update</code> adds <code>dt</code> to an accumulator and runs
+<code>substep(MAX_SUBSTEP)</code> while at least 1/240 s is owed (with a 1e-9 tolerance, <code>STEP_EPS</code>). With ideal vsync timestamps:</p>
+
+<table class="data">
+<thead><tr><th>Display</th><th class="num">realDt</th><th>Substeps per frame</th><th>Leftover carried</th></tr></thead>
+<tbody>
+<tr><td>60 Hz</td><td class="num">16.67 ms</td><td>4</td><td>0</td></tr>
+<tr><td>120 Hz</td><td class="num">8.33 ms</td><td>2</td><td>0</td></tr>
+<tr><td>144 Hz</td><td class="num">6.94 ms</td><td>1 or 2 (pattern 1, 2, 2, repeating: 5 steps per 3 frames)</td><td>0 to 2.78 ms</td></tr>
+<tr><td>Headless run of section 6</td><td class="num">~9.1 ms</td><td>2 or 3</td><td>varies</td></tr>
+<tr><td>Hit-stop frame</td><td class="num">any</td><td>0 (<code>update</code> returns early when <code>dt</code> is 0)</td><td>unchanged</td></tr>
+<tr><td>Slow-mo 0.3&times; at 60 Hz</td><td class="num">16.67 ms</td><td>1 or 2 (simDt 5 ms)</td><td>varies</td></tr>
+</tbody>
+</table>
+
+<p>Because every substep is exactly 1/240 s, a shot flies the same path at any frame rate, and the aim guide and the CPU planner,
+which use the same step, predict it bit for bit.</p>
+
+<h4 id="proc-seq-shot">(c) One shot across modules</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor P as Player
+  participant D as HUD dock
+  participant G as Game
+  participant W as sim/weapons.ts
+  participant E as onEvent
+  participant F as Renderer + Fx
+  participant T as TimeControl
+  participant A as AudioEngine
+  participant H as Hud
+  P-&gt;&gt;D: click FIRE (DOM click task)
+  D-&gt;&gt;G: game.fire()
+  G-&gt;&gt;G: canControl() then fireActive(): ammo--, muzzlePoint(t), spawn projectile, phase flight
+  G-&gt;&gt;E: emit fire
+  E-&gt;&gt;F: muzzle blast, glow, sparks
+  E-&gt;&gt;A: sfx.fire(sound, weapon, x, power)
+  E-&gt;&gt;H: dock.onFire, close picker, banner.clearTurn
+  Note over G,W: following frames, 4 substeps per 60 Hz frame
+  loop each substep while in flight
+    G-&gt;&gt;W: updateProjectile(ctx, p, h, targets)
+    W-&gt;&gt;W: stepFlight (wind, gravity, bodies x bodyPull), sweep vs terrain and tanks, skill tracking
+  end
+  W-&gt;&gt;G: impact: ctx.blast(x, y, radius, damage, ...)
+  G-&gt;&gt;E: emit explosion
+  E-&gt;&gt;F: burst, shake, shockwave, hitStop(0.07) if heavy
+  F-&gt;&gt;T: hooks.hitStop(s)
+  E-&gt;&gt;A: sfx.explosion(kind, x, radius, primary)
+  G-&gt;&gt;G: terrain.carveCircle(x, y, radius)
+  G-&gt;&gt;E: emit damage (amount, scorer, scoreAfter)
+  E-&gt;&gt;F: score popup, sparks, hitStop(0.06) if direct
+  E-&gt;&gt;A: sfx.damage + queueChing (85 ms gather)
+  E-&gt;&gt;H: cards hit and scored count-up
+  opt the shot's path earned a skill bonus
+    G-&gt;&gt;G: score += round(points x bonus), stats.skillPoints
+    G-&gt;&gt;E: emit skillShot (kinds, bonus, points)
+    E-&gt;&gt;F: gold callout, starburst, slowMo and focus on the first
+    E-&gt;&gt;A: fanfare and bonus chime (110 ms gather)
+    E-&gt;&gt;H: gold +N BONUS chip
+  end
+  Note over T: next frame: simDt = 0 for about 0.07 s
+  Note over G: no projectiles or hazards left: phase settle, dirtFall events at most every 0.125 s
+  G-&gt;&gt;E: emit turnEnd (ground quiet, at least 0.55 s in settle)
+  Note over G: TURN_END_TIME 0.45 s later: nextTurn() emits turnStart
+</pre>
+<figcaption>One shot touches seven modules, and every arrow except the first is a synchronous call on the main thread. The FIRE
+button and the Space key converge on the same <code>game.fire()</code>; a CPU turn reaches <code>fireActive()</code> from
+<code>cpuUpdate</code> instead. Constants: <code>SETTLE_MIN_TIME</code> 0.55 s and <code>TURN_END_TIME</code> 0.45 s
+(<code>src/core/constants.ts</code>), <code>DIRT_EVENT_INTERVAL</code> 0.125 s (<code>src/sim/game.ts</code>).</figcaption>
+</figure>
+
+<h4 id="proc-seq-audio">(d) Audio scheduling: main thread to audio thread</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant Sh as main.ts
+  participant A as AudioEngine
+  participant Mu as Music + Score
+  participant TO as setTimeout queue
+  participant S as Synth (AudioContext)
+  participant AT as Audio render thread
+  participant Dev as Audio service
+  Sh-&gt;&gt;A: setMusic('battle', biome) from onRoundStart
+  A-&gt;&gt;Mu: music.set(mode, biome)
+  Mu-&gt;&gt;S: old Score fadeOut(now, 2.2 s), new Score at now + 0.05
+  Mu-&gt;&gt;Mu: tick()
+  loop every 90 ms (450 ms when the tab is hidden)
+    Mu-&gt;&gt;S: score.schedule(now, now + 0.3): playStep for each due eighth note
+    S-&gt;&gt;AT: new voices, osc.start(t), gain ramps at exact times t
+    Mu-&gt;&gt;TO: setTimeout(tick, 90)
+    TO--&gt;&gt;Mu: tick() fires later
+  end
+  Sh-&gt;&gt;A: handleEvent(explosion) during game.update
+  A-&gt;&gt;S: sfx.explosion: voices start at Synth.now
+  Sh-&gt;&gt;A: update(dt, st, timeScale) once per frame
+  A-&gt;&gt;S: glide(sfxFilter.frequency, lp), loops.update
+  loop every 128 samples, independent of frames
+    AT-&gt;&gt;AT: render graph: voices, buses, reverb, glue compressor, limiter
+    AT-&gt;&gt;Dev: PCM block
+  end
+</pre>
+<figcaption>The main thread never sends samples, only <em>instructions with timestamps</em>. Music is scheduled 0.3 s ahead by a
+<code>setTimeout</code> clock rather than by frames, so a long frame, a pause menu or a hidden tab does not make it stutter; after a
+long stall <code>Score.schedule</code> skips ahead instead of bursting the backlog (<code>this.next &lt; now - 0.25</code>).</figcaption>
+</figure>
+
+<h4 id="proc-seq-settings">(e) A settings change and its persistence</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor P as Player
+  participant SS as Settings screen
+  participant Act as actions (main.ts)
+  participant St as core/settings.ts
+  participant LS as localStorage
+  participant R as Renderer
+  participant A as AudioEngine
+  participant Doc as html element
+  P-&gt;&gt;SS: toggle Post-processing off
+  SS-&gt;&gt;Act: applySettings({ ...getSettings(), postFx: false })
+  Act-&gt;&gt;St: sanitizeSettings(next)
+  St--&gt;&gt;Act: clean Settings
+  Act-&gt;&gt;Act: keep URL overrides unless this key changed
+  Act-&gt;&gt;St: saveSettings(stored)
+  St-&gt;&gt;LS: setItem('crater-clash:settings:v1', JSON)
+  Note over LS: browser persists it to disk asynchronously
+  Act-&gt;&gt;Act: pushSettings()
+  Act-&gt;&gt;R: renderer.applySettings(settings)
+  R-&gt;&gt;R: qualityChanged(): fx.setQuality, updateCanvasMode (swap canvas), resize
+  Act-&gt;&gt;A: setVolumes(master, sfx, music): glide gain params
+  Act-&gt;&gt;Doc: classList.toggle('reduced-motion', ...)
+  Note over P,Doc: next page load: loadSettings() reads, parses and sanitises the same key
+</pre>
+<figcaption>Every change applies live (the settings screen has no Save button). A URL override such as <code>?nopost=1</code>
+or <code>?quality=low</code> is honoured for the session but is not written to storage unless the player picks a different value for
+that key.</figcaption>
+</figure>
+
+<h4 id="proc-seq-qa">(f) A QA harness run: Node, Playwright and Chrome</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant N as Node: scripts/shot.mjs
+  participant PW as Playwright library
+  participant C as Headless Chrome
+  participant V as Vite dev server :5180
+  participant Pg as Page (main.ts, window.__cc)
+  N-&gt;&gt;PW: chromium.launch(channel chrome, headless, GPU flags)
+  PW-&gt;&gt;C: spawn browser, connect DevTools Protocol over a pipe
+  N-&gt;&gt;C: newPage(viewport, dpr), goto(url)
+  C-&gt;&gt;V: HTTP GET page and TS modules
+  V--&gt;&gt;C: transformed modules + /@vite/client
+  C-&gt;&gt;Pg: boot, scenario (a)
+  N-&gt;&gt;Pg: page.evaluate(js) e.g. __cc.start({ mode: 'gravity' })
+  Pg--&gt;&gt;N: result serialised as JSON
+  N-&gt;&gt;Pg: evaluate __cc.fire(angle, power, weapon), __cc.skip(seconds)
+  C--&gt;&gt;N: console, pageerror, response, requestfailed events
+  N-&gt;&gt;C: page.screenshot(path)
+  C--&gt;&gt;N: PNG bytes
+  N-&gt;&gt;C: browser.close()
+  Note over N: exit code 2 if any console error or HTTP error was seen
+</pre>
+<figcaption>Three processes cooperate: Node runs the script and Playwright, Chrome runs the game, and the Vite dev server serves it.
+The game exposes <code>window.__cc</code> (<code>game</code>, <code>renderer</code>, <code>audio</code>, <code>hud</code>, <code>menus</code>,
+<code>time</code>, <code>input</code>, <code>start</code>, <code>fire</code>, <code>skip</code>, <code>setTimeScale</code>) so that scripts can
+drive it deterministically. <code>__cc.skip(seconds)</code> calls <code>tick(1/60, 1/60, true)</code> in a loop, so time advances
+without waiting for real frames.</figcaption>
+</figure>
+
+<!-- ============================================================================================ -->
+<h3 id="proc-devtime">5. Dev-time and deploy-time processes</h3>
+
+<p>Outside the player's browser, five kinds of processes exist, each only while you run it:</p>
+
+<table class="data">
+<thead><tr><th>Command</th><th>Process</th><th>Port</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>npm run dev</code></td><td>Node: Vite dev server</td><td>127.0.0.1:5180 (<code>strictPort</code>)</td><td>Transforms <code>.ts</code> on request (esbuild), serves <code>/</code> and <code>/docs/</code>, pushes HMR updates over a WebSocket</td></tr>
+<tr><td><code>npm run build</code></td><td>Node: <code>tsc --noEmit</code>, then <code>vite build</code></td><td>&ndash;</td><td>Type-checks, bundles both pages (<code>main</code>, <code>docs</code>) into <code>dist/</code> with target <code>es2022</code></td></tr>
+<tr><td><code>npm run preview</code></td><td>Node: Vite preview server</td><td>127.0.0.1:4180</td><td>Serves <code>dist/</code> as production would</td></tr>
+<tr><td><code>npm test</code></td><td>Node: <code>node --experimental-strip-types --no-warnings --test "tests/**/*.test.ts"</code></td><td>&ndash;</td><td>Runs the <code>node:test</code> suites in 7 files (104 cases, all passing, in about 15 s when this was written) directly against <code>src/sim</code> and <code>src/core</code>: no browser, no bundler</td></tr>
+<tr><td><code>node scripts/shot.mjs ...</code>, <code>scripts/qa-*.mjs</code></td><td>Node + Playwright, plus a headless Chrome</td><td>uses :5180</td><td>Screenshots, scripted play, FPS measurement (<code>--fps</code>), regression checks</td></tr>
+<tr><td><code>docker compose up --build</code></td><td>Docker build: <code>node:24-alpine</code>; runtime: <code>nginx:stable-alpine</code></td><td>host 8080 &rarr; container 80</td><td>Builds <code>dist/</code> in a throw-away stage, serves it with nginx; <code>HEALTHCHECK</code> polls <code>http://127.0.0.1/</code> every 30 s</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph DEVM["Developer machine"]
+    SRC[("src/, docs/, public/")]
+    VD["Vite dev server&lt;br/&gt;Node, 127.0.0.1:5180"]
+    VP["Vite preview&lt;br/&gt;Node, 127.0.0.1:4180"]
+    NT["npm test&lt;br/&gt;node --test, strip-types"]
+    QA["Playwright scripts&lt;br/&gt;Node"]
+    HC["Headless Chrome"]
+    BROW["Your browser"]
+    DIST[("dist/")]
+  end
+  subgraph DOCKER["Docker"]
+    BS["build stage&lt;br/&gt;node:24-alpine&lt;br/&gt;npm ci, npm run build"]
+    RT["runtime&lt;br/&gt;nginx:stable-alpine&lt;br/&gt;listen 80"]
+  end
+  USER(["Player's browser"])
+  SRC -- "on-demand transform" --> VD
+  SRC -- "imports src/sim directly" --> NT
+  VD -- "HTTP + HMR WebSocket" --> BROW
+  VD -- "HTTP" --> HC
+  QA -- "CDP (pipe)" --> HC
+  SRC -- "vite build" --> DIST
+  DIST --> VP
+  VP -- "HTTP" --> BROW
+  SRC -- "COPY" --> BS
+  BS -- "COPY --from=build /app/dist" --> RT
+  RT -- "HTTP, host port 8080" --> USER
+</pre>
+<figcaption>Deployment view. Only the nginx container is meant for players; everything else is tooling. The Docker build copies
+<code>src</code>, <code>docs</code> and <code>public</code> into the build stage, so the portal is served at <code>/docs/</code> next to the game.</figcaption>
+</figure>
+
+<div class="callout warn"><p><b>Vite HMR and long-running harnesses.</b> In development the page keeps a WebSocket to the dev server.
+When a source file changes, Vite hot-swaps CSS but triggers a <b>full page reload</b> for most TypeScript modules. While measuring for
+section 6, one harness run failed with <code>Execution context was destroyed, most likely because of a navigation</code>: another
+engineer had saved a file and the page reloaded under the script. Measure against <code>npm run preview</code> (port 4180) when files
+are being edited.</p></div>
+
+<!-- ============================================================================================ -->
+<h3 id="proc-frame-budget">6. Where does a frame's time go?</h3>
+
+<p>To put numbers on the thread model, every per-frame entry point called by <code>tick()</code> was timed in place. A
+<code>page.evaluate</code> script (run through <code>node scripts/shot.mjs ... --eval</code>) wrapped <code>input.update</code>,
+<code>game.update</code>, <code>renderer.render</code>, <code>renderer.postfx.render</code>, <code>audio.update</code>,
+<code>hud.update</code> and <code>menus.update</code> on the <code>window.__cc</code> objects with <code>performance.now()</code>, started a
+CPU-vs-CPU match with HUD (<code>__cc.start</code>, seed 7, audio unlocked), and recorded 10 s (about 1,100 frames).</p>
+
+<div class="callout note"><p><b>Measured on this machine, not a spec.</b> Headless Chrome 156 on Windows 11, 16 logical cores, Intel
+Arc Pro 140T GPU through ANGLE/Direct3D 11, viewport 1600&times;900 at DPR 1, quality tier <code>high</code>, post-FX on. Headless Chrome
+is not locked to a display's vsync, so it paced frames at about 110 fps (9.1 ms). Expect different absolute numbers on other devices; the
+<em>proportions</em> are what matter.</p></div>
+
+<figure>
+<svg viewBox="0 0 780 330" role="img" aria-label="Bar chart of average main-thread milliseconds per frame by module" style="width:100%;max-width:780px">
+  <g font-family="sans-serif" font-size="12" fill="#eef2f6">
+    <text x="20" y="24" font-weight="700" font-size="13">Average main-thread time per frame, classic match (ms)</text>
+    <!-- grid: x0 = 260, 300 px per ms -->
+    <g stroke="#2a3644">
+      <line x1="260" y1="40" x2="260" y2="250"/><line x1="410" y1="40" x2="410" y2="250"/><line x1="560" y1="40" x2="560" y2="250"/><line x1="710" y1="40" x2="710" y2="250"/>
+    </g>
+    <g font-size="10.5" fill="#9fb0c2" text-anchor="middle">
+      <text x="260" y="266">0</text><text x="410" y="266">0.5</text><text x="560" y="266">1.0</text><text x="710" y="266">1.5 ms</text>
+    </g>
+    <g text-anchor="end" font-size="11.5">
+      <text x="250" y="62">Canvas2D scene (render minus post-FX)</text>
+      <text x="250" y="92">PostFx.render (WebGL2)</text>
+      <text x="250" y="122">Game.update (simulation)</text>
+      <text x="250" y="152">Hud.update</text>
+      <text x="250" y="182">AudioEngine.update</text>
+      <text x="250" y="212">Input.update</text>
+      <text x="250" y="242">Menus.update</text>
+    </g>
+    <g fill="#3fc1ff">
+      <rect x="260" y="48" width="405" height="20" rx="4"><title>Canvas2D scene recording: 1.35 ms</title></rect>
+      <rect x="260" y="78" width="134" height="20" rx="4"><title>PostFx.render: 0.45 ms</title></rect>
+      <rect x="260" y="108" width="37" height="20" rx="4"><title>Game.update: 0.12 ms</title></rect>
+      <rect x="260" y="138" width="23" height="20" rx="4"><title>Hud.update: 0.075 ms</title></rect>
+      <rect x="260" y="168" width="10" height="20" rx="3"><title>AudioEngine.update: 0.032 ms</title></rect>
+      <rect x="260" y="198" width="2" height="20" rx="1"><title>Input.update: 0.006 ms</title></rect>
+      <rect x="260" y="228" width="2" height="20" rx="1"><title>Menus.update: 0.001 ms</title></rect>
+    </g>
+    <g font-size="11.5">
+      <text x="673" y="62">1.35</text><text x="402" y="92">0.45</text><text x="305" y="122">0.12</text><text x="291" y="152">0.075</text>
+      <text x="278" y="182">0.032</text><text x="270" y="212">0.006</text><text x="270" y="242">0.001</text>
+    </g>
+    <!-- frame interval stacked bar: 9.11 ms = 600 px (65.9 px per ms) -->
+    <text x="20" y="292" font-weight="700" font-size="12">One 9.1 ms frame interval</text>
+    <rect x="160" y="300" width="134" height="20" rx="4" fill="#3fc1ff"><title>Game JavaScript: 2.03 ms</title></rect>
+    <rect x="296" y="300" width="464" height="20" rx="4" fill="#3a4a5c"><title>Browser work outside game JS + idle: 7.08 ms</title></rect>
+    <text x="166" y="314" font-size="11" fill="#07090f" font-weight="700">game JS 2.0</text>
+    <text x="304" y="314" font-size="11">DOM style/layout/paint, commit, GC, idle: 7.1 ms</text>
+  </g>
+</svg>
+<figcaption>Averages over 1,103 frames of a CPU-vs-CPU classic match (headless Chrome, measured as described above). Rendering
+dominates; the simulation is about 6% of the game's own work. The lower bar puts the total in context: the game's JavaScript occupies
+about 22% of a 9.1 ms frame interval, or about 12% of a 60 Hz budget (16.7 ms).</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Entry point (called from <code>tick</code>)</th><th class="num">Classic avg</th><th class="num">Classic max</th><th class="num">Gravity Well avg</th><th class="num">Gravity Well max</th><th>What drives the cost</th></tr></thead>
+<tbody>
+<tr><td><code>renderer.render</code> (total)</td><td class="num">1.80 ms</td><td class="num">21.4 ms</td><td class="num">1.67 ms</td><td class="num">7.3 ms</td><td>Sky and parallax, terrain layer, particles, tanks, overlay; the max includes one-off work such as baking sky layers and sprites into caches</td></tr>
+<tr><td>&nbsp;&nbsp;of which <code>PostFx.render</code></td><td class="num">0.45 ms</td><td class="num">4.7 ms</td><td class="num">0.41 ms</td><td class="num">4.0 ms</td><td>Texture upload + 10 GL passes (CPU side of issuing them)</td></tr>
+<tr><td><code>game.update</code></td><td class="num">0.12 ms</td><td class="num">20.9 ms</td><td class="num">0.13 ms</td><td class="num">26.8 ms</td><td>2&ndash;3 substeps; the max is <code>planShot</code> at the start of a CPU turn</td></tr>
+<tr><td><code>hud.update</code></td><td class="num">0.075 ms</td><td class="num">3.4 ms</td><td class="num">0.065 ms</td><td class="num">2.9 ms</td><td>DOM diffing; text and class writes only when a value changes</td></tr>
+<tr><td><code>audio.update</code></td><td class="num">0.032 ms</td><td class="num">1.3 ms</td><td class="num">0.024 ms</td><td class="num">0.6 ms</td><td>Loop levels, slow-mo pitch, CPU aim ticks (synthesis itself is on the audio thread)</td></tr>
+<tr><td><code>input.update</code></td><td class="num">0.006 ms</td><td class="num">0.3 ms</td><td class="num">0.006 ms</td><td class="num">0.2 ms</td><td>Held-key repeat</td></tr>
+<tr><td><code>menus.update</code></td><td class="num">0.001 ms</td><td class="num">0.1 ms</td><td class="num">0.001 ms</td><td class="num">0.1 ms</td><td>Nothing open during a match</td></tr>
+<tr><td><b>Sum of game JS</b></td><td class="num"><b>2.03 ms</b></td><td class="num">&ndash;</td><td class="num"><b>1.90 ms</b></td><td class="num">&ndash;</td><td>Frame interval 9.11 ms (classic) and 8.97 ms (Gravity Well)</td></tr>
+</tbody>
+</table>
+
+<p><b>Reading the numbers.</b> Three lessons fall out of this table, and they connect back to the process view:</p>
+<ol>
+  <li><b>The GPU work is not in these numbers.</b> <code>PostFx.render</code> costs 0.45 ms of <em>main-thread</em> time to issue
+  its commands; the actual shading runs in the GPU process in parallel (section 2). This is why moving bloom to WebGL2 was cheap for the
+  main thread even though it touches every pixel ten times.</li>
+  <li><b>The averages are tiny; the maxima are what to watch.</b> A 21&ndash;27 ms <code>game.update</code> is one CPU planning call;
+  at 60 Hz it costs one or two dropped frames at the start of a CPU turn, while the tank is visibly "thinking". It is the first thing to
+  move to a Web Worker if the planner ever grows.</li>
+  <li><b>The game leaves most of the frame to the browser.</b> About 7 ms per frame is spent outside the game's JavaScript: style and
+  layout for any HUD DOM changes, committing layers to the compositor, garbage collection, and idling until the next frame. On a
+  60 Hz display that headroom is what <code>AutoQuality</code> (<code>src/render/core/autoQuality.ts</code>) watches before it lowers or
+  raises the quality tier.</li>
+</ol>
+
+<p class="muted small">Reproduce: start <code>npm run dev</code>, then run <code>node scripts/shot.mjs "/?seed=7" --wait 1500 --eval "&lt;script&gt;"</code>
+where the script calls <code>__cc.audio.unlock()</code> and <code>__cc.start({ players: [cpu, cpu], seed: 7 })</code>, wraps the methods
+listed above, and resolves after 10 s of <code>requestAnimationFrame</code>. For a quick frame-rate check alone, use
+<code>node scripts/shot.mjs / --fps 5000</code>.</p>
+
+<h3 id="proc-takeaways">Summary</h3>
+
+<div class="cards">
+  <div class="card"><h4 id="proc-sum-backend">No backend</h4><p>A static host delivers about 0.6 MB of JS, 115 KB of CSS and two fonts once.
+  Everything else happens in the tab; the only persistence is one <code>localStorage</code> key.</p></div>
+  <div class="card"><h4 id="proc-sum-thread">One JS thread</h4><p>Input, simulation, render recording, audio scheduling and DOM UI share the
+  renderer's main thread. The GPU process and the WebAudio thread do the heavy lifting asynchronously.</p></div>
+  <div class="card"><h4 id="proc-sum-channels">Calls, events, time</h4><p>Commands go in through <code>GameApi</code>; results come out as
+  pulled <code>GameState</code> and pushed synchronous <code>GameEvent</code>s; the only way back into the sim is <code>TimeControl</code>.</p></div>
+  <div class="card"><h4 id="proc-sum-tools">Tooling processes</h4><p>Vite (5180/4180), <code>node --test</code>, Playwright + headless Chrome over
+  CDP, and a two-stage Docker build ending in nginx on port 80 (8080 on the host).</p></div>
+</div>
+</section>

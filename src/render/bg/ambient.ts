@@ -39,6 +39,7 @@ export class Ambient {
   private time = 0;
   private wind = 0;
   private rnd = mulberry(1);
+  private reducedMotion = false;
 
   // Twinkling stars (layer space, star depth).
   private readonly twX = new Float32Array(TWINKLES);
@@ -122,13 +123,16 @@ export class Ambient {
     this.flockNext = 3 + r() * 5;
   }
 
-  update(dt: number, wind: number, time: number): void {
+  /** `reducedMotion` drops sudden events (shooting stars, crater spark spurts); slow drift stays. */
+  update(dt: number, wind: number, time: number, reducedMotion = false): void {
     if (!this.b) return;
     this.time = time;
     this.wind = wind;
+    this.reducedMotion = reducedMotion;
     const r = this.rnd;
     // Shooting stars: frequent on the Moon, rare elsewhere at night.
-    if (this.stars && this.b.id !== 'dunes') {
+    if (reducedMotion) this.shootT = -1;
+    else if (this.stars && this.b.id !== 'dunes') {
       if (this.shootT >= 0) {
         this.shootT += dt;
         if (this.shootT > 1.1) this.shootT = -1;
@@ -174,7 +178,7 @@ export class Ambient {
       this.smR[i] += (5 + 10 * (1 - k)) * dt;
     }
     // Spark spurts from the crater every few seconds.
-    if ((this.spurtNext -= dt) <= 0) {
+    if ((this.spurtNext -= dt) <= 0 && !this.reducedMotion) {
       this.spurtNext = 2.5 + r() * 4;
       let n = 8 + Math.floor(r() * 10);
       for (let i = 0; i < SPARKS && n > 0; i++) {

@@ -1,0 +1,1020 @@
+<section id="hld" data-title="High-level design (HLD)">
+<h2 id="hld-title">High-level design: system context, modules, contracts and deployment</h2>
+
+<p class="lead">Crater Clash is a <b>single-page, fully static browser application</b>. There is no backend, no network protocol and no
+runtime dependency: one HTML page loads one bundled ES module (<code>src/main.ts</code>), which wires a deterministic,
+DOM-free simulation to four presentation subsystems (Canvas2D/WebGL2 renderer, WebAudio engine, DOM HUD, DOM menus).
+This section is the static view of that design: who talks to the app, how the code is cut into modules, which way the
+dependencies point, the interfaces that hold it together, how it ships, and why it was built this way.
+The runtime view (frame loop, state machines, event flow) follows in the next section.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>0</b><span>runtime dependencies (<code>package.json</code> has devDependencies only)</span></div>
+  <div class="kpi"><b>~31.6k</b><span>lines of TypeScript in 107 files under <code>src/</code> (render alone ~17.6k)</span></div>
+  <div class="kpi"><b>11</b><span>module APIs in <code>src/contracts.ts</code> (<code>GameApi</code> ... <code>InputApi</code>)</span></div>
+  <div class="kpi"><b>1/240 s</b><span>fixed simulation substep (<code>MAX_SUBSTEP</code>)</span></div>
+  <div class="kpi"><b>35</b><span><code>GameEvent</code> variants on one synchronous <code>EventBus</code></span></div>
+  <div class="kpi"><b>3</b><span>stacked DOM layers: <code>#stage</code>, <code>#hud</code>, <code>#overlay</code></span></div>
+</div>
+
+<div class="callout note">
+<p><b>How to read the HLD.</b> It follows the C4 idea of zooming in: <em>context</em> (the app as one box among people and
+systems), <em>containers/modules</em> (the source packages and their allowed dependencies), <em>components</em> (the
+contract interfaces and their implementers), then <em>deployment</em>. Every name here is a real file, class, function or
+constant; numbers are "at the time of writing" and live in <code>src/core/constants.ts</code> or the file named beside them.</p>
+</div>
+
+<h3 id="hld-context">System context (C4 level 1)</h3>
+
+<p>The only human actor is the <b>player</b> (one person versus the CPU, or two people sharing one keyboard/screen in
+"Local Duel" hot-seat mode). Engineers interact with the same artefact through a dev server, a Node test runner and
+headless-Chrome harnesses. Every external system the app depends on is a <b>browser API</b>, not a service.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  P(["Player&lt;br/&gt;keyboard, mouse, touch"])
+  DEV(["Engineer"])
+  subgraph BROWSER["Web browser (any modern engine with Canvas2D + WebAudio)"]
+    APP["Crater Clash SPA&lt;br/&gt;index.html + one ES module bundle&lt;br/&gt;(src/main.ts composition root)"]
+    C2D["Canvas 2D API"]
+    GL["WebGL2 (optional)"]
+    WA["WebAudio API"]
+    LS[("localStorage&lt;br/&gt;crater-clash:settings:v1")]
+    SS[("sessionStorage&lt;br/&gt;cc.gameMode")]
+  end
+  subgraph HOSTS["Static hosting options"]
+    VDEV["Vite dev server&lt;br/&gt;127.0.0.1:5180 (HMR)"]
+    VPRE["Vite preview&lt;br/&gt;127.0.0.1:4180"]
+    NGX["Docker: nginx:stable-alpine&lt;br/&gt;host :8080 to container :80"]
+  end
+  GH["GitHub&lt;br/&gt;origin: abaxi326/crater-clash"]
+  NODE["Node 22.18+ / 24&lt;br/&gt;node:test, type stripping"]
+  CHR["Installed Google Chrome&lt;br/&gt;driven by Playwright"]
+
+  P -- "plays: aim, power, drive, fire" --> APP
+  APP -- "pixels, sound, DOM UI" --> P
+  APP --> C2D
+  APP -. "post FX, falls back to 2D" .-> GL
+  APP --> WA
+  APP -- "load / save settings" --> LS
+  APP -- "remember last mode tile" --> SS
+  VDEV -- "HTTP: index.html, src/*.ts on the fly" --> APP
+  VPRE -- "HTTP: dist/" --> APP
+  NGX -- "HTTP: dist/ + gzip + cache headers" --> APP
+  DEV -- "git push / pull" --> GH
+  DEV -- "npm run dev / build" --> VDEV
+  DEV -- "npm test" --> NODE
+  DEV -- "node scripts/*.mjs" --> CHR
+  CHR -- "drives pages, reads window.__cc" --> VDEV
+</pre>
+<figcaption>System context. Notice that every arrow out of the app goes to a <em>browser API</em>: there is no server-side
+logic, so the three hosting options are interchangeable static file servers. WebGL2 is dashed because it is optional
+(<code>createPostFx()</code> returns <code>null</code> without it). GitHub only hosts source (there is no <code>.github/</code>
+CI workflow at the time of writing).</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>External element</th><th>Interface</th><th>Data crossing the boundary</th><th>Failure behaviour</th></tr></thead>
+<tbody>
+<tr><td>Player</td><td>DOM events: <code>keydown</code>/<code>keyup</code> on <code>window</code>, pointer/touch/wheel on <code>#stage</code>, clicks on HUD and menu buttons</td><td>Aim, power, drive, fire, weapon choice, menu actions</td><td><code>Input</code> drops everything while <code>isBlocked()</code>; <code>Game</code> ignores calls unless <code>canControl()</code></td></tr>
+<tr><td>Canvas 2D</td><td><code>getContext('2d', { alpha: false })</code> in <code>RendererCore</code></td><td>The whole scene, every frame</td><td>Hard requirement: the constructor throws <code>'Canvas 2D is unavailable'</code></td></tr>
+<tr><td>WebGL2</td><td><code>createPostFx()</code> in <code>src/render/postfx.ts</code></td><td>Scene canvas uploaded as a texture; bloom, refraction, lenses, grade</td><td>Optional: <code>null</code> without WebGL2; a throwing pass sets <code>postFx = false</code>; context loss/restore is handled</td></tr>
+<tr><td>WebAudio</td><td><code>AudioContext</code> created lazily in <code>AudioEngine.unlock()</code></td><td>Synthesized voices, loops and music</td><td>No context before the first gesture: calls are no-ops; <code>setMusic</code> remembers the request</td></tr>
+<tr><td>localStorage</td><td><code>loadSettings()</code> / <code>saveSettings()</code> in <code>src/core/settings.ts</code></td><td>The <code>Settings</code> object (volumes, quality, post FX, shake, reduced motion, aim guide, FPS, name)</td><td>Read through <code>globalThis.localStorage?.</code>; errors are ignored and <code>sanitizeSettings()</code> whitelists every field</td></tr>
+<tr><td>URL query</td><td><code>URLSearchParams(location.search)</code> in <code>src/main.ts</code></td><td><code>play</code>, <code>mode</code>, <code>biome</code>, <code>seed</code>, <code>difficulty</code>, <code>weapon</code>, <code>quality</code>, <code>nopost</code>, <code>fps</code>, <code>mute</code></td><td>Invalid values are ignored; quality/post/FPS overrides are session-only and never persisted</td></tr>
+<tr><td>QA harness</td><td><code>window.__cc</code> (<code>game</code>, <code>renderer</code>, <code>start</code>, <code>fire</code>, <code>skip</code>, <code>setTimeScale</code> ...)</td><td>Commands in; state and <code>renderer.stats()</code> out</td><td>Scripts exit <b>2</b> on any console error, page error or failed check</td></tr>
+</tbody>
+</table>
+
+<h3 id="hld-containers">Module view (C4 level 2): the seven source packages</h3>
+
+<p>Inside the bundle the code is cut into five directories plus two root files. The cut follows one rule from
+<code>DESIGN.md</code> section 2: <b>the simulation owns the truth; everything else presents it</b>. <code>src/main.ts</code> is the
+<em>composition root</em>: the only file that constructs the top-level modules and the only one that knows all of them.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  MAIN["src/main.ts&lt;br/&gt;composition root: wiring, frame loop,&lt;br/&gt;app flow, settings, URL params, window.__cc&lt;br/&gt;~445 lines"]
+  subgraph PRES["Presentation (browser-only, reads state, never writes it)"]
+    direction LR
+    REN["src/render&lt;br/&gt;Renderer + RendererCore, Camera, TerrainLayer,&lt;br/&gt;Background, TankRenderer, EntityRenderer,&lt;br/&gt;Fx, BodyRenderer, PostFx (WebGL2)&lt;br/&gt;~17.6k lines"]
+    AUD["src/audio&lt;br/&gt;AudioEngine, Synth, Sfx, Loops, Music&lt;br/&gt;~2.9k lines"]
+    UI["src/ui&lt;br/&gt;Hud, Menus, Input + CSS&lt;br/&gt;~4.7k lines TS"]
+  end
+  SIM["src/sim (deterministic, DOM-free, runs in Node)&lt;br/&gt;Game, physics, weapons, ai, Terrain, terrainGen, bodies&lt;br/&gt;~4.2k lines"]
+  CON["src/contracts.ts&lt;br/&gt;module interfaces + per-frame types&lt;br/&gt;type-only, ~360 lines"]
+  CORE["src/core (shared kernel, DOM-free)&lt;br/&gt;types, events, constants, weapons, biomes, rules,&lt;br/&gt;gravity, geometry, rng, math, color, teams, settings, time&lt;br/&gt;~1.5k lines"]
+
+  MAIN --> REN
+  MAIN --> AUD
+  MAIN --> UI
+  MAIN --> SIM
+  REN --> CON
+  AUD --> CON
+  UI --> CON
+  SIM -. "implements GameApi" .-> CON
+  REN --> CORE
+  AUD --> CORE
+  UI --> CORE
+  SIM --> CORE
+  CON --> CORE
+  REN -. "type Terrain; stepFlight (cosmetic arcs)" .-> SIM
+
+  classDef sim fill:#12324a,stroke:#3fc1ff,color:#e8f6ff
+  classDef core fill:#2b2b12,stroke:#ffc457,color:#fff6dc
+  class SIM sim
+  class CORE,CON core
+</pre>
+<figcaption>Container view. Solid arrows are "imports from". The three presentation packages are <b>peers that never import
+each other</b>; they only meet in <code>main.ts</code>. The one dotted edge from <code>render</code> into <code>sim</code> is
+read-only reuse: six type-only imports of <code>Terrain</code> and one value import of the integrator <code>stepFlight</code>
+(in <code>src/render/fx/space.ts</code>, to draw cosmetic orbit arcs with exactly the same physics as real shots).</figcaption>
+</figure>
+
+<h4 id="hld-layers">Layering and allowed dependency directions</h4>
+
+<p>Measured from the actual import statements in <code>src/</code> (each <code>import ... from</code> that crosses a package
+boundary; <i>t</i> = <code>import type</code>, which is erased at build time):</p>
+
+<figure>
+<pre class="mermaid">
+flowchart BT
+  subgraph L0["Layer 0: shared kernel (pure data + helpers, no DOM, deterministic)"]
+    CORE["src/core/*"]
+  end
+  subgraph L05["Layer 0.5: contracts (types only)"]
+    CON["src/contracts.ts"]
+  end
+  subgraph L1["Layer 1: simulation (no DOM, seeded RNG only)"]
+    SIM["src/sim/*"]
+  end
+  subgraph L2["Layer 2: presentation peers (browser APIs)"]
+    REN["src/render/*"]
+    AUD["src/audio/*"]
+    UI["src/ui/*"]
+  end
+  subgraph L3["Layer 3: composition root"]
+    MAIN["src/main.ts"]
+  end
+  CON -- "7t" --> CORE
+  SIM -- "33 + 14t" --> CORE
+  SIM -- "1t (GameApi)" --> CON
+  REN -- "110 + 46t" --> CORE
+  REN -- "18t" --> CON
+  REN -- "1 + 6t" --> SIM
+  AUD -- "8 + 7t" --> CORE
+  AUD -- "3t" --> CON
+  UI -- "27 + 18t" --> CORE
+  UI -- "7t" --> CON
+  MAIN -- "1" --> SIM
+  MAIN -- "1" --> REN
+  MAIN -- "1" --> AUD
+  MAIN -- "3" --> UI
+  MAIN -- "5 + 2t" --> CORE
+  CORE -. "1t: types.ts imports type Terrain" .-> SIM
+</pre>
+<figcaption>Dependencies point <b>downward</b> only, with one deliberate type-only back-edge: <code>src/core/types.ts</code>
+imports <code>type Terrain</code> from <code>src/sim/terrain.ts</code> so that <code>GameState.terrain</code> is strongly typed.
+Because it is <code>import type</code> under <code>verbatimModuleSyntax</code>, it disappears at runtime and creates no module
+cycle. Note what is <em>absent</em>: no edge from <code>sim</code> or <code>core</code> to any presentation package, and no edge
+between <code>render</code>, <code>audio</code> and <code>ui</code>.</figcaption>
+</figure>
+
+<figure>
+<svg viewBox="0 0 760 330" role="img" aria-label="Layer stack of Crater Clash with the DOM-free zone marked" style="width:100%;max-width:760px">
+  <defs>
+    <linearGradient id="hldL3" x1="0" x2="1"><stop offset="0" stop-color="#5a3d8a"/><stop offset="1" stop-color="#3b2a63"/></linearGradient>
+    <linearGradient id="hldL2" x1="0" x2="1"><stop offset="0" stop-color="#7a3b2a"/><stop offset="1" stop-color="#5b2a1c"/></linearGradient>
+    <linearGradient id="hldL1" x1="0" x2="1"><stop offset="0" stop-color="#14506e"/><stop offset="1" stop-color="#0f3a52"/></linearGradient>
+    <linearGradient id="hldL0" x1="0" x2="1"><stop offset="0" stop-color="#5e5419"/><stop offset="1" stop-color="#433c12"/></linearGradient>
+  </defs>
+  <g font-family="sans-serif" font-size="13" fill="#f2f2f2">
+    <rect x="20" y="14" width="520" height="54" rx="8" fill="url(#hldL3)"/>
+    <text x="36" y="38" font-weight="700">L3  src/main.ts</text>
+    <text x="36" y="57" font-size="11.5" opacity=".85">constructs every module, owns the loop, routes events, implements UiActions</text>
+    <rect x="20" y="80" width="170" height="70" rx="8" fill="url(#hldL2)"/>
+    <text x="34" y="104" font-weight="700">L2  src/render</text>
+    <text x="34" y="122" font-size="11.5" opacity=".85">Canvas2D + WebGL2</text>
+    <text x="34" y="139" font-size="11.5" opacity=".85">RendererApi</text>
+    <rect x="195" y="80" width="170" height="70" rx="8" fill="url(#hldL2)"/>
+    <text x="209" y="104" font-weight="700">L2  src/audio</text>
+    <text x="209" y="122" font-size="11.5" opacity=".85">WebAudio, procedural</text>
+    <text x="209" y="139" font-size="11.5" opacity=".85">AudioApi</text>
+    <rect x="370" y="80" width="170" height="70" rx="8" fill="url(#hldL2)"/>
+    <text x="384" y="104" font-weight="700">L2  src/ui</text>
+    <text x="384" y="122" font-size="11.5" opacity=".85">DOM + CSS</text>
+    <text x="384" y="139" font-size="11.5" opacity=".85">HudApi, MenusApi, InputApi</text>
+    <rect x="20" y="162" width="520" height="58" rx="8" fill="url(#hldL1)"/>
+    <text x="36" y="187" font-weight="700">L1  src/sim   (implements GameApi)</text>
+    <text x="36" y="206" font-size="11.5" opacity=".85">Game, physics, weapons, ai, Terrain, terrainGen, bodies</text>
+    <rect x="20" y="232" width="520" height="34" rx="8" fill="#3a3a3a" stroke="#ffc457" stroke-dasharray="4 3"/>
+    <text x="36" y="254" font-weight="700">L0.5  src/contracts.ts  (types only, erased at build)</text>
+    <rect x="20" y="276" width="520" height="40" rx="8" fill="url(#hldL0)"/>
+    <text x="36" y="301" font-weight="700">L0  src/core   types, events, constants, rng, math, time ...</text>
+    <rect x="560" y="162" width="185" height="154" rx="10" fill="none" stroke="#3fc1ff" stroke-width="2"/>
+    <text x="574" y="186" fill="#7fd6ff" font-weight="700">DOM-free zone</text>
+    <text x="574" y="208" font-size="11.5">no window / document</text>
+    <text x="574" y="226" font-size="11.5">no Math.random()</text>
+    <text x="574" y="244" font-size="11.5">no Date.now()</text>
+    <text x="574" y="262" font-size="11.5">seeded Rng (mulberry32)</text>
+    <text x="574" y="280" font-size="11.5">imported by node:test</text>
+    <text x="574" y="298" font-size="11.5">deterministic per seed</text>
+    <line x1="545" y1="190" x2="560" y2="190" stroke="#3fc1ff" stroke-width="2"/>
+    <line x1="545" y1="296" x2="560" y2="296" stroke="#3fc1ff" stroke-width="2"/>
+    <rect x="560" y="80" width="185" height="70" rx="10" fill="none" stroke="#ff7448" stroke-width="2"/>
+    <text x="574" y="104" fill="#ffab8f" font-weight="700">Browser zone</text>
+    <text x="574" y="124" font-size="11.5">reads GameState</text>
+    <text x="574" y="142" font-size="11.5">reacts to GameEvents</text>
+  </g>
+</svg>
+<figcaption>The layer cake. The blue frame marks code that must stay deterministic and DOM-free; it is exactly what the
+Node test runner imports directly. The one guarded exception inside <code>src/core</code> is <code>settings.ts</code>, which
+touches <code>globalThis.localStorage?.</code> and <code>globalThis.matchMedia?.</code> through optional chaining, so it still
+loads in Node; the simulation never imports it. Presentation code <em>may</em> use <code>Math.random()</code> (e.g.
+<code>randomSeed()</code> in <code>main.ts</code>, particle jitter).</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>importer \ imported</th><th>core</th><th>contracts</th><th>sim</th><th>render</th><th>audio</th><th>ui</th></tr></thead>
+<tbody>
+<tr><th>core</th><td>-</td><td>0</td><td>1t</td><td>0</td><td>0</td><td>0</td></tr>
+<tr><th>contracts</th><td>7t</td><td>-</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+<tr><th>sim</th><td>33 + 14t</td><td>1t</td><td>-</td><td>0</td><td>0</td><td>0</td></tr>
+<tr><th>render</th><td>110 + 46t</td><td>18t</td><td>1 + 6t</td><td>-</td><td>0</td><td>0</td></tr>
+<tr><th>audio</th><td>8 + 7t</td><td>3t</td><td>0</td><td>0</td><td>-</td><td>0</td></tr>
+<tr><th>ui</th><td>27 + 18t</td><td>7t</td><td>0</td><td>0</td><td>0</td><td>-</td></tr>
+<tr><th>main.ts</th><td>5 + 2t</td><td>1t</td><td>1</td><td>1</td><td>1</td><td>3</td></tr>
+</tbody>
+</table>
+<p>Dependency structure matrix (import statements, at the time of writing). Read a row as "this package imports that one".
+Above the diagonal everything is zero except the type-only <code>core &rarr; sim</code> cell, so the runtime module graph is a
+DAG. A quick way to re-measure: grep the <code>from '../</code> specifiers in each directory.</p>
+
+<h4 id="hld-module-responsibilities">Module responsibilities</h4>
+
+<table class="data">
+<thead><tr><th>Package</th><th>Entry types / classes</th><th>Owns</th><th>Must never</th><th>Runs in Node?</th></tr></thead>
+<tbody>
+<tr><td><code>src/core</code></td><td><code>GameState</code>, <code>GameEvent</code>, <code>EventBus</code>, <code>Rng</code>, <code>TimeControl</code>, <code>WEAPONS</code>, <code>BIOMES</code>, <code>Settings</code></td><td>Shared vocabulary, tuning constants, pure helpers (<code>rules.ts</code>, <code>gravity.ts</code>, <code>geometry.ts</code>)</td><td>Touch the DOM (except guarded storage in <code>settings.ts</code>), use unseeded randomness</td><td><span class="badge">yes</span></td></tr>
+<tr><td><code>src/sim</code></td><td><code>Game implements GameApi</code>, <code>Terrain</code>, <code>planShot()</code>, <code>generateTerrain()</code>, <code>generateBodies()</code></td><td>The only mutable truth: <code>GameState</code>; rules, physics, weapons, CPU, terrain bitmap</td><td>Import presentation; read the clock; call <code>Math.random()</code></td><td><span class="badge">yes</span></td></tr>
+<tr><td><code>src/render</code></td><td><code>Renderer extends RendererCore</code>, <code>Background</code>, <code>TankRenderer</code>, <code>EntityRenderer</code>, <code>Fx</code>, <code>BodyRenderer</code>, <code>createPostFx()</code></td><td>Canvases, camera, baked sprites, particle pools, post FX; the <code>FxHooks</code> that drive <code>TimeControl</code></td><td>Mutate <code>GameState</code></td><td>no (Canvas/WebGL)</td></tr>
+<tr><td><code>src/audio</code></td><td><code>AudioEngine</code> &rarr; <code>Synth</code>, <code>Sfx</code>, <code>Loops</code>, <code>Music</code></td><td>The <code>AudioContext</code>, routing graph, voices, music scheduler</td><td>Mutate state; create the context before a user gesture</td><td>no (WebAudio)</td></tr>
+<tr><td><code>src/ui</code></td><td><code>Hud</code>, <code>Menus</code>, <code>Input</code></td><td>DOM under <code>#hud</code> and <code>#overlay</code>; keyboard/pointer translation into <code>GameApi</code> calls</td><td>Mutate state directly (it calls <code>GameApi</code> or <code>UiActions</code>)</td><td>no (DOM)</td></tr>
+<tr><td><code>src/contracts.ts</code></td><td>11 module APIs + <code>FxHooks</code>, <code>UiActions</code>, <code>InputDeps</code> and per-frame data types</td><td>The seams between modules</td><td>Contain code (it is type-only)</td><td>n/a</td></tr>
+<tr><td><code>src/main.ts</code></td><td><code>loop()</code>, <code>tick()</code>, <code>onEvent()</code>, <code>startMatch()</code>, <code>startAttract()</code>, <code>actions</code></td><td>Lifecycle, app mode, settings application, QA hooks</td><td>Contain game rules (the sim does)</td><td>no</td></tr>
+</tbody>
+</table>
+
+<h3 id="hld-contracts">Component contracts (C4 level 3): <code>src/contracts.ts</code></h3>
+
+<p>Every major module is written against an interface in <code>src/contracts.ts</code> and declares it with
+<code>implements XApi</code>, so the TypeScript compiler checks the seam. The file is <b>type-only</b> (it contains no
+runtime code), and it imports only types from <code>src/core</code>. Three groups of contracts exist: the
+<em>simulation API</em> used by input and UI, the <em>presentation APIs</em> the shell drives, and the <em>callback
+contracts</em> (<code>UiActions</code>, <code>InputDeps</code>, <code>FxHooks</code>) that let a lower-level module ask a
+higher-level one for something without importing it (dependency inversion).</p>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class GameApi {
+    &lt;&lt;interface&gt;&gt;
+    +state GameState
+    +events EventBus
+    +newMatch(config) void
+    +update(dt) void
+    +setPaused(paused) void
+    +canControl() boolean
+    +setAngle(deg) void
+    +adjustAngle(delta) void
+    +setPower(power) void
+    +adjustPower(delta) void
+    +setMove(dir) void
+    +selectWeapon(id) void
+    +cycleWeapon(dir) void
+    +fire() boolean
+    +aimGuide(maxLength) Vec2List
+    +lastShotPath(player) Vec2List
+  }
+  class Game {
+    -stepAcc number
+    -endTimer number
+    -rng Rng
+    -aiRng Rng
+    -substep(h)
+    -phaseLogic()
+    -fireActive()
+    -damageTank()
+    -endGame()
+  }
+  class InputApi {
+    &lt;&lt;interface&gt;&gt;
+    +attach(target) void
+    +detach() void
+    +update(dt) void
+  }
+  class InputDeps {
+    &lt;&lt;interface&gt;&gt;
+    +game GameApi
+    +screenToWorld(x, y) Vec2
+    +onPause() void
+    +onToggleWeapons() void
+    +uiSound(sound) void
+    +isBlocked() boolean
+  }
+  class Input
+  class HudApi {
+    &lt;&lt;interface&gt;&gt;
+    +mount(root) void
+    +setVisible(visible) void
+    +reset(state) void
+    +update(state, game, dt) void
+    +handleEvent(e, state) void
+    +toggleWeaponPicker(open) void
+    +isWeaponPickerOpen() boolean
+  }
+  class Hud
+  class MenusApi {
+    &lt;&lt;interface&gt;&gt;
+    +mount(root) void
+    +show(screen, state) void
+    +current() MenuScreen
+    +back() boolean
+    +handleEvent(e, state) void
+    +update(dt, state) void
+  }
+  class Menus
+  class UiActions {
+    &lt;&lt;interface&gt;&gt;
+    +startMatch(config) void
+    +rematch() void
+    +quitToMenu() void
+    +pause() void
+    +resume() void
+    +applySettings(settings) void
+    +getSettings() Settings
+    +uiSound(sound) void
+    +thumbnail(biome, w, h) Canvas
+  }
+  class AudioApi {
+    &lt;&lt;interface&gt;&gt;
+    +unlock() void
+    +setVolumes(master, sfx, music) void
+    +setMusic(mode, biome) void
+    +handleEvent(e, state) void
+    +update(dt, state, timeScale) void
+    +ui(sound) void
+    +setDucked(ducked) void
+  }
+  class AudioEngine
+  class MainShell {
+    actions UiActions
+    inputDeps InputDeps
+    onEvent(e)
+    tick(realDt, simDt, draw)
+  }
+  GameApi &lt;|.. Game
+  InputApi &lt;|.. Input
+  HudApi &lt;|.. Hud
+  MenusApi &lt;|.. Menus
+  AudioApi &lt;|.. AudioEngine
+  UiActions &lt;|.. MainShell : object literal
+  InputDeps &lt;|.. MainShell : object literal
+  Input --&gt; InputDeps : constructor(deps)
+  InputDeps --&gt; GameApi : game
+  Hud --&gt; UiActions : constructor(actions)
+  Menus --&gt; UiActions : constructor(actions)
+  Hud ..&gt; GameApi : reads in update
+</pre>
+<figcaption>Simulation, UI and audio contracts. <code>MainShell</code> is not a class in the code: it stands for the two object
+literals (<code>actions</code> and the <code>Input</code> deps) in <code>src/main.ts</code>. Notice the inversion: <code>Hud</code>
+and <code>Menus</code> can start a match or open settings only through <code>UiActions</code>, and <code>Input</code> reaches the game
+only through <code>InputDeps.game</code>, so none of the UI classes import <code>main.ts</code> or <code>Game</code>.
+(<code>Vec2List</code> abbreviates <code>Vec2[]</code> / <code>readonly Vec2[]</code>.)</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction TB
+  class RendererApi {
+    &lt;&lt;interface&gt;&gt;
+    +hooks FxHooks
+    +quality Quality
+    +render(state, game, frame) void
+    +handleEvent(e, state) void
+    +onRoundStart(state) void
+    +resize() void
+    +screenToWorld(cx, cy) Vec2
+    +worldToScreen(x, y) Vec2
+    +applySettings(settings) void
+    +stats() RenderStats
+    +thumbnail(biome, w, h) Canvas
+  }
+  class RendererCore {
+    -scene HTMLCanvasElement
+    -ctx CanvasRenderingContext2D
+    -camera Camera
+    -terrainLayer TerrainLayer
+    -decor Decor
+    -overlay Overlay
+    -bodies BodyRenderer
+    -auto AutoQuality
+    -safeArea SafeArea
+    +constructor(stage, time, modules)
+  }
+  class Renderer {
+    +constructor(stage, time, options)
+  }
+  class RenderModules {
+    &lt;&lt;factory&gt;&gt;
+    +background() BackgroundApi
+    +tanks() TankRendererApi
+    +entities() EntityRendererApi
+    +fx(hooks) FxApi
+    +postfx() PostFxApi or null
+  }
+  class FxHooks {
+    &lt;&lt;interface&gt;&gt;
+    +shake(trauma)
+    +shockwave(x, y, strength)
+    +chroma(amount)
+    +flash(color, intensity)
+    +hitStop(seconds)
+    +slowMo(scale, seconds)
+    +focus(x, y, zoom, seconds)
+  }
+  class BackgroundApi {
+    &lt;&lt;interface&gt;&gt;
+    +setBiome(biome, seed)
+    +update(dt, wind, time)
+    +drawBack(ctx, view)
+    +drawFront(ctx, view)
+    +thumbnail(biome, w, h)
+  }
+  class TankRendererApi {
+    &lt;&lt;interface&gt;&gt;
+    +draw(ctx, tank, info)
+  }
+  class EntityRendererApi {
+    &lt;&lt;interface&gt;&gt;
+    +update(dt, state)
+    +handleEvent(e, state)
+    +drawCrates(ctx, state, view)
+    +drawProjectiles(ctx, state, view)
+    +clear()
+  }
+  class FxApi {
+    &lt;&lt;interface&gt;&gt;
+    +handleEvent(e, state)
+    +update(dt, state)
+    +drawBack(ctx, view, state)
+    +drawFront(ctx, view, state)
+    +lights() LightSourceList
+    +particleCount() number
+    +setQuality(quality, reducedMotion)
+    +clear()
+  }
+  class PostFxApi {
+    &lt;&lt;interface&gt;&gt;
+    +canvas HTMLCanvasElement
+    +resize(width, height)
+    +render(source, frame)
+    +dispose()
+  }
+  class TimeControl {
+    +hitStop(seconds)
+    +slowMo(scale, seconds)
+    +step(realDt) number
+    +scale number
+    +reset()
+  }
+  RendererApi &lt;|.. RendererCore
+  RendererCore &lt;|-- Renderer
+  Renderer ..&gt; RenderModules : DEFAULT_RENDER_MODULES
+  RendererCore *-- FxHooks : builds hooks
+  RendererCore *-- BackgroundApi
+  RendererCore *-- TankRendererApi
+  RendererCore *-- EntityRendererApi
+  RendererCore *-- FxApi
+  RendererCore o-- PostFxApi : optional
+  BackgroundApi &lt;|.. Background
+  TankRendererApi &lt;|.. TankRenderer
+  EntityRendererApi &lt;|.. EntityRenderer
+  FxApi &lt;|.. Fx
+  PostFxApi &lt;|.. PostFx
+  Fx --&gt; FxHooks : constructor(hooks)
+  FxHooks ..&gt; TimeControl : hitStop, slowMo
+</pre>
+<figcaption>Rendering contracts. <code>Renderer</code> is a thin subclass that binds <code>DEFAULT_RENDER_MODULES</code>
+(<code>Background</code>, <code>TankRenderer</code>, <code>EntityRenderer</code>, <code>Fx</code>, <code>createPostFx()</code>);
+sandboxes pass <code>RendererOptions.factories</code> to swap any of them for a stub. The core directly owns the parts that are
+not behind a contract: <code>Camera</code>, <code>TerrainLayer</code>, <code>Decor</code>, <code>Overlay</code>,
+<code>BodyRenderer</code>, <code>AutoQuality</code> and <code>SafeArea</code>. <code>FxHooks</code> is how a pure visual module
+(<code>Fx</code>) bends <em>simulation time</em> without knowing about <code>TimeControl</code>; the hook implementation drops
+<code>hitStop</code>, <code>slowMo</code> and <code>chroma</code> under reduced motion.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class RenderFrame {
+    time number
+    realDt number
+    dt number
+    settings Settings
+    showAimGuide boolean
+    attract boolean
+  }
+  class ViewInfo {
+    left top right bottom
+    scale number
+    cw ch dpr
+    time number
+    dt number
+    quality Quality
+    reducedMotion boolean
+  }
+  class PostFxFrame {
+    time number
+    grade ColorGrade
+    bloomScale number
+    chroma number
+    flash rgba
+    grain number
+    quality Quality
+  }
+  class Shockwave {
+    x y
+    radius width
+    strength
+  }
+  class Lens {
+    x y
+    radius
+    strength
+  }
+  class LightSource {
+    x y
+    radius
+    color string
+    intensity
+  }
+  class TankDrawInfo {
+    team TeamColors
+    active boolean
+    aiming boolean
+    time dt
+    biome BiomeId
+  }
+  class RenderStats {
+    fps frameMs
+    particles number
+    postFx boolean
+  }
+  RenderFrame ..&gt; ViewInfo : renderer derives per frame
+  PostFxFrame "1" *-- "0..8" Shockwave : shockwaves
+  PostFxFrame "1" *-- "0..4" Lens : lenses (optional)
+  ViewInfo ..&gt; LightSource : fx.lights + decor.lights
+  RenderFrame ..&gt; TankDrawInfo : one per tank
+</pre>
+<figcaption>Per-frame value types carried across the seams. The shell fills one reused <code>RenderFrame</code>
+(<code>frameInfo</code> in <code>main.ts</code>); the renderer derives a reused <code>ViewInfo</code> for every draw call and a reused
+<code>PostFxFrame</code> for the WebGL pass (at most 8 shockwaves and 4 lenses reach the composite shader). Reusing these objects
+is part of the "no per-frame allocation" rule.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Contract</th><th>Implementer (file)</th><th>Constructed by</th><th>Called by</th></tr></thead>
+<tbody>
+<tr><td><code>GameApi</code></td><td><code>Game</code> (<code>src/sim/game.ts</code>)</td><td><code>main.ts</code>: <code>new Game()</code> (starts an idle attract state via <code>DEFAULT_CONFIG</code>)</td><td>shell loop (<code>update</code>, <code>newMatch</code>, <code>setPaused</code>), <code>Input</code>, HUD dock, renderer overlay (<code>aimGuide</code>, <code>lastShotPath</code>)</td></tr>
+<tr><td><code>RendererApi</code></td><td><code>Renderer extends RendererCore</code> (<code>src/render/renderer.ts</code>, <code>core/rendererCore.ts</code>)</td><td><code>new Renderer(stageEl, time)</code></td><td>shell (<code>render</code>, <code>handleEvent</code>, <code>onRoundStart</code>, <code>applySettings</code>); <code>Input</code> via <code>screenToWorld</code>; setup screen via <code>actions.thumbnail</code></td></tr>
+<tr><td><code>FxHooks</code></td><td>object literal inside <code>RendererCore</code> (<code>renderer.hooks</code>)</td><td>the <code>RendererCore</code> constructor</td><td><code>Fx</code> (explosions, final-shot cinematic); the shell (<code>hooks.focus</code> on the winner)</td></tr>
+<tr><td><code>BackgroundApi</code></td><td><code>Background</code> (<code>src/render/background.ts</code>)</td><td><code>RenderModules.background()</code></td><td><code>RendererCore</code></td></tr>
+<tr><td><code>TankRendererApi</code></td><td><code>TankRenderer</code> (<code>src/render/tanks.ts</code>)</td><td><code>RenderModules.tanks()</code></td><td><code>RendererCore.drawTanks</code></td></tr>
+<tr><td><code>EntityRendererApi</code></td><td><code>EntityRenderer</code> (<code>src/render/entities.ts</code>)</td><td><code>RenderModules.entities()</code></td><td><code>RendererCore</code></td></tr>
+<tr><td><code>FxApi</code></td><td><code>Fx</code> (<code>src/render/fx.ts</code>)</td><td><code>RenderModules.fx(hooks)</code></td><td><code>RendererCore</code></td></tr>
+<tr><td><code>PostFxApi</code></td><td><code>PostFx</code> (module-private class in <code>src/render/postfx.ts</code>)</td><td><code>createPostFx()</code>, <code>null</code> without WebGL2</td><td><code>RendererCore.renderPost</code></td></tr>
+<tr><td><code>AudioApi</code></td><td><code>AudioEngine</code> (<code>src/audio/audio.ts</code>)</td><td><code>new AudioEngine()</code>; <code>Synth</code>/<code>Sfx</code>/<code>Music</code>/<code>Loops</code> built on <code>unlock()</code></td><td>shell (events, <code>update</code>, music, ducking), <code>actions.uiSound</code></td></tr>
+<tr><td><code>HudApi</code></td><td><code>Hud</code> (<code>src/ui/hud.ts</code>)</td><td><code>new Hud(actions)</code>, <code>mount(#hud)</code></td><td>shell</td></tr>
+<tr><td><code>MenusApi</code></td><td><code>Menus</code> (<code>src/ui/menus.ts</code>)</td><td><code>new Menus(actions)</code>, <code>mount(#overlay)</code></td><td>shell, <code>InputDeps.onPause</code></td></tr>
+<tr><td><code>InputApi</code></td><td><code>Input</code> (<code>src/ui/input.ts</code>)</td><td><code>new Input(deps)</code>, <code>attach(stageEl)</code></td><td>shell (<code>update(realDt)</code>)</td></tr>
+<tr><td><code>UiActions</code>, <code>InputDeps</code></td><td>object literals in <code>src/main.ts</code></td><td>module load of <code>main.ts</code></td><td><code>Hud</code>, <code>Menus</code>, <code>Input</code></td></tr>
+</tbody>
+</table>
+
+<h4 id="hld-object-graph">Runtime object graph</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  MAIN(["main.ts module scope"])
+  MAIN --> TC["time: TimeControl"]
+  MAIN --> G["game: Game"]
+  MAIN --> R["renderer: Renderer"]
+  MAIN --> A["audio: AudioEngine"]
+  MAIN --> H["hud: Hud"]
+  MAIN --> M["menus: Menus"]
+  MAIN --> I["input: Input"]
+  MAIN --> ACT["actions: UiActions"]
+  G --> ST[("state: GameState")]
+  G --> BUS{{"events: EventBus"}}
+  ST --> TER["terrain: Terrain&lt;br/&gt;Uint32Array px"]
+  BUS -- "single handler: onEvent" --> MAIN
+  R -- "holds" --> TC
+  R --> CAM["Camera"]
+  R --> TL["TerrainLayer"]
+  R --> BG["Background"]
+  R --> FX["Fx"]
+  R --> EN["EntityRenderer"]
+  R --> TK["TankRenderer"]
+  R --> BOD["BodyRenderer"]
+  R --> PFX["PostFx or null"]
+  FX -- "hooks" --> R
+  H --> ACT
+  M --> ACT
+  I -- "deps.game" --> G
+  ACT -- "closures call" --> MAIN
+</pre>
+<figcaption>Who holds a reference to whom after boot. Only <code>main.ts</code> sees everything. The renderer is the only
+presentation module that holds <code>TimeControl</code> (to serve <code>hitStop</code>/<code>slowMo</code>), and <code>Input</code> is the
+only one holding the game (through <code>InputDeps</code>). The bus has exactly one subscriber, so the delivery order is decided
+in one place (<code>onEvent</code>).</figcaption>
+</figure>
+
+<div class="callout tip">
+<p><b>Why contracts-first paid off.</b> <code>DESIGN.md</code> section 3 assigns each contract to a separate owner (simulation,
+render core, background, tanks, entities, effects, post FX, audio, HUD and input, menus, integration). Because the interfaces
+and the shared <code>src/core</code> data were fixed first, those modules could be built in parallel and tested in isolation in
+their own <code>sandbox/&lt;module&gt;.html</code> page against stubs, then plugged together in <code>main.ts</code>.</p>
+</div>
+
+<h3 id="hld-deployment">Deployment views</h3>
+
+<p>Because the product is a static bundle, "deployment" means only <em>where the files come from</em>. Three topologies exist,
+and all of them produce byte-for-byte the same application behaviour; they differ in transpilation (on the fly versus ahead
+of time), caching headers and ports.</p>
+
+<table class="data">
+<thead><tr><th>Topology</th><th>Command</th><th>URL</th><th>Serves</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td>Development</td><td><code>npm run dev</code> (<code>vite</code>)</td><td>http://127.0.0.1:5180</td><td><code>index.html</code>, <code>src/**/*.ts</code> transformed per request, <code>/sandbox/*.html</code>, this portal at <code>/docs/</code></td><td>HMR; <code>strictPort: true</code> (fails instead of hopping ports); loopback only unless <code>-- --host</code></td></tr>
+<tr><td>Preview</td><td><code>npm run build</code> then <code>npm run preview</code></td><td>http://127.0.0.1:4180</td><td><code>dist/</code></td><td>Same bundle as production; loopback only</td></tr>
+<tr><td>Container</td><td><code>docker compose up --build -d</code></td><td>http://localhost:8080</td><td><code>dist/</code> via nginx on container port 80</td><td>gzip, immutable caching for hashed assets, <code>HEALTHCHECK</code></td></tr>
+</tbody>
+</table>
+
+<h4 id="hld-deploy-dev">Development topology</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph WS["Engineer workstation"]
+    subgraph VITE["Vite 7 dev server 127.0.0.1:5180"]
+      T["on-demand TS transform&lt;br/&gt;(type stripping only)"]
+      HMR["HMR websocket"]
+    end
+    SRC[("src/, index.html,&lt;br/&gt;public/fonts")]
+    SBX[("sandbox/*.html")]
+    DOCS[("docs/ (this portal)")]
+    NODE["node --experimental-strip-types&lt;br/&gt;--test tests/**/*.test.ts"]
+    TSC["tsc --noEmit&lt;br/&gt;(include: src)"]
+    PW["Playwright scripts&lt;br/&gt;scripts/*.mjs"]
+    CHR["Installed Chrome&lt;br/&gt;channel: chrome, headless"]
+    SHOTS[("shots/*.png")]
+  end
+  BR["Browser tab"]
+  SRC --> T
+  SBX --> T
+  DOCS --> T
+  T -- "HTTP" --> BR
+  HMR -. "push updates" .-> BR
+  SRC -- "src/sim, src/core imported directly" --> NODE
+  SRC --> TSC
+  PW --> CHR
+  CHR -- "HTTP" --> VITE
+  CHR -- "window.__cc" --> PW
+  PW --> SHOTS
+</pre>
+<figcaption>Development. Two consumers read <code>src/</code> without any build step: the browser (through Vite's on-demand
+transform) and Node's test runner (through native type stripping). That is only possible because the code avoids
+non-erasable TypeScript (<code>erasableSyntaxOnly</code>) and writes explicit <code>.ts</code> import extensions. Type checking is a
+separate, explicit step (<code>npm run typecheck</code>).</figcaption>
+</figure>
+
+<h4 id="hld-deploy-build">Production build pipeline</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  A["npm run build"] --> B{"tsc --noEmit&lt;br/&gt;strict, src/ only"}
+  B -- "type error" --> X["build fails"]
+  B -- "ok" --> C["vite build&lt;br/&gt;target es2022&lt;br/&gt;chunkSizeWarningLimit 1500 kB"]
+  C --> D["dist/index.html"]
+  C --> E["dist/assets/index-hash.js&lt;br/&gt;(one chunk: whole game)"]
+  C --> F["dist/assets/index-hash.css"]
+  P[("public/fonts")] -- "copied verbatim" --> G["dist/fonts/"]
+  D &amp; E &amp; F &amp; G --> H(["fully static site:&lt;br/&gt;any static host works"])
+</pre>
+<figcaption>Production build. The game ships as one JS chunk and one CSS file with content hashes in their names, which is
+what lets nginx cache <code>/assets/</code> forever. Sandboxes are dev-only and never bundled; whether the portal under
+<code>docs/</code> is emitted to <code>dist/docs/</code> depends on the Vite build inputs configured for it.</figcaption>
+</figure>
+
+<h4 id="hld-deploy-docker">Docker multi-stage image and nginx</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  subgraph S1["Stage 1: build  (FROM node:24-alpine AS build)"]
+    direction TB
+    s1a["ENV CI=1 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1"] --> s1b["COPY package.json package-lock.json"]
+    s1b --> s1c["RUN npm ci --no-audit --no-fund&lt;br/&gt;(cached layer: changes only with the lockfile)"]
+    s1c --> s1d["COPY tsconfig.json vite.config.ts index.html&lt;br/&gt;COPY public, COPY src"]
+    s1d --> s1e["RUN npm run build&lt;br/&gt;(a type error fails the image)"]
+  end
+  subgraph S2["Stage 2: runtime  (FROM nginx:stable-alpine)"]
+    direction TB
+    s2a["COPY docker/nginx.conf to /etc/nginx/conf.d/default.conf"] --> s2b["COPY --from=build /app/dist to /usr/share/nginx/html"]
+    s2b --> s2c["EXPOSE 80"]
+    s2c --> s2d["HEALTHCHECK every 30s:&lt;br/&gt;wget -q --spider http://127.0.0.1/"]
+  end
+  s1e -- "only dist/ crosses the stage boundary" --> s2b
+  subgraph HOST["Host (compose.yaml: service game, restart unless-stopped)"]
+    PORT["host :8080"] --> C80["container :80"]
+  end
+  s2d --> C80
+</pre>
+<figcaption>The Dockerfile. The runtime image contains nginx plus static files only: no Node, no <code>node_modules</code>, no
+source. <code>.dockerignore</code> keeps <code>node_modules</code>, <code>dist</code>, <code>shots</code>, <code>sandbox</code>,
+<code>tests</code>, <code>scripts</code> and the Markdown docs out of the build context, and the <code>COPY</code> list names exactly what
+the build needs.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  REQ(["GET request on :80"]) --> L1{"path starts with /assets/ ?"}
+  L1 -- yes --> A1["Cache-Control: public, max-age=31536000, immutable&lt;br/&gt;try_files uri or 404"]
+  L1 -- no --> L2{"path starts with /fonts/ ?"}
+  L2 -- yes --> A2["Cache-Control: public, max-age=2592000&lt;br/&gt;try_files uri or 404"]
+  L2 -- no --> A3["Cache-Control: no-cache&lt;br/&gt;try_files uri, uri/, then /index.html"]
+  A1 &amp; A2 &amp; A3 --> GZ["gzip level 6 for text, CSS, JS, JSON, SVG&lt;br/&gt;(min length 1024)"]
+</pre>
+<figcaption>nginx request routing (<code>docker/nginx.conf</code>). Hashed bundles are immutable for a year, fonts are cached
+for 30 days, and the entry page is always revalidated so a new deployment is picked up on the next load. The last rule is an
+SPA fallback to <code>index.html</code>.</figcaption>
+</figure>
+
+<h3 id="hld-quality">Quality attributes and how the design meets them</h3>
+
+<figure>
+<pre class="mermaid">
+mindmap
+  root((Crater Clash quality))
+    Determinism
+      seeded Rng, salted per subsystem
+      fixed 1/240 s substeps
+      aim guide uses the live integrator
+    Performance
+      60 fps target
+      zero per-frame allocation
+      baked sprites, no shadowBlur
+      dirty-rect terrain upload
+      auto quality tiers
+    Robustness
+      try/catch per render module
+      EventBus isolates handlers
+      WebGL2 optional, 2D fallback
+      sim safety-net timeouts
+    Testability
+      sim runs in Node
+      sandbox page per module
+      window.__cc and URL params
+      headless harnesses exit 2
+    Self-contained
+      zero runtime deps
+      procedural art and audio
+      local fonts, static hosting
+    Accessibility
+      reduced motion switch
+      ARIA roles and live regions
+      full keyboard play
+      touch and rem scaling
+</pre>
+<figcaption>Quality-attribute tree. Each leaf is a concrete tactic that exists in the code; the table below maps them to files
+and to the check that proves them.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Attribute</th><th>Target / scenario</th><th>Design tactics</th><th>Where</th><th>How it is verified</th></tr></thead>
+<tbody>
+<tr><td><b>Determinism</b></td><td>Same <code>MatchConfig</code> + same inputs at the same frame cadence give an identical event stream; a shot lands on the same pixel at any frame rate</td><td>Seeded <code>Rng</code> (mulberry32) with salts (<code>seed ^ 0x5eed</code> gameplay, <code>^ 0xa11ce</code> AI, <code>^ 0x7e57</code> terrain, <code>^ 0x6a5b0d1</code> bodies); no <code>Math.random</code>/<code>Date.now</code>/<code>window</code> in sim or core; accumulator of exact <code>MAX_SUBSTEP</code> steps; <code>aimGuide()</code> and the CPU share <code>stepFlight</code></td><td><code>src/core/rng.ts</code>, <code>src/sim/game.ts</code>, <code>src/sim/physics.ts</code></td><td><code>tests/game.test.ts</code> (fixed timestep, determinism, guide equals path), <code>tests/gravity.test.ts</code> (bent guide exact at any frame rate)</td></tr>
+<tr><td><b>Performance</b></td><td>60 fps at 1080p on an integrated GPU on <code>high</code>; 60 fps on phones on <code>low</code> (<code>DESIGN.md</code> section 9)</td><td>Reused frame objects and typed-array pools; pre-rendered glow sprites with <code>'lighter'</code> compositing instead of <code>shadowBlur</code>/<code>filter</code>; terrain uploaded by dirty rectangle and relit only when <code>terrain.version</code> changes; body textures baked under a 5 ms budget; DPR caps 2 / 1.5 / 1; particle caps 3500 / 1800 / 700; <code>auto</code> quality governed by <code>AutoQuality</code> over 2 s windows (renderer CPU time, missed vsyncs, cadence), with hysteresis both ways</td><td><code>src/render/core/rendererCore.ts</code>, <code>core/autoQuality.ts</code>, <code>terrainLayer.ts</code>, <code>particles.ts</code>, <code>bodies.ts</code></td><td><code>scripts/qa-perf-run.mjs</code> scenarios (p50/p95/p99, long frames), <code>__cc.renderer.stats()</code>, <code>?fps=1</code></td></tr>
+<tr><td><b>Robustness</b></td><td>One broken effect must not end the game; a lost GPU context must not black the screen</td><td><code>RendererCore.fail</code> wraps each module call and logs once per call site; <code>EventBus.emit</code> iterates a copy and catches each handler; post pass throws &rarr; <code>postFx = false</code>; <code>webglcontextlost</code>/<code>restored</code>; sim safety nets (dt clamp 0.1 s, flight timeout 15 s / 28 s, settle timeout 9 s, entity caps 64)</td><td><code>rendererCore.ts</code>, <code>src/core/events.ts</code>, <code>postfx.ts</code>, <code>src/sim/game.ts</code></td><td><code>qa-perf-sc-ctxloss.mjs</code>, <code>sandbox/postfx.html</code> (context loss), "every weapon resolves the turn" test</td></tr>
+<tr><td><b>Testability</b></td><td>Rules and physics testable without a browser; every visual module viewable alone</td><td>DOM-free sim; <code>src/sim/scenario.ts</code> (<code>flatScenario</code>, <code>placeTank</code>, <code>runUntil</code>); <code>RendererOptions.factories</code> for stubs; sandbox pages; URL params and <code>window.__cc</code></td><td><code>tests/</code>, <code>sandbox/</code>, <code>scripts/</code></td><td><code>npm test</code> (7 suites), <code>score-game.mjs</code>, <code>attract-check.mjs</code></td></tr>
+<tr><td><b>Self-contained / offline-friendly</b></td><td>No third-party request at runtime; any static host works</td><td>Zero runtime dependencies; procedural terrain, sprites, sky, music and SFX; fonts served locally from <code>/fonts</code>; one hashed bundle</td><td><code>package.json</code>, <code>public/fonts/</code>, <code>src/audio/</code></td><td>Docker image is nginx + files only; build has no network step after <code>npm ci</code></td></tr>
+<tr><td><b>Accessibility</b></td><td>Playable by keyboard alone, with motion reduced, on touch and small screens</td><td><code>html.reduced-motion</code> single switch (renderer drops shake, flash, hit-stop, slow-mo and focus); ARIA (<code>role=slider</code>, <code>dialog</code>, <code>listbox</code>, <code>aria-live</code>); focus trap and restore; rem-based sizing and safe-area insets</td><td><code>src/ui/*</code>, <code>src/core/settings.ts</code>, <code>FxHooks</code> implementation</td><td><code>qa-ux-*.mjs</code> probes (focus, touch, wheel, settings)</td></tr>
+<tr><td><b>Extensibility</b></td><td>Adding a weapon, biome, event or screen is a checklist, not an archaeology dig</td><td>Data tables in <code>src/core</code>; exhaustive <code>never</code> switch in <code>AudioEngine.handleEvent</code>; <code>Record&lt;WeaponId, ...&gt;</code> and <code>Record&lt;BiomeId, MoodDef&gt;</code> tables that fail compilation until filled</td><td><code>src/core/weapons.ts</code>, <code>biomes.ts</code>, <code>src/audio/audio.ts</code>, <code>src/sim/ai.ts</code></td><td><code>npm run typecheck</code></td></tr>
+</tbody>
+</table>
+
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-label="Frame time budget rulers used by the auto quality governor" style="width:100%;max-width:760px">
+  <g font-family="sans-serif" font-size="12" fill="#e8e8e8">
+    <text x="30" y="22" font-weight="700">Renderer CPU time per frame (2 s window mean)</text>
+    <rect x="30" y="34" width="196" height="30" fill="#1f6e4a" rx="4"/>
+    <rect x="226" y="34" width="252" height="30" fill="#4a4a3a"/>
+    <rect x="478" y="34" width="252" height="30" fill="#7a2a22" rx="4"/>
+    <text x="38" y="54" font-size="11">headroom: counts toward step-up</text>
+    <text x="236" y="54" font-size="11">neutral</text>
+    <text x="486" y="54" font-size="11">bad window (2 in a row: step down)</text>
+    <line x1="170" y1="30" x2="170" y2="72" stroke="#ffc457" stroke-dasharray="3 3"/>
+    <text x="120" y="86" fill="#ffc457" font-size="11">5 ms BAKE_BUDGET_MS</text>
+    <line x1="226" y1="30" x2="226" y2="72" stroke="#9fe0b8"/>
+    <text x="206" y="100" fill="#9fe0b8" font-size="11">7 ms WORK_GOOD_MS</text>
+    <line x1="310" y1="30" x2="310" y2="72" stroke="#ffb27a" stroke-dasharray="3 3"/>
+    <text x="290" y="86" fill="#ffb27a" font-size="11">10 ms (bad if also under 50 fps)</text>
+    <line x1="478" y1="30" x2="478" y2="72" stroke="#ff7448" stroke-width="2"/>
+    <text x="456" y="100" fill="#ff9a7a" font-size="11">16 ms WORK_SLOW_MS</text>
+
+    <text x="30" y="134" font-weight="700">Frame interval (window median)</text>
+    <rect x="30" y="146" width="467.6" height="30" fill="#1f4f6e" rx="4"/>
+    <rect x="497.6" y="146" width="92.4" height="30" fill="#2f5f7e"/>
+    <rect x="590" y="146" width="140" height="30" fill="#6e3a1f" rx="4"/>
+    <text x="38" y="166" font-size="11">at or above 60 fps</text>
+    <text x="598" y="166" font-size="11">under 50 fps: low rate</text>
+    <line x1="497.6" y1="142" x2="497.6" y2="184" stroke="#7fd6ff" stroke-width="2"/>
+    <text x="456" y="198" fill="#7fd6ff" font-size="11">16.7 ms = 60 fps target</text>
+    <line x1="590" y1="142" x2="590" y2="184" stroke="#ff7448" stroke-width="2"/>
+    <text x="580" y="198" fill="#ff9a7a" font-size="11">20 ms LOW_RATE_S</text>
+    <text x="24" y="214" font-size="11">0</text>
+    <text x="712" y="214" font-size="11">25 ms</text>
+    <text x="30" y="238" font-size="11.5" opacity=".9">A window is also bad when over 20 % of its frames take more than 1.5x the median (missed vsyncs). realDt and Game.update dt are clamped to 0.1 s.</text>
+  </g>
+</svg>
+<figcaption>Frame-time budgets as encoded in <code>src/render/core/autoQuality.ts</code> (scale 0 to 25 ms). The governor judges
+<em>what the renderer costs</em>, not the raw rAF interval, so a 30 Hz or 50 Hz display never reads as "slow": the cadence
+only counts when it is under 50 fps <em>and</em> 1.3x worse than the best median seen. Two consecutive bad windows step one tier
+down (at most once per 5 s); about 10 s of headroom steps back up, and after two failed upgrades it stops trying for the session.
+The first 3 s after start are a warm-up.</figcaption>
+</figure>
+
+<div class="callout warn">
+<p><b>In flux.</b> <code>ARCHITECTURE.md</code> section 9.12 still describes the older rule ("drop when the 2 s mean exceeds 20 ms,
+never step up"). The code has since moved to the <code>AutoQuality</code> class described above; trust the code.</p>
+</div>
+
+<h3 id="hld-adrs">Key design decisions (ADR style)</h3>
+
+<p>Each card records one architectural decision in the classic ADR shape: the forces at play, what was chosen, and the
+price paid. All are <span class="badge">accepted</span> and visible in the code today.</p>
+
+<div class="cards">
+<div class="card">
+<h4 id="adr-terrain">ADR-01: Terrain is a column-major RGBA bitmap</h4>
+<p><b>Context.</b> Craters must be pixel-accurate and anti-aliased, tunnels (Burrower) and overhangs must exist, and ground
+that loses support must fall. A heightmap cannot represent tunnels or floating chunks; polygons make carving and collapse
+expensive.</p>
+<p><b>Decision.</b> <code>Terrain.px</code> is a <code>Uint32Array(w &times; h)</code> stored <b>column-major</b>
+(<code>index = x &times; h + y</code>) in ImageData byte order; alpha is coverage (solid at <code>&ge; SOLID_ALPHA</code> 128).</p>
+<p><b>Consequences.</b> + A column is contiguous memory, so per-column collapse moves rows with one <code>copyWithin</code>.
++ Colour and scorch are baked into the same pixels. &minus; The canvas wants row-major data, so <code>writeRGBA</code> transposes
+and the renderer uploads only the dirty rectangle. &minus; About 8.3 MB for a 1920 &times; 1080 world.</p>
+<p><span class="badge">src/sim/terrain.ts</span> <span class="badge">src/render/terrainLayer.ts</span></p>
+</div>
+<div class="card">
+<h4 id="adr-timestep">ADR-02: Fixed 1/240 s physics substeps</h4>
+<p><b>Context.</b> A shot must land on the same pixel at 30, 60 or 144 Hz, and the aim guide and the CPU planner must predict
+real shots exactly, including bent Gravity Well orbits.</p>
+<p><b>Decision.</b> <code>Game.update(dt)</code> feeds an accumulator and runs whole <code>MAX_SUBSTEP</code> (1/240 s) steps;
+flight uses an exact constant-acceleration step, or velocity Verlet near bodies. <code>aimGuide()</code> and <code>planShot()</code>
+reuse the same <code>stepFlight</code> and collision order.</p>
+<p><b>Consequences.</b> + Frame-rate-independent flight; the guide equals the path (tested). &minus; Up to 24 substeps in one
+clamped 0.1 s frame. &minus; Collapse, tilt damping, phase timers and the CPU driver still advance by frame <code>dt</code>, so an
+exact replay also needs the same frame cadence.</p>
+<p><span class="badge">src/sim/game.ts</span> <span class="badge">src/sim/physics.ts</span></p>
+</div>
+<div class="card">
+<h4 id="adr-eventbus">ADR-03: A synchronous event bus with one subscriber</h4>
+<p><b>Context.</b> Thirty-three kinds of "something happened" (fire, explosion, damage ...) drive particles, sound, HUD
+toasts and stats. Presentation must react without the sim knowing it exists.</p>
+<p><b>Decision.</b> The sim emits typed <code>GameEvent</code>s on an <code>EventBus</code>, synchronously, inside
+<code>Game.update</code>. Exactly one handler, <code>onEvent</code> in <code>main.ts</code>, fans each event out in a fixed order:
+renderer, audio, HUD, menus, then shell logic.</p>
+<p><b>Consequences.</b> + State is consistent at the moment of delivery and the order is deterministic and in one place.
++ <code>emit</code> isolates handler errors. &minus; Handlers run inside the sim step, so they must be cheap and must not
+mutate state. &minus; Adding a consumer means editing <code>onEvent</code> or a module's own <code>handleEvent</code>.</p>
+<p><span class="badge">src/core/events.ts</span> <span class="badge">src/main.ts</span></p>
+</div>
+<div class="card">
+<h4 id="adr-dom-hud">ADR-04: HUD and menus are DOM over the canvas</h4>
+<p><b>Context.</b> Scores, sliders, a weapon picker and six menu screens need crisp text, focus handling, ARIA semantics,
+responsive layout and touch targets.</p>
+<p><b>Decision.</b> Three stacked layers in <code>index.html</code>: <code>#stage</code> (canvas), <code>#hud</code> and
+<code>#overlay</code> (plain DOM + CSS, no framework, roots with <code>pointer-events: none</code>).</p>
+<p><b>Consequences.</b> + Free accessibility, text rendering, CSS transitions and rem-based scaling. &minus; DOM writes are
+costly per frame, so the HUD writes through <code>TextSlot</code>/<code>StyleSlot</code>/<code>ClassSlot</code> caches, mostly
+<code>transform</code>s, and never reads layout per frame. &minus; World-anchored labels stay on the canvas (<code>Overlay</code>).</p>
+<p><span class="badge">src/ui/hud/dom.ts</span> <span class="badge">index.html</span></p>
+</div>
+<div class="card">
+<h4 id="adr-postfx">ADR-05: Canvas2D scene, optional WebGL2 post pass</h4>
+<p><b>Context.</b> Thousands of sprites, gradients and paths are easiest in immediate-mode Canvas2D, but bloom, shockwave
+refraction and black-hole lensing are per-pixel effects Canvas2D cannot do cheaply.</p>
+<p><b>Decision.</b> Draw everything into one 2D scene canvas; when post FX is on, the effective quality is not
+<code>low</code> and <code>createPostFx()</code> succeeded, upload it as a texture and composite in WebGL2 (bloom chain, refraction,
+lenses, grade, vignette, grain). Exactly one canvas is in the DOM.</p>
+<p><b>Consequences.</b> + Rich look with a simple drawing model; graceful 2D fallback (<code>drawShockRings</code>,
+<code>drawFallbackGrade</code>, 2D lens halos). &minus; A full-frame texture upload every frame. &minus; Two code paths to keep
+visually close.</p>
+<p><span class="badge">src/render/postfx.ts</span> <span class="badge">postfx/shaders.ts</span></p>
+</div>
+<div class="card">
+<h4 id="adr-audio">ADR-06: Fully procedural audio</h4>
+<p><b>Context.</b> No asset pipeline, no runtime downloads, and sounds that react to game feel (slow motion, panning by
+world x, per-biome moods).</p>
+<p><b>Decision.</b> Every SFX, loop and music cue is synthesized with WebAudio nodes: <code>Synth</code> voices,
+<code>Sfx</code> recipes, state-driven <code>Loops</code>, and a lookahead <code>Music</code> scheduler.</p>
+<p><b>Consequences.</b> + Zero audio files; slow-mo bends pitch and closes a low-pass; music is generative per biome.
+&minus; Audio CPU must be bounded: per-group caps and a global <code>MAX_VOICES</code> of 72 with voice stealing. &minus; Nothing
+plays before the first user gesture (<code>unlock()</code>).</p>
+<p><span class="badge">src/audio/*</span></p>
+</div>
+<div class="card">
+<h4 id="adr-contracts">ADR-07: Contracts first, then parallel modules</h4>
+<p><b>Context.</b> Many modules (sim, render core, background, tanks, entities, FX, post, audio, HUD, menus) were to be built
+at the same time by different owners.</p>
+<p><b>Decision.</b> Freeze <code>src/contracts.ts</code> and the shared <code>src/core</code> data first; each module
+<code>implements</code> its interface, ships a sandbox page, and integration happens only in <code>main.ts</code>.</p>
+<p><b>Consequences.</b> + Owners never block each other; the compiler checks every seam; render modules are swappable via
+<code>RenderModules</code> factories. &minus; A contract change touches every implementer, so it must be agreed first
+(<code>DESIGN.md</code> section 2).</p>
+<p><span class="badge">src/contracts.ts</span> <span class="badge">sandbox/</span></p>
+</div>
+<div class="card">
+<h4 id="adr-time">ADR-08: Presentation owns the time dilation</h4>
+<p><b>Context.</b> Hit-stop and the final-shot slow motion are game-feel effects, but they change how fast the simulation
+advances.</p>
+<p><b>Decision.</b> The sim only receives a <code>dt</code>. <code>Fx</code> requests <code>hitStop</code>/<code>slowMo</code> through
+<code>FxHooks</code>; <code>RendererCore</code> forwards them to <code>TimeControl</code> (skipped under reduced motion), and the
+shell converts real time to sim time with <code>time.step(realDt)</code>.</p>
+<p><b>Consequences.</b> + The sim stays oblivious and deterministic for a given <code>dt</code> sequence. + Reduced motion is a
+single gate. &minus; Headless Node runs never see hit-stop (they feed <code>dt</code> directly), which is exactly what tests want.</p>
+<p><span class="badge">src/core/time.ts</span> <span class="badge">rendererCore.ts</span></p>
+</div>
+<div class="card">
+<h4 id="adr-erasable">ADR-09: Erasable TypeScript only</h4>
+<p><b>Context.</b> Tests should run on the real sources with no compile step.</p>
+<p><b>Decision.</b> <code>verbatimModuleSyntax</code> + <code>erasableSyntaxOnly</code>: explicit <code>.ts</code> import
+extensions, <code>import type</code> for types, no <code>enum</code>, <code>namespace</code> or constructor parameter properties.</p>
+<p><b>Consequences.</b> + <code>node --experimental-strip-types</code> runs <code>tests/**/*.test.ts</code> directly. &minus; String
+unions instead of enums; type checking is a separate <code>tsc --noEmit</code> step that covers only <code>src/</code>.</p>
+<p><span class="badge">tsconfig.json</span> <span class="badge">package.json</span></p>
+</div>
+</div>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  A1["ADR-01 bitmap terrain"] --> Q1(["Gameplay fidelity"])
+  A1 --> Q2(["Performance"])
+  A2["ADR-02 fixed timestep"] --> Q3(["Determinism"])
+  A2 --> Q4(["Testability"])
+  A3["ADR-03 sync event bus"] --> Q3
+  A3 --> Q5(["Decoupling"])
+  A3 --> Q6(["Robustness"])
+  A4["ADR-04 DOM HUD"] --> Q7(["Accessibility"])
+  A5["ADR-05 2D + WebGL2 post"] --> Q2
+  A5 --> Q6
+  A6["ADR-06 procedural audio"] --> Q8(["Self-contained"])
+  A7["ADR-07 contracts first"] --> Q5
+  A7 --> Q4
+  A8["ADR-08 presentation-owned time"] --> Q3
+  A8 --> Q7
+  A9["ADR-09 erasable TS"] --> Q4
+</pre>
+<figcaption>Traceability from decisions to the quality attributes they serve. Determinism and testability are each supported by
+several independent decisions, which is why they are the most robust properties of the codebase.</figcaption>
+</figure>
+
+<h3 id="hld-in-flux">How Gravity Well interspace extended the architecture</h3>
+
+<p>The most recent features extended the design above without changing its layering: new sim code stayed DOM-free, new visuals
+plugged into the render core, and new events went through the bus.</p>
+
+<table class="data">
+<thead><tr><th>Feature</th><th>State at the time of writing</th><th>Where it lands in the HLD</th></tr></thead>
+<tbody>
+<tr><td>Gravity Well "interspace" battlefields (each tank on its own floating asteroid, small drifting rocks, no floor)</td><td>Live: <code>src/sim/islands.ts</code> is called by <code>generateTerrain</code> for terrain style <code>'islands'</code>; <code>Terrain.floor</code> / <code>collapse</code> flags; anchored tanks, no crates</td><td>Simulation layer: a terrain generator beside <code>terrainGen.ts</code>, the same <code>Terrain</code> bitmap</td></tr>
+<tr><td>Gravity flow lines (animated streamlines of the bodies' pull)</td><td>Live: <code>src/render/flowLines.ts</code> + <code>flowLines/*</code>, owned by <code>RendererCore</code>, drawn at layer 2</td><td>Render layer: a core-owned drawer like <code>BodyRenderer</code>; heavy work in <code>setScene()</code>, allocation-free <code>draw()</code></td></tr>
+<tr><td>Gravity weights, the Comet, skill shots</td><td>Live: <code>WeaponDef.bodyPull</code>, <code>arsenalFor(mode)</code> (Comet replaces Faultline in Gravity Well), <code>FlightSkill</code> tracking, <code>skillShot</code> and <code>nearMiss</code> events (35 variants)</td><td>Data in <code>src/core/weapons.ts</code> and <code>constants.ts</code>; behaviour in <code>src/sim/physics.ts</code>, <code>weapons.ts</code>, <code>game.ts</code>; consumers in Fx, audio, HUD and results through the bus</td></tr>
+<tr><td><code>AutoQuality</code> governor, <code>SafeArea</code></td><td>Both now used by <code>RendererCore</code></td><td>Render core internals (no contract change)</td></tr>
+</tbody>
+</table>
+
+</section>

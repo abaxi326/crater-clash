@@ -5,18 +5,27 @@
  */
 import { Sfx } from '../../src/audio/sfx.ts';
 import { Synth } from '../../src/audio/synth.ts';
-import { Music } from '../../src/audio/music.ts';
+import { Music, type ScoreMode } from '../../src/audio/music.ts';
 import { WEAPONS, type ExplosionKind, type WeaponId } from '../../src/core/weapons.ts';
 import type { BiomeId } from '../../src/core/biomes.ts';
-import type { MusicMode, UiSound } from '../../src/contracts.ts';
+import type { UiSound } from '../../src/contracts.ts';
 
 const SR = 44100;
 type Recipe = [name: string, seconds: number, play: (sfx: Sfx, synth: Synth) => void];
 
+/** Runs fn `offset` s after now on the offline context (suspend points are render-quantum aligned). */
+function setAt(synth: Synth, offset: number, fn: () => void): void {
+  const ctx = synth.ctx as OfflineAudioContext;
+  if (offset <= 0) { fn(); return; }
+  const q = 128 / ctx.sampleRate;
+  const at = Math.ceil((ctx.currentTime + offset) / q) * q;
+  void ctx.suspend(at).then(() => { fn(); void ctx.resume(); });
+}
+
 const fire = (w: WeaponId): Recipe => [`fire ${w}`, 1.6, s => s.fire(WEAPONS[w].sound, w, 960, 80)];
 const boom = (k: ExplosionKind, r: number, primary = true): Recipe => [`boom ${k} r${r}`, k === 'heavy' || k === 'void' ? 3.2 : 2.4, s => s.explosion(k, 960, r, primary)];
 const ui = (u: UiSound): Recipe => [`ui ${u}`, 0.8, s => s.ui(u)];
-const music = (m: MusicMode, b?: BiomeId): Recipe => [`music ${m}${b ? ' ' + b : ''}`, 12, (_s, synth) => {
+const music = (m: ScoreMode, b?: BiomeId): Recipe => [`music ${m}${b ? ' ' + b : ''}`, 12, (_s, synth) => {
   const mu = new Music(synth);
   mu.set(m, b);
   mu.prerender(synth.now + 12);
@@ -27,6 +36,26 @@ const RECIPES: Recipe[] = [
     'singularity', 'sunbeam', 'earthmaker', 'faultline', 'fireworks', 'blink'] as WeaponId[]).map(fire),
   boom('standard', 42), boom('heavy', 78), boom('small', 24), boom('small', 18, false), boom('electric', 26),
   boom('fire', 30), boom('void', 50), boom('beam', 26), boom('dirt', 60), boom('firework', 28),
+  ...(['meteor', 'domino', 'hydra', 'acid', 'rampart', 'caldera', 'sinkhole'] as WeaponId[]).map(fire),
+  ['fire ember power 100 (tracer)', 1.6, s => s.fire('boom', 'ember', 960, 100)],
+  ['fire ember power 50 (no tracer)', 1.6, s => s.fire('boom', 'ember', 960, 50)],
+  boom('heavy', 120), boom('acid', 24), boom('meteor', 30), boom('dirt', 100),
+  ['meteor mark (charge 0.8 + span 1.4)', 3.4, s => s.meteorMark(960, 0.8, 1.4)],
+  ['meteor spawn (0.8 s fall)', 1.2, s => s.meteorSpawn(960, 0.8)],
+  ['domino links 0..6', 2.2, (s, synth) => { for (let k = 0; k <= 6; k++) setAt(synth, k * 0.22, () => s.chainLink(960 + k * 48, k, k === 6, 0.22, 1)); }],
+  ['hydra split gen 1', 1.0, s => s.hydraSplit(960, 3, false)],
+  ['hydra split gen 2', 0.8, s => s.hydraSplit(960, 2, true)],
+  ['acid splash', 1.6, s => s.acidSplash(960)],
+  ['acid drip', 0.8, s => s.acidDrip(960)],
+  ['acid dry', 1.4, s => s.acidDry(960)],
+  ['wall rise (170, 0.45 s)', 1.2, s => s.wallRise(960, 170, 0.45)],
+  ['wall done', 1.2, s => s.wallDone(960, 170)],
+  ['eruption rise', 1.8, s => s.eruptionRise(960)],
+  ['eruption burst', 1.2, s => s.eruptionBurst(960, 0)],
+  ['eruption end', 1.8, s => s.eruptionEnd(960)],
+  ['sinkhole open (r100, 0.9 s)', 2.6, s => s.sinkholeOpen(960, 100, 0.9)],
+  ['sinkhole end', 1.6, s => s.sinkholeEnd(960, 100)],
+  ['seeker laser lock', 0.6, s => s.laserLock(960)],
   ['split', 1.2, s => s.split(960, 9)],
   ['bounce skipper', 0.8, s => s.bounce('skipper', 960, 420)],
   ['ricochet ting', 1.0, s => s.bounce('ricochet', 960, 520)],
@@ -35,10 +64,28 @@ const RECIPES: Recipe[] = [
   ['ground arc', 0.8, s => s.lightning(960, false)],
   ['landed intro', 1.0, s => s.landed(960, 260, true)],
   ['damage 30', 1.0, s => s.damage(960, 30, false)],
+  ['score +2', 1.0, s => s.scoreChing(960, 2, false)],
+  ['score +12', 1.2, s => s.scoreChing(960, 12, false)],
+  ['score +30', 1.6, s => s.scoreChing(960, 30, false)],
+  ['score +70', 2.0, s => s.scoreChing(960, 70, false)],
+  ['score +6 combo 3', 1.2, s => s.scoreChing(960, 6, false, 3)],
+  ['score gift +20 (self-hit)', 1.2, s => s.scoreChing(960, 20, true)],
+  fire('comet'),
+  ['comet impact slow (0.6x)', 2.4, s => s.cometImpact(960, 44, 0)],
+  ['comet impact 1x', 2.4, s => s.cometImpact(960, 44, 0.22)],
+  ['comet impact super (2.4x)', 3.0, s => s.cometImpact(960, 44, 1)],
+  ['skill: slingshot', 2.0, s => s.skillChime(960, ['slingshot'], 0)],
+  ['skill: sling x2 + orbit + EH', 2.4, s => s.skillChime(960, ['slingshot', 'slingshot', 'orbit', 'eventHorizon'], 0)],
+  ['skill: all kinds', 2.6, s => s.skillChime(960, ['slingshot', 'orbit', 'eventHorizon', 'longShot', 'bankShot'], 0)],
+  ['skill: continuation', 1.6, s => s.skillChime(960, ['bankShot'], 4)],
+  ['bonus +5', 1.6, s => s.bonusChing(960, 5)],
+  ['bonus +40', 2.2, s => s.bonusChing(960, 40)],
+  ['near miss', 1.4, s => s.nearMiss(960)],
+  ['last shot', 2.6, s => s.lastShot()],
+  ['turn skip', 1.0, s => s.turnSkip(960)],
   ['shield hit', 1.0, s => s.shieldHit(960, 20)],
   ['shield up', 1.6, s => s.shieldUp(960)],
   ['shield break', 1.2, s => s.shieldBreak(960)],
-  ['heal', 1.8, s => s.heal(960)],
   ['utility', 0.8, s => s.utility(960)],
   ['teleport out+in', 1.2, s => { s.teleport(700, false); s.teleport(1200, true); }],
   ['fizzle', 1.0, s => s.fizzle(960)],
@@ -46,7 +93,6 @@ const RECIPES: Recipe[] = [
   ['quake step', 1.2, s => s.quake(960, 1)],
   ['lava spawn', 0.8, s => s.lavaSpawn(960)],
   ['lava cool', 1.0, s => s.lavaCool(960)],
-  ['tank destroyed', 3.0, s => s.tankDestroyed(960)],
   ['crate spawn', 2.2, s => s.crateSpawn(960)],
   ['crate land', 0.8, s => s.crateLand(960)],
   ['crate collect', 1.2, s => s.crateCollect(960)],
@@ -60,14 +106,13 @@ const RECIPES: Recipe[] = [
   ['drive start', 0.8, s => s.drive(960, true)],
   ['drive stop', 0.8, s => s.drive(960, false)],
   ['round start', 2.4, s => s.roundStart()],
-  ['round win', 2.4, s => s.stinger('win', false)],
-  ['match win', 3.4, s => s.stinger('win', true)],
-  ['round lose', 2.6, s => s.stinger('lose', false)],
-  ['match lose', 3.4, s => s.stinger('lose', true)],
-  ['draw', 2.0, s => s.stinger('draw', false)],
+  ['end: win', 3.4, s => s.stinger('win')],
+  ['end: lose', 3.4, s => s.stinger('lose')],
+  ['end: draw', 3.0, s => s.stinger('draw')],
+  ['end: duel fanfare', 3.4, s => s.stinger('duel')],
   ...(['click', 'hover', 'select', 'back', 'tick', 'error', 'start', 'toggle', 'open', 'close', 'confirm'] as UiSound[]).map(ui),
   music('menu'), music('battle', 'verdant'), music('battle', 'dunes'), music('battle', 'frost'), music('battle', 'cinder'),
-  music('battle', 'lunar'), music('victory'), music('defeat'),
+  music('battle', 'lunar'), music('victory'), music('defeat'), music('draw'), music('duel'),
 ];
 
 // ---------------------------------------------------------------------------------------------

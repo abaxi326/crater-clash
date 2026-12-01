@@ -11,6 +11,7 @@ import { P_DEBRIS, P_DUST, P_EMBER, P_SPARK } from '../particles.ts';
 import { sprite, type SpriteCanvas } from '../sprites.ts';
 import { jaggedLine } from './effects.ts';
 import { rand, rr, type Kit } from './kit.ts';
+import { drawHazards2, hazardLights2, updateHazards2 } from './hazards2.ts';
 
 const BEAM_CHARGE = WEAPONS.sunbeam.params.chargeTime ?? 0.9;
 const TESLA_PULSE = WEAPONS.tesla.params.pulseInterval ?? 0.38;
@@ -83,6 +84,7 @@ const beamFiring = (h: HazardState): boolean => (h.data.firing !== undefined ? h
 
 export function updateHazards(k: Kit, state: GameState, dt: number): void {
   if (dt <= 0) return;
+  updateHazards2(k, state, dt);
   const amb = k.scale;
   for (const h of state.hazards) {
     switch (h.kind) {
@@ -178,6 +180,7 @@ export function drawHazards(ctx: CanvasRenderingContext2D, k: Kit, state: GameSt
       case 'quake': drawQuake(ctx, k, h); break;
     }
   }
+  drawHazards2(ctx, k, state, view);
   ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = 'source-over';
 }
@@ -352,10 +355,21 @@ function drawBeam(ctx: CanvasRenderingContext2D, k: Kit, h: HazardState, view: V
     // Charge: thin flickering targeting line and a converging ground reticle.
     const c = clamp01(h.age / BEAM_CHARGE);
     const blink = 0.55 + 0.45 * Math.sin(time * (14 + c * 30));
-    ctx.globalAlpha = (0.2 + 0.6 * c) * blink;
-    ctx.fillStyle = '#fff27a';
-    const lw = 1 + c * 2;
+    // Targeting laser: a hair-thin white core inside a hot gold sheath, sharpening as it locks.
+    const lw = 1 + c * 1.4;
+    ctx.globalAlpha = (0.25 + 0.45 * c) * blink;
+    ctx.fillStyle = '#ffb000';
+    ctx.fillRect(h.x - lw * 2, top, lw * 4, gy - top);
+    ctx.globalAlpha = (0.5 + 0.5 * c) * (0.7 + 0.3 * blink);
+    ctx.fillStyle = '#fffbe6';
     ctx.fillRect(h.x - lw / 2, top, lw, gy - top);
+    // Lock pulses running down the laser to the mark.
+    ctx.fillStyle = '#fff27a';
+    for (let i = 0; i < 3; i++) {
+      const yy = top + ((time * (500 + 900 * c) + i * (gy - top) / 3) % (gy - top + 1));
+      ctx.globalAlpha = 0.8 * c;
+      ctx.fillRect(h.x - lw * 1.5, yy, lw * 3, 18);
+    }
     ctx.globalAlpha = 0.25 * c;
     ctx.drawImage(beamGlowC!, h.x - hw * 0.6, top, hw * 1.2, gy - top);
     ctx.strokeStyle = '#ffe14a';
@@ -398,6 +412,18 @@ function drawBeam(ctx: CanvasRenderingContext2D, k: Kit, h: HazardState, view: V
       const hgt = Math.min(slice + 1, gy - y + 2);
       ctx.drawImage(beamCoreC!, h.x - w * 0.75 + off, y, w * 1.5, hgt);
     }
+    // Plasma filaments twisting down the core.
+    ctx.strokeStyle = '#fffef4';
+    ctx.lineWidth = 1.6;
+    for (let f = 0; f < 2; f++) {
+      ctx.globalAlpha = 0.75 * env;
+      ctx.beginPath();
+      for (let y = top; y <= gy; y += 14) {
+        const xx = h.x + Math.sin(y * 0.03 + time * (f ? -22 : 19) + f * 2.1) * w * 0.42;
+        if (y === top) ctx.moveTo(xx, y); else ctx.lineTo(xx, y);
+      }
+      ctx.stroke();
+    }
     // Edge glints racing downward.
     ctx.fillStyle = '#fff8d8';
     for (let i = 0; i < 6; i++) {
@@ -433,6 +459,7 @@ export type LightPush = (x: number, y: number, r: number, c: string, i: number) 
 
 /** Emits hazard light sources through `push`. */
 export function hazardLights(k: Kit, state: GameState, time: number, push: LightPush): void {
+  hazardLights2(k, state, time, push);
   for (const h of state.hazards) {
     switch (h.kind) {
       case 'lava': {

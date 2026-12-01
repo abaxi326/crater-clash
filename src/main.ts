@@ -7,11 +7,13 @@ import './ui/base.css';
 import './ui/hud.css';
 import './ui/menus.css';
 import type { MusicMode, RenderFrame, UiActions, UiSound } from './contracts.ts';
-import { BIOME_IDS, type BiomeId } from './core/biomes.ts';
+import { BIOME_IDS, SPACE_BIOME_IDS, type BiomeId } from './core/biomes.ts';
 import type { GameEvent } from './core/events.ts';
+import { tankCenter } from './core/geometry.ts';
 import { loadSettings, saveSettings, sanitizeSettings, type Quality, type Settings } from './core/settings.ts';
 import { TimeControl } from './core/time.ts';
-import type { Difficulty, GameState, MatchConfig, PlayerIndex } from './core/types.ts';
+import type { ArsenalSize, Difficulty, GameMode, GameState, MatchConfig, PlayerIndex, TerrainLayout } from './core/types.ts';
+import { TERRAIN_LAYOUTS } from './core/layouts.ts';
 import { WEAPONS, type WeaponId } from './core/weapons.ts';
 import { AudioEngine } from './audio/audio.ts';
 import { Renderer } from './render/renderer.ts';
@@ -20,9 +22,15 @@ import { Hud } from './ui/hud.ts';
 import { Input } from './ui/input.ts';
 import { Menus } from './ui/menus.ts';
 
-/** Real-time beat between the round/match ending and the results screen appearing. */
-const ROUND_SCREEN_DELAY = 0.9;
-const MATCH_SCREEN_DELAY = 1.1;
+/**
+ * Real-time beat between the game ending (matchOver) and the results screen appearing: long
+ * enough for the camera to push in on the winner and the victory confetti to burst (3 waves
+ * 0.28 s apart) before the overlay dims the world.
+ */
+const MATCH_SCREEN_DELAY = 1.4;
+/** matchOver push-in on the winner: zoom, and how long the focus lasts (it eases out behind the results). */
+const WINNER_FOCUS_ZOOM = 1.28;
+const WINNER_FOCUS_TIME = MATCH_SCREEN_DELAY + 1.6;
 
 type AppMode = 'boot' | 'menu' | 'match';
 
@@ -45,7 +53,20 @@ const qFlag = (k: string): boolean => {
 const urlBiome = ((): BiomeId | 'random' | null => {
   const b = qp('biome');
   if (b === 'random') return 'random';
-  return b && (BIOME_IDS as readonly string[]).includes(b) ? (b as BiomeId) : null;
+  if (!b) return null;
+  return (BIOME_IDS as readonly string[]).includes(b) || (SPACE_BIOME_IDS as readonly string[]).includes(b)
+    ? (b as BiomeId)
+    : null;
+})();
+/**
+ * ?mode=gravity|classic. Without it, a space ?biome= (nebula/galaxy) implies Gravity Well,
+ * since space battlefields only exist in that mode.
+ */
+const urlMode = ((): GameMode | null => {
+  const m = qp('mode');
+  if (m === 'gravity' || m === 'classic') return m;
+  if (urlBiome && (SPACE_BIOME_IDS as readonly string[]).includes(urlBiome)) return 'gravity';
+  return null;
 })();
 const urlSeed = qp('seed') !== null && Number.isFinite(Number(qp('seed'))) ? Number(qp('seed')) >>> 0 : null;
 const urlDifficulty = ((): Difficulty | null => {
@@ -57,6 +78,16 @@ const urlWeapon = ((): WeaponId | null => {
   return w && w in WEAPONS ? (w as WeaponId) : null;
 })();
 const urlMute = qFlag('mute');
+/** ?arsenal=10|15|all: weapons dealt per player (default 15, as on the setup screen). */
+const urlArsenal = ((): ArsenalSize => {
+  const a = qp('arsenal');
+  return a === '10' ? 10 : a === 'all' || a === '24' ? 'all' : 15;
+})();
+/** ?terrain=<layout>|random: the Classic battlefield layout (default random). */
+const urlTerrain = ((): TerrainLayout | 'random' => {
+  const t = qp('terrain');
+  return t && (TERRAIN_LAYOUTS as readonly string[]).includes(t) ? (t as TerrainLayout) : 'random';
+})();
 
 /** Settings forced by the URL for this session only (never persisted unless the player changes them). */
 const overrides: Partial<Settings> = {};
@@ -65,6 +96,9 @@ const overrides: Partial<Settings> = {};
   if (q === 'low' || q === 'medium' || q === 'high' || q === 'auto') overrides.quality = q as Quality | 'auto';
   if (qFlag('nopost')) overrides.postFx = false;
   if (qFlag('fps')) overrides.showFps = true;
+  // ?wind=off|on|strong forces Settings → Wind for this session (absent: the saved setting, default off).
+  const w = qp('wind');
+  if (w === 'off' || w === 'on' || w === 'strong') overrides.wind = w;
 }
 
 // --- Settings ----------------------------------------------------------------------------
@@ -85,11 +119,10 @@ let lastConfig: MatchConfig | null = null;
 /** QA time multiplier on top of hit-stop / slow-mo. */
 let debugScale = 1;
 /** Results screen scheduled after a real-time beat. */
-let pendingScreen: { screen: 'roundOver' | 'matchOver'; left: number } | null = null;
+let pendingScreen: { screen: 'matchOver'; left: number } | null = null;
 
 const actions: UiActions = {
   startMatch: config => startMatch(config),
-  nextRound: () => nextRound(),
   rematch: () => {
     if (lastConfig) startMatch({ ...lastConfig, seed: randomSeed() });
     else quitToMenu();
@@ -100,9 +133,9 @@ const actions: UiActions = {
   applySettings: s => applySettings(s),
   getSettings: () => settings,
   uiSound: (s: UiSound) => audio.ui(s),
-  thumbnail: (biome, w, h) => {
+  thumbnail: (biome, w, h, layout) => {
     try {
-      return renderer.thumbnail(biome, w, h);
+      return renderer.thumbnail(biome, w, h, layout);
     } catch {
       return null;
     }
@@ -142,6 +175,9 @@ function applySettings(next: Settings): void {
   saveSettings(stored);
   settings = { ...stored, ...overrides };
   pushSettings();
+  // The menu's attract battle follows Settings → Wind from its next turn (real matches: next game).
+  const cfg = game.state.config;
+  if (mode !== 'match' && cfg.attract) cfg.wind = settings.wind;
 }
 
 function pushSettings(): void {
@@ -158,11 +194,17 @@ function attractConfig(): MatchConfig {
       { name: 'Azure', kind: 'cpu', difficulty: 'hard' },
       { name: 'Blaze', kind: 'cpu', difficulty: 'normal' },
     ],
+    // Attract alternates modes on its own (the sim flips config.mode every new game).
+    mode: urlMode ?? 'classic',
     biome: urlBiome ?? 'random',
-    roundsToWin: 99,
-    crates: true,
+    // Attract flips modes on its own; the sim also drops crates whenever the mode is gravity.
+    crates: urlMode !== 'gravity',
     seed: urlSeed ?? randomSeed(),
     attract: true,
+    // Attract games are short showcases: a 10-weapon deal on a random layout, wind as set in Settings.
+    arsenal: 10,
+    terrain: 'random',
+    wind: settings.wind,
   };
 }
 
@@ -180,23 +222,26 @@ function startAttract(): void {
 function startMatch(config: MatchConfig): void {
   mode = 'match';
   pendingScreen = null;
-  lastConfig = { ...config, players: [{ ...config.players[0] }, { ...config.players[1] }], attract: false };
+  const gravity = config.mode === 'gravity';
+  lastConfig = {
+    ...config,
+    mode: gravity ? 'gravity' : 'classic', // a missing mode means classic
+    // Interspace has no supply drops: Gravity Well games always run with crates off.
+    crates: gravity ? false : config.crates,
+    // Wind always follows Settings at match start, so a change applies from the next game
+    // (rematches included). Gravity Well never has wind.
+    wind: gravity ? 'off' : settings.wind,
+    arsenal: config.arsenal ?? 15,
+    terrain: gravity ? 'random' : config.terrain ?? 'random',
+    players: [{ ...config.players[0] }, { ...config.players[1] }],
+    attract: false,
+  };
   time.reset();
   game.setPaused(false);
   menus.show('none');
   hud.setVisible(true);
   audio.setDucked(false);
   game.newMatch(lastConfig);
-}
-
-function nextRound(): void {
-  if (mode !== 'match') return;
-  pendingScreen = null;
-  if (menus.current() === 'roundOver') menus.show('none');
-  if (game.state.phase === 'roundOver') {
-    time.reset();
-    game.nextRound();
-  }
 }
 
 function quitToMenu(): void {
@@ -207,7 +252,7 @@ function quitToMenu(): void {
 function pause(): void {
   if (mode !== 'match' || game.state.paused) return;
   const phase = game.state.phase;
-  if (phase === 'roundOver' || phase === 'matchOver' || menus.current() !== 'none') return;
+  if (phase === 'matchOver' || pendingScreen || menus.current() !== 'none') return;
   hud.toggleWeaponPicker(false);
   game.setPaused(true);
   audio.setDucked(true);
@@ -251,14 +296,19 @@ function onEvent(e: GameEvent): void {
   hud.handleEvent(e, st);
   menus.handleEvent(e, st);
   if (st.config.attract || mode !== 'match') return;
-  if (e.type === 'roundOver') {
-    if (st.phase === 'roundOver') pendingScreen = { screen: 'roundOver', left: ROUND_SCREEN_DELAY };
-  } else if (e.type === 'matchOver') {
+  if (e.type === 'matchOver') {
     pendingScreen = { screen: 'matchOver', left: MATCH_SCREEN_DELAY };
+    hud.toggleWeaponPicker(false);
+    // Frame the winner so the in-world victory confetti reads before the results overlay
+    // (the camera skips focus under reduced motion; a draw keeps the wide shot).
+    if (e.winner !== null) {
+      const c = tankCenter(st.tanks[e.winner]);
+      renderer.hooks.focus(c.x, c.y - 30, WINNER_FOCUS_ZOOM, WINNER_FOCUS_TIME);
+    }
+    // The audio engine already picked the result's stinger + music (win/lose/draw/duel) from
+    // this matchOver; a victory/defeat request here is redirected to that result's own mood.
     const human = soloHuman(st);
-    let music: MusicMode = 'victory';
-    if (human !== null) music = e.winner === human ? 'victory' : 'defeat';
-    else if (e.winner === null) music = 'defeat';
+    const music: MusicMode = human !== null && e.winner !== human ? 'defeat' : 'victory';
     audio.setMusic(music);
   }
 }
@@ -278,13 +328,19 @@ let clock = 0;
 let last = performance.now();
 let rafId = 0;
 
-/** One app tick. `realDt` is wall time (clamped); `simDt` already includes hit-stop/slow-mo. */
+/**
+ * One app tick. `realDt` is wall time (clamped); `simDt` already includes hit-stop/slow-mo and
+ * is 0 while paused. Pause freezes the whole presentation clock too (`worldDt`): camera focus,
+ * shake and flash decay, banners and toasts all hold, so nothing (e.g. the final-shot
+ * cinematic) plays out behind the pause menu. Input and menus keep running on wall time.
+ */
 function tick(realDt: number, simDt: number, draw: boolean): void {
-  clock += realDt;
   const st0 = game.state;
   const running = !st0.paused;
+  const worldDt = running ? realDt : 0;
+  clock += worldDt;
   input.update(realDt);
-  game.update(simDt);
+  game.update(running ? simDt : 0);
   const st = game.state;
   const dt = running ? simDt : 0;
   if (pendingScreen) {
@@ -298,7 +354,7 @@ function tick(realDt: number, simDt: number, draw: boolean): void {
   }
   if (draw) {
     frameInfo.time = clock;
-    frameInfo.realDt = realDt;
+    frameInfo.realDt = worldDt;
     frameInfo.dt = dt;
     frameInfo.settings = settings;
     frameInfo.attract = mode !== 'match';
@@ -306,7 +362,7 @@ function tick(realDt: number, simDt: number, draw: boolean): void {
     renderer.render(st, game, frameInfo);
     audio.update(dt, st, running ? time.scale : 1);
   }
-  hud.update(st, game, realDt);
+  hud.update(st, game, worldDt);
   menus.update(realDt, st);
 }
 
@@ -314,7 +370,8 @@ function loop(now: number): void {
   rafId = requestAnimationFrame(loop);
   const realDt = Math.min(Math.max((now - last) / 1000, 0), 0.1);
   last = now;
-  const simDt = time.step(realDt) * debugScale;
+  // Paused: hit-stop and slow-mo must not tick down, or they would expire behind the menu.
+  const simDt = game.state.paused ? 0 : time.step(realDt) * debugScale;
   tick(realDt, simDt, true);
 }
 
@@ -323,7 +380,7 @@ document.addEventListener('visibilitychange', () => {
     cancelAnimationFrame(rafId);
     rafId = 0;
     // Leaving mid-match opens the pause menu so nothing happens behind the player's back.
-    if (mode === 'match' && game.state.phase !== 'roundOver' && game.state.phase !== 'matchOver') pause();
+    if (mode === 'match' && game.state.phase !== 'matchOver' && !pendingScreen) pause();
   } else if (!rafId) {
     last = performance.now();
     rafId = requestAnimationFrame(loop);
@@ -347,11 +404,14 @@ function qaConfig(kind: 'cpu' | 'duel', partial: Partial<MatchConfig> = {}): Mat
     players: kind === 'cpu'
       ? [{ name: settings.playerName, kind: 'human', difficulty: diff }, { name: 'CPU', kind: 'cpu', difficulty: diff }]
       : [{ name: 'Player 1', kind: 'human', difficulty: diff }, { name: 'Player 2', kind: 'human', difficulty: diff }],
+    mode: urlMode ?? 'classic',
     biome: urlBiome ?? 'random',
-    roundsToWin: 2,
-    crates: true,
+    crates: urlMode !== 'gravity',
     seed: urlSeed ?? randomSeed(),
     attract: false,
+    arsenal: urlArsenal,
+    terrain: urlTerrain,
+    wind: settings.wind,
     ...partial,
   };
 }
@@ -371,13 +431,16 @@ const cc = {
   start(config: Partial<MatchConfig> = {}): void {
     startMatch({ ...qaConfig('cpu'), ...config });
   },
-  /** Fires the active tank (human or CPU) at angle/power, optionally with a weapon (granted ammo). */
+  /**
+   * Fires the active tank (human or CPU) at angle/power, optionally with a weapon. Score mode:
+   * a spent weapon is refused (returns false) so QA play follows the one-shot-each rule.
+   */
   fire(angle: number, power: number, weapon?: WeaponId): boolean {
     const st = game.state;
     if (st.phase !== 'aiming' || st.paused) return false;
     const t = st.tanks[st.activePlayer];
     if (weapon && WEAPONS[weapon]) {
-      if (!(t.ammo[weapon] > 0)) t.ammo[weapon] = 1;
+      if (!(t.ammo[weapon] > 0)) return false;
       t.weapon = weapon;
     }
     t.angle = Math.max(0, Math.min(180, angle));

@@ -11,6 +11,7 @@ import { clamp } from '../core/math.ts';
 import { Ambient } from './bg/ambient.ts';
 import { buildClouds, type CloudSet } from './bg/clouds.ts';
 import { buildLayers, type Layer } from './bg/layers.ts';
+import { SpaceSky, buildSpace, type SpaceAssets } from './bg/space.ts';
 import { SKY_BOTTOM, SKY_TOP, buildSky, type Placed, type SkyAssets } from './bg/sky.ts';
 import { PERIOD, ctx2d, makeCanvas, project, vStrip, type Proj } from './bg/util.ts';
 import { Weather } from './bg/weather.ts';
@@ -27,15 +28,19 @@ interface BiomeAssets {
   clouds: CloudSet | null;
   /** Haze band strip drawn over the base of each layer. */
   hazeBand: HTMLCanvasElement;
+  /** Deep-space sky (Gravity Well biomes), drawn instead of stars + celestial bodies. */
+  space: SpaceAssets | null;
 }
 
 function buildAssets(b: BiomeDef, seed: number, res: number): BiomeAssets {
   return {
     biome: b, seed, res,
     sky: buildSky(b, res, seed),
-    layers: buildLayers(b, res, seed),
+    // Interspace (space biomes) has open void below the asteroids: no horizon silhouettes at all.
+    layers: b.space ? [] : buildLayers(b, res, seed),
     clouds: buildClouds(b, res, seed),
     hazeBand: vStrip(512, [[0, rgba(b.palette.haze, 0)], [0.075, rgba(b.palette.haze, 0.6)], [0.125, rgba(b.palette.haze, 1)], [1, rgba(b.palette.haze, 1)]]),
+    space: b.space ? buildSpace(b, res, seed) : null,
   };
 }
 
@@ -53,9 +58,15 @@ export class Background implements BackgroundApi {
   private thumbs = new Map<string, HTMLCanvasElement>();
   private readonly ambient = new Ambient();
   private readonly weather = new Weather();
+  private readonly spaceSky = new SpaceSky();
   private readonly proj: Proj = { s: 1, ox: 0, oy: 0 };
   private wind = 0;
   private time = 0;
+  /**
+   * Reduced Motion: suppresses sudden sky events (comets, shooting stars, spark spurts). Taken from the
+   * optional update() argument when the caller supplies it, otherwise from the latest live ViewInfo.
+   */
+  private reducedMotion = false;
 
   setBiome(biome: BiomeId, seed: number): void {
     const b = BIOMES[biome];
@@ -74,10 +85,13 @@ export class Background implements BackgroundApi {
     this.a = a;
     this.ambient.setBiome(b, a.layers, seed);
     this.weather.setBiome(b, seed);
+    this.spaceSky.reset(seed);
   }
 
-  update(dt: number, wind: number, time: number): void {
+  update(dt: number, wind: number, time: number, reducedMotion?: boolean): void {
     this.time = time;
+    if (reducedMotion !== undefined) this.reducedMotion = reducedMotion;
+    const rm = this.reducedMotion;
     // Ease the visible wind so drifting never snaps when a new turn rolls a new wind.
     this.wind += (wind - this.wind) * (1 - Math.exp(-dt * 1.2));
     const a = this.a;
@@ -90,7 +104,8 @@ export class Background implements BackgroundApi {
         else if (c.x < 0) c.x += PERIOD;
       }
     }
-    this.ambient.update(dt, this.wind, time);
+    this.ambient.update(dt, this.wind, time, rm);
+    if (a.space) this.spaceSky.update(dt, time, rm);
     this.weather.update(dt, this.wind, time);
   }
 
@@ -100,6 +115,7 @@ export class Background implements BackgroundApi {
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
     ctx.imageSmoothingEnabled = true;
+    this.reducedMotion = view.reducedMotion;
     if (this.a) this.drawScene(ctx, view, this.a, true);
     else {
       ctx.fillStyle = '#05060a';
@@ -130,7 +146,12 @@ export class Background implements BackgroundApi {
       scale, cw: w, ch: h, dpr: 1, time: 0, dt: 0, quality: 'high', reducedMotion: true,
     };
     this.drawScene(g, view, assets, false);
-    drawGroundHint(g, view, b);
+    if (b.space) drawIslandHint(g, view, b);
+    else drawGroundHint(g, view, b);
+    // Cards are rarely exactly w:h (e.g. 16:8 biome cards): crop instead of stretching, or the sun / planet
+    // discs squash into ovals. Inline so it holds whatever CSS the consumer applies for width / height.
+    c.style.objectFit = 'cover';
+    c.style.objectPosition = '50% 45%';
     this.thumbs.set(key, c);
     return c;
   }
@@ -152,8 +173,11 @@ export class Background implements BackgroundApi {
       ctx.fillStyle = a.sky.bottomColor;
       ctx.fillRect(0, Math.floor(bot) - 1, view.cw, view.ch - bot + 2);
     }
-    if (live) this.ambient.drawSky(ctx, view, p);
-    this.drawCelestial(ctx, view, a, t);
+    if (a.space) this.spaceSky.draw(ctx, view, a.space, p, live);
+    else {
+      if (live) this.ambient.drawSky(ctx, view, p);
+      this.drawCelestial(ctx, view, a, t);
+    }
     // Clouds and layers interleaved by depth.
     const clouds = a.clouds ? a.clouds.clouds : null;
     let ci = 0;
@@ -168,13 +192,14 @@ export class Background implements BackgroundApi {
     if (clouds) while (ci < clouds.length) this.drawCloud(ctx, view, a, ci++);
     // Soft haze over the nearest layer's base keeps contrast low around the play area.
     const near = a.layers[a.layers.length - 1];
+    if (!near) return;
     project(view, near.depth, p);
     const hy = p.oy + (near.crest - 30) * p.s;
     // One stretched strip (gradient in its first 64 rows, solid after) avoids seams between band and fill.
     const band = 260 * p.s;
     if (hy < view.ch) {
       const rows = Math.min(512, (64 * Math.max(band, view.ch - hy)) / band);
-      ctx.globalAlpha = 0.18;
+      ctx.globalAlpha = a.space ? 0.1 : 0.18;
       ctx.drawImage(a.hazeBand, 0, 0, 2, rows, 0, hy, view.cw, (rows / 64) * band);
       ctx.globalAlpha = 1;
     }
@@ -233,7 +258,8 @@ export class Background implements BackgroundApi {
       for (let x = x0; x < view.cw; x += tile) ctx.drawImage(L.canvas, Math.floor(x), y, tw, h);
       if (L.glow) {
         ctx.globalCompositeOperation = 'lighter';
-        ctx.globalAlpha = live ? 0.78 + 0.16 * Math.sin(t * 1.7) + 0.06 * Math.sin(t * 4.3) : 0.85;
+        // Emissive layers breathe gently; held steady for stills and under Reduced Motion.
+        ctx.globalAlpha = live && !view.reducedMotion ? 0.78 + 0.16 * Math.sin(t * 1.7) + 0.06 * Math.sin(t * 4.3) : 0.85;
         for (let x = x0; x < view.cw; x += tile) ctx.drawImage(L.glow, Math.floor(x), y, tw, h);
         ctx.globalAlpha = 1;
         ctx.globalCompositeOperation = 'source-over';
@@ -286,4 +312,59 @@ function drawGroundHint(g: CanvasRenderingContext2D, view: ViewInfo, b: BiomeDef
   };
   edge(sd, p.surface);
   edge(Math.max(1, sd * 0.2), p.rim);
+}
+
+/**
+ * Interspace thumbnail hint: two floating asteroids at clearly different heights and a small drifting rock,
+ * over open void (no ground strip), echoing what `generateIslands()` builds.
+ */
+function drawIslandHint(g: CanvasRenderingContext2D, view: ViewInfo, b: BiomeDef): void {
+  const p = b.palette;
+  const sx = (x: number): number => (x - view.left) * view.scale;
+  const sy = (y: number): number => (y - view.top) * view.scale;
+  const rock = (cx: number, cy: number, halfW: number, topH: number, botH: number, phase: number): void => {
+    const x0 = sx(cx - halfW), x1 = sx(cx + halfW), top = sy(cy), s = view.scale;
+    const n = 18;
+    const grad = g.createLinearGradient(0, top - topH * s, 0, top + botH * s);
+    grad.addColorStop(0, p.strata[0]);
+    grad.addColorStop(0.5, p.strata[2]);
+    grad.addColorStop(1, p.bedrock);
+    g.fillStyle = grad;
+    g.beginPath();
+    for (let i = 0; i <= n; i++) {
+      const u = i / n, x = x0 + (x1 - x0) * u;
+      const dome = Math.sqrt(Math.max(0, 1 - (2 * u - 1) ** 4));
+      const y = top - topH * s * dome * (0.55 + 0.1 * Math.sin(u * 9 + phase));
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    }
+    for (let i = n; i >= 0; i--) {
+      const u = i / n, x = x0 + (x1 - x0) * u;
+      const keel = Math.pow(Math.sin(Math.PI * u), 0.8);
+      const jag = i % 2 ? 0.82 : 1;
+      g.lineTo(x, top + botH * s * keel * jag * (0.85 + 0.15 * Math.sin(u * 13 + phase)));
+    }
+    g.closePath();
+    g.fill();
+    // Accent rim light along the underside and a lit top edge.
+    g.save();
+    g.clip();
+    g.strokeStyle = p.accent;
+    g.globalAlpha = 0.55;
+    g.lineWidth = Math.max(1, 3 * s);
+    g.stroke();
+    g.restore();
+    g.strokeStyle = p.surface;
+    g.lineWidth = Math.max(1.5, b.terrain.surfaceDepth * s * 0.8);
+    g.beginPath();
+    for (let i = 0; i <= n; i++) {
+      const u = i / n, x = x0 + (x1 - x0) * u;
+      const dome = Math.sqrt(Math.max(0, 1 - (2 * u - 1) ** 4));
+      const y = top - topH * s * dome * (0.55 + 0.1 * Math.sin(u * 9 + phase));
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    }
+    g.stroke();
+  };
+  rock(WORLD_W * 0.21, WORLD_H * 0.5, 165, 34, 150, 0.4);
+  rock(WORLD_W * 0.79, WORLD_H * 0.76, 160, 30, 140, 2.1);
+  rock(WORLD_W * 0.55, WORLD_H * 0.88, 55, 20, 55, 4.2);
 }

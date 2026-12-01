@@ -1,5 +1,7 @@
 /** Title screen: animated wordmark over the live attract-mode battle. */
+import type { GameMode } from '../../core/types.ts';
 import { button, h, raw, stagger, type Screen, type ScreenCtx } from './dom.ts';
+import { gravityBannerArt } from './modeArt.ts';
 
 /** Emblem behind the wordmark: a crater bowl with an impact burst and two crossing arcs. */
 const EMBLEM = `<svg viewBox="0 0 400 200" aria-hidden="true">
@@ -47,7 +49,7 @@ export class MainScreen implements Screen {
     }
     logo.append(sparks);
 
-    const tagline = h('p', 'mn-tagline st', null, 'Two tanks. One crumbling world. ', h('b', null, null, 'Make every shell count.'));
+    const tagline = h('p', 'mn-tagline st', null, h('span', null, null, 'Two tanks. One crumbling world.'), ' ', h('b', null, null, 'Make every shell count.'));
 
     this.first = button({
       label: 'Play vs CPU', sub: 'Outwit the machine', icon: 'cpu', variant: 'hero', cls: 'st mn-hero--p0',
@@ -59,6 +61,16 @@ export class MainScreen implements Screen {
     });
     const primary = h('div', 'mn-main__primary', null, this.first, duel);
 
+    // New-mode entry: opens setup (vs CPU) with Gravity Well preselected.
+    const gravity = h('button', 'mn-gw st', { type: 'button', 'aria-label': 'New: Gravity Well. Interspace duels between floating asteroids, where planets and black holes bend every shot.' },
+      raw('span', 'mn-gw__art', gravityBannerArt()),
+      h('span', 'mn-gw__badge', { 'aria-hidden': 'true' }, 'New'),
+      h('span', 'mn-gw__text', { 'aria-hidden': 'true' },
+        h('span', 'mn-gw__title', null, 'Gravity Well'),
+        h('span', 'mn-gw__sub', null, 'Asteroid duels · planets bend every shot')),
+      raw('span', 'mn-gw__go', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>'));
+    gravity.addEventListener('click', () => { ctx.sound('open'); this.onMode?.('cpu', 'gravity'); ctx.go('setup'); });
+
     const secondary = h('div', 'mn-main__secondary', null,
       button({ label: 'How to Play', icon: 'help', variant: 'ghost', cls: 'st', onClick: () => { ctx.sound('open'); ctx.push('help'); } }),
       button({ label: 'Settings', icon: 'settings', variant: 'ghost', cls: 'st', onClick: () => { ctx.sound('open'); ctx.push('settings'); } }));
@@ -68,13 +80,13 @@ export class MainScreen implements Screen {
       h('span', 'mn-foot__hint', null, h('kbd', 'mn-kbd', null, 'Enter'), ' Select'),
       h('span', 'mn-foot__hint mn-foot__hint--wide', null, 'Aim with ', h('kbd', 'mn-kbd', null, '←→'), ' power ', h('kbd', 'mn-kbd', null, '↑↓'), ' fire ', h('kbd', 'mn-kbd', null, 'Space')));
 
-    el.append(h('div', 'mn-main__inner', null, logo, tagline, primary, secondary), foot);
+    el.append(h('div', 'mn-main__inner', null, logo, tagline, primary, gravity, secondary), foot);
     stagger(el);
     this.el = el;
   }
 
   /** Set by the controller so the setup screen knows which mode was chosen. */
-  onMode: ((mode: 'cpu' | 'duel') => void) | null = null;
+  onMode: ((mode: 'cpu' | 'duel', gameMode?: GameMode) => void) | null = null;
 
   enter(): void {}
 

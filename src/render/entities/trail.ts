@@ -5,7 +5,8 @@
  */
 import type { TrailStyle, WeaponId } from '../../core/weapons.ts';
 
-export const TRAIL_CAP = 192;
+/** Samples per trail: enough for the fastest slingshot swings (≈2500 px/s × 0.5 s at 5 px spacing). */
+export const TRAIL_CAP = 256;
 
 /** Per-style tuning: sample spacing (world units) and point lifetime (sim seconds). */
 export const TRAIL_SPEC: Record<TrailStyle, { spacing: number; life: number }> = {
@@ -16,14 +17,48 @@ export const TRAIL_SPEC: Record<TrailStyle, { spacing: number; life: number }> =
   electric: { spacing: 6, life: 0.42 },
   void: { spacing: 7, life: 1.05 },
   rainbow: { spacing: 5, life: 0.75 },
+  // Comet: samples live long; the drawn ion tail is cut by arc length (it lengthens with speed).
+  comet: { spacing: 5, life: 1.1 },
+  // Acid drips and fumes linger; Rampart / Sinkhole dust hangs in the air; Caldera ash drifts with embers.
+  acid: { spacing: 6, life: 1.0 },
+  dust: { spacing: 7, life: 1.3 },
+  ash: { spacing: 7, life: 1.35 },
   none: { spacing: 10, life: 0.1 },
 };
+
+/**
+ * Per-weapon lifetime overrides (sim seconds) for trails that must outlast their style's default:
+ * Ricochet's neon tubes persist between rebounds, Thunderhead's heavy smoke column hangs longer.
+ */
+const LIFE_OVERRIDE: Partial<Record<WeaponId, number>> = {
+  ricochet: 1.7,
+  thunderhead: 1.4,
+  skipper: 0.8,
+};
+
+/** Point lifetime of a trail (style default or weapon override; shorter for released projectiles). */
+export function trailLife(style: TrailStyle, weapon: WeaponId, child: boolean): number {
+  return (LIFE_OVERRIDE[weapon] ?? TRAIL_SPEC[style].life) * (child ? 0.75 : 1);
+}
+
+/**
+ * Render-side generation of a projectile within its shot: 0 = fired from the tank, 1 = released by it
+ * (Trident spikes, starlets, firework stars, Hydra bomblets, Meteor Rain meteors, Caldera lava bombs),
+ * 2 = released by a generation-1 projectile (Hydra mini-bomblets).
+ */
+export type Generation = 0 | 1 | 2;
 
 export class Trail {
   id = -1;
   weapon: WeaponId = 'ember';
   style: TrailStyle = 'none';
   fragment = false;
+  /** Generation within the shot (see Generation). */
+  gen: Generation = 0;
+  /** Point lifetime in sim seconds (trailLife()). */
+  life = 1;
+  /** Rebound counter: every corner() starts a new segment (Ricochet neon tubes change hue per rebound). */
+  segment = 0;
   /** Hue (degrees) for hue-tinted fragments (fireworks stars); -1 = weapon colour. */
   hue = -1;
   /** Projectile still exists. */
@@ -42,6 +77,8 @@ export class Trail {
   readonly rs = new Float32Array(TRAIL_CAP);
   /** 1 = a gap precedes this sample (drilling, teleport, wrap). */
   readonly brk = new Uint8Array(TRAIL_CAP);
+  /** Rebound segment of each sample (low 8 bits of `segment`). */
+  readonly sg = new Uint8Array(TRAIL_CAP);
   start = 0;
   count = 0;
 
@@ -56,12 +93,24 @@ export class Trail {
   pendingBreak = false;
   /** Projectile currently drilling (no samples). */
   underground = false;
+  /** Sim time of the last slingshot pass (trail brightens briefly); -1 = none. */
+  boostT = -1;
+  /**
+   * Sim time the trail turned gold (a slingshot pass: the shot is now a trick shot); -1 = not gold.
+   * Stays gold for the rest of the flight; fragments of a gold shell inherit it.
+   */
+  goldT = -1;
+  /** Sim time a Seeker locked on (targeting laser draw-in); -1 = not locked. */
+  lockT = -1;
 
-  reset(id: number, weapon: WeaponId, style: TrailStyle, fragment: boolean, hue: number, now: number): void {
+  reset(id: number, weapon: WeaponId, style: TrailStyle, fragment: boolean, hue: number, now: number, gen: Generation = fragment ? 1 : 0): void {
     this.id = id;
     this.weapon = weapon;
     this.style = style;
     this.fragment = fragment;
+    this.gen = gen;
+    this.life = trailLife(style, weapon, gen > 0);
+    this.segment = 0;
     this.hue = hue;
     this.alive = true;
     this.seen = true;
@@ -73,6 +122,9 @@ export class Trail {
     this.acc = 0;
     this.pendingBreak = false;
     this.underground = false;
+    this.boostT = -1;
+    this.goldT = -1;
+    this.lockT = -1;
   }
 
   /** Index of the i-th oldest sample. */
@@ -96,6 +148,7 @@ export class Trail {
     this.ts[j] = t;
     this.rs[j] = Math.random();
     this.brk[j] = this.pendingBreak ? 1 : 0;
+    this.sg[j] = this.segment & 255;
     this.pendingBreak = false;
   }
 
@@ -141,19 +194,23 @@ export class Trail {
       this.px = x; this.py = y; this.pvx = vx; this.pvy = vy; this.pt = t; this.acc = 0;
       return;
     }
-    // Teleport / wrap: never draw a streak across a huge jump.
+    // Teleport / wrap: never draw a streak across a huge jump (a fast slingshot swing is not a jump).
     const ft = t - this.pt;
-    if (chord > 260 || ft <= 0) {
+    const vmax = Math.max(Math.hypot(this.pvx, this.pvy), Math.hypot(vx, vy));
+    if ((chord > 260 && chord > vmax * ft * 1.6) || ft <= 0) {
       this.pendingBreak = true;
       this.push(x, y, t);
       this.px = x; this.py = y; this.pvx = vx; this.pvy = vy; this.pt = t; this.acc = 0;
       return;
     }
     // Hermite tangents from velocities, unless the motion is discontinuous (bounce, ricochet, homing kick).
+    // A smooth bend of angle θ leaves the chord at θ/2 from both tangents, so tight gravity swings (up
+    // to ~130° per frame) keep their curve; a kick shows up as lopsided or backward tangents.
     let t0x = this.pvx * ft, t0y = this.pvy * ft, t1x = vx * ft, t1y = vy * ft;
     const l0 = Math.hypot(t0x, t0y), l1 = Math.hypot(t1x, t1y);
-    const dot = (this.pvx * vx + this.pvy * vy) / Math.max(1e-6, Math.hypot(this.pvx, this.pvy) * Math.hypot(vx, vy));
-    if (dot < 0.8 || l0 > chord * 1.6 || l1 > chord * 1.6 || l0 < chord * 0.5) {
+    const c0 = (t0x * dx + t0y * dy) / Math.max(1e-6, l0 * chord);
+    const c1 = (t1x * dx + t1y * dy) / Math.max(1e-6, l1 * chord);
+    if (c0 < 0.4 || c1 < 0.4 || Math.abs(c0 - c1) > 0.3 || l0 > chord * 2.2 || l1 > chord * 2.2 || l0 < chord * 0.5 || l1 < chord * 0.5) {
       t0x = dx; t0y = dy; t1x = dx; t1y = dy;
     }
     const steps = Math.max(1, Math.ceil(chord / (spacing * 0.5)));
@@ -177,6 +234,9 @@ export class Trail {
 
   /** Inserts an exact corner sample (bounce point) so the reconstruction never cuts the corner. */
   corner(x: number, y: number, t: number): void {
+    this.push(x, y, t);
+    // The corner closes the old segment and opens the next one (a shared vertex, so tubes meet).
+    this.segment++;
     this.push(x, y, t);
     this.px = x; this.py = y; this.pt = t;
     this.acc = 0;

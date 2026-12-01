@@ -3,12 +3,13 @@
  * All values are diffed; hold-to-repeat buttons are advanced from update().
  */
 import type { GameApi, UiActions } from '../../contracts.ts';
-import { FUEL_PER_ROUND } from '../../core/constants.ts';
+import { FUEL_PER_GAME } from '../../core/constants.ts';
 import { clamp } from '../../core/math.ts';
+import { shotsLeft } from '../../core/rules.ts';
 import { TEAMS } from '../../core/teams.ts';
 import type { GameState, PlayerIndex } from '../../core/types.ts';
 import { WEAPONS, type WeaponId } from '../../core/weapons.ts';
-import { UI_ICONS, weaponIcon } from '../icons.ts';
+import { UI_ICONS, gravityWeight, weaponIcon } from '../icons.ts';
 import { ClassSlot, HoldRepeat, StyleSlot, TextSlot, button, el, f3, retrigger } from './dom.ts';
 
 const MINUS = `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 12h12"/></svg>`;
@@ -29,6 +30,10 @@ export class Dock {
   private wName: TextSlot;
   private wAmmo: TextSlot;
   private wBtn: HTMLButtonElement;
+  private wLast: ClassSlot;
+  private wBonus: ClassSlot;
+  private wWeight: HTMLElement;
+  private weightKey = '';
   private weapon: WeaponId | null = null;
   private angleTxt: TextSlot;
   private needle: StyleSlot;
@@ -74,17 +79,22 @@ export class Dock {
     // --- Weapon selector
     const wg = el('div', 'cc-grp cc-weapon', '', panel);
     const prev = button('cc-ibtn cc-weapon__step', UI_ICONS.left, 'Previous weapon (Q)', wg);
-    this.wBtn = button('cc-weapon__btn', '', 'Choose weapon (Tab)', wg);
+    this.wBtn = button('cc-weapon__btn', '', 'Choose weapon (W)', wg);
     this.wIcon = el('span', 'cc-weapon__icon', '', this.wBtn);
     const wText = el('span', 'cc-weapon__text', '', this.wBtn);
     this.wName = new TextSlot(el('span', 'cc-weapon__name', '', wText));
-    const ammoRow = el('span', 'cc-weapon__ammo tabular', '', wText);
+    const metaRow = el('span', 'cc-weapon__meta', '', wText);
+    const ammoRow = el('span', 'cc-weapon__ammo tabular', '', metaRow);
     this.wAmmo = new TextSlot(el('span', '', '', ammoRow));
+    // Gravity Well: the weapon's gravity weight (heavy bends less, light bends more).
+    this.wWeight = el('span', 'cc-weapon__weight cc-gw-weight', '', metaRow);
     el('span', 'cc-weapon__grid', UI_ICONS.grid, this.wBtn);
     const next = button('cc-ibtn cc-weapon__step', UI_ICONS.right, 'Next weapon (E)', wg);
     prev.addEventListener('click', () => this.cycle(-1));
     next.addEventListener('click', () => this.cycle(1));
     this.wBtn.addEventListener('click', () => this.cb.togglePicker());
+    this.wLast = new ClassSlot(this.wBtn, 'is-last');
+    this.wBonus = new ClassSlot(this.wBtn, 'is-bonus');
     this.controls.push(prev, next, this.wBtn);
 
     // --- Angle
@@ -113,6 +123,9 @@ export class Dock {
     bar.setAttribute('aria-label', 'Power');
     bar.setAttribute('aria-valuemin', '0');
     bar.setAttribute('aria-valuemax', '100');
+    // Keyboard-operable like any slider (focus via Tab once focus is in the HUD; arrows adjust).
+    bar.tabIndex = 0;
+    bar.addEventListener('keydown', this.barKey);
     this.powerBar = bar;
     const fillWrap = el('div', 'cc-pbar__track', '', bar);
     el('div', 'cc-pbar__fill', '', fillWrap);
@@ -267,6 +280,30 @@ export class Dock {
     if (t.power !== before) this.actions.uiSound('tick');
   };
 
+  /** Slider keys; preventDefault keeps them from also reaching the battlefield's arrow-key handling. */
+  private barKey = (e: KeyboardEvent): void => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const k = e.key;
+    let d = 0;
+    let to = -1;
+    if (k === 'ArrowRight' || k === 'ArrowUp') d = e.shiftKey ? 0.1 : 1;
+    else if (k === 'ArrowLeft' || k === 'ArrowDown') d = e.shiftKey ? -0.1 : -1;
+    else if (k === 'PageUp') d = 10;
+    else if (k === 'PageDown') d = -10;
+    else if (k === 'Home') to = 0;
+    else if (k === 'End') to = 100;
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!this.canAct()) return;
+    const g = this.game!;
+    const t = g.state.tanks[g.state.activePlayer];
+    const before = t.power;
+    if (to >= 0) g.setPower(to);
+    else g.adjustPower(d);
+    if (t.power !== before) this.actions.uiSound('tick');
+  };
+
   private barUp = (e: PointerEvent): void => {
     if (e.pointerId !== this.dragId) return;
     this.dragId = -1;
@@ -279,6 +316,7 @@ export class Dock {
   reset(): void {
     this.lastPower = [-1, -1];
     this.weapon = null;
+    this.weightKey = '';
     this.team = -1;
   }
 
@@ -309,15 +347,35 @@ export class Dock {
     }
 
     // Weapon
+    const weightKey = state.config.mode === 'gravity' ? tank.weapon : '';
+    if (weightKey !== this.weightKey) {
+      this.weightKey = weightKey;
+      if (weightKey) {
+        const w = gravityWeight(tank.weapon);
+        this.wWeight.className = `cc-weapon__weight cc-gw-weight is-${w.tier} is-on`;
+        this.wWeight.innerHTML = `<span class="cc-gw-weight__ico">${w.icon}</span><span>${w.short}</span>`;
+        this.wWeight.title = `Gravity weight: ${w.label}`;
+      } else {
+        this.wWeight.className = 'cc-weapon__weight cc-gw-weight';
+        this.wWeight.textContent = '';
+      }
+    }
     if (tank.weapon !== this.weapon) {
       this.weapon = tank.weapon;
       const def = WEAPONS[tank.weapon];
       this.wIcon.innerHTML = weaponIcon(tank.weapon, 24);
       this.wName.set(def.name);
       this.wBtn.style.setProperty('--wc', def.color);
+      const label = `${def.name} - choose weapon (W)`;
+      this.wBtn.setAttribute('aria-label', label);
+      this.wBtn.title = label;
     }
-    const ammo = tank.ammo[tank.weapon];
-    this.wAmmo.set(ammo === Infinity ? '∞' : `×${ammo}`);
+    const ammo = tank.ammo[tank.weapon] ?? 0;
+    // Score mode: every weapon has one shot, so only the player's very last shot gets the gold call-out.
+    const finalShot = ammo === 1 && shotsLeft(tank) === 1;
+    this.wAmmo.set(ammo <= 0 ? 'Used' : finalShot ? 'Last shot' : ammo === 1 ? '1 shot' : ammo === Infinity ? '∞' : `×${ammo} shots`);
+    this.wLast.set(finalShot);
+    this.wBonus.set(ammo > 1);
 
     // Angle / power
     this.angleTxt.set(`${tank.angle.toFixed(1)}°`);
@@ -336,7 +394,7 @@ export class Dock {
     if (lp >= 0) this.powerMark.set(`translateX(${f3(lp)}%)`);
 
     // Drive / fuel
-    const fuel = clamp(tank.fuel / FUEL_PER_ROUND, 0, 1);
+    const fuel = clamp(tank.fuel / FUEL_PER_GAME, 0, 1);
     this.fuelFill.set(`scaleX(${f3(fuel)})`);
     this.fuelLow.set(fuel < 0.2);
     this.movingL.set(tank.moveDir < 0);
@@ -350,6 +408,7 @@ export class Dock {
       this.enabled = control;
       for (const b of this.controls) b.disabled = !control;
       if (!control) for (const r of this.repeats) r.cancel();
+      this.powerBar.setAttribute('aria-disabled', control ? 'false' : 'true');
     }
     // Status pill: only while someone is aiming without local control (CPU thinking / paused), never mid-shot.
     const showStatus = locked && state.phase === 'aiming';

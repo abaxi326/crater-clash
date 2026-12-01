@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planShot } from '../src/sim/ai.ts';
+import { planShot, planStats } from '../src/sim/ai.ts';
 import { flatScenario, runUntil } from '../src/sim/scenario.ts';
 import { Rng } from '../src/core/rng.ts';
-import { MAX_HP, TANK_HIT_RADIUS } from '../src/core/constants.ts';
+import { TANK_HIT_RADIUS } from '../src/core/constants.ts';
 import { muzzlePoint, muzzleVelocity, tankCenter } from '../src/core/geometry.ts';
 import { WEAPONS, WEAPON_ORDER, type WeaponId } from '../src/core/weapons.ts';
 import type { Game } from '../src/sim/game.ts';
@@ -40,7 +40,7 @@ test('hard CPU reliably hits a static target with no wind', () => {
     g.setPower(plan.power);
     g.fire();
     runUntil(g, () => g.state.phase !== 'flight', 15);
-    if (g.state.tanks[1].hp < MAX_HP) hits++;
+    if (g.state.tanks[1].damageTaken > 0) hits++;
   }
   assert.ok(hits >= 9, `hits ${hits}/${trials}`);
 });
@@ -70,37 +70,95 @@ test('the CPU never plans a shot into its own blast', () => {
   }
 });
 
-test('planning stays fast', () => {
+test('planning stays fast: a bounded, deterministic amount of work', () => {
   const g = flatScenario({ x0: 300, x1: 1600, wind: 4 });
   // Rough terrain to make it work for it.
   for (let x = 500; x < 1500; x += 140) g.state.terrain.fillCircle(x, 700, 60 + (x % 3) * 20, () => 0xff3c5a7a);
   planShot(g.state, 0, 'hard', new Rng(1)); // warm-up (JIT)
-  let worst = 0;
+  // The budget is counted, not timed (wall-clock checks flake on a loaded machine): about 420 traces and
+  // 46-53k integration steps per plan here (each step a few hundred ns).
+  const times: number[] = [];
   for (let i = 0; i < 6; i++) {
     const t0 = performance.now();
     planShot(g.state, 0, (['easy', 'normal', 'hard'] as const)[i % 3], new Rng(i));
-    worst = Math.max(worst, performance.now() - t0);
+    times.push(performance.now() - t0);
+    assert.ok(planStats.traces <= 500, `${planStats.traces} traces`);
+    assert.ok(planStats.steps <= 70_000, `${planStats.steps} steps`);
   }
-  assert.ok(worst < 60, `planning took ${worst.toFixed(1)} ms`);
+  // A loose sanity bound on the median only (a typical plan takes ~25 ms).
+  times.sort((a, b) => a - b);
+  assert.ok(times[3] < 250, `median planning ${times[3].toFixed(1)} ms`);
 });
 
-test('repairs when badly hurt, finishes a weak enemy, and varies weapons', () => {
-  const g = flatScenario({ x0: 400, x1: 1400 });
-  g.state.tanks[0].hp = 25;
-  let repairs = 0;
-  for (let i = 0; i < 10; i++) if (planShot(g.state, 0, 'hard', new Rng(i)).weapon === 'repair') repairs++;
-  assert.ok(repairs >= 7, `repairs ${repairs}`);
-
-  const g2 = flatScenario({ x0: 400, x1: 1400 });
+test('only plans weapons it still has, and varies them', () => {
+  // The choice follows the situation (range, line of fire) plus a little noise: across firing spots it varies.
   const used = new Set<WeaponId>();
-  for (let i = 0; i < 24; i++) used.add(planShot(g2.state, 0, 'normal', new Rng(i * 13)).weapon);
-  assert.ok(used.size >= 4, `variety ${[...used].join(',')}`);
+  for (let i = 0; i < 24; i++) {
+    const s = flatScenario({ x0: 300 + i * 30, x1: 1400 });
+    used.add(planShot(s.state, 0, 'normal', new Rng(i * 13)).weapon);
+  }
+  assert.ok(used.size >= 3, `variety ${[...used].join(',')}`);
+  const g = flatScenario({ x0: 400, x1: 1400 });
+  const t = g.state.tanks[0];
+  for (const id of WEAPON_ORDER) t.ammo[id] = id === 'starfall' || id === 'blink' ? 1 : 0;
+  for (let i = 0; i < 12; i++) {
+    const w = planShot(g.state, 0, (['easy', 'normal', 'hard'] as const)[i % 3], new Rng(i)).weapon;
+    assert.ok(w === 'starfall' || w === 'blink', `planned spent ${w}`);
+  }
+});
+
+test('with a clean line early on, big hitters go first; cheap tricks wait', () => {
+  // Starfall/Trident are not on this list: their fragments are flown for real, and from a low split on
+  // open ground they all rain on the rival (worth more than a Thunderhead).
+  const cheap = new Set<WeaponId>(['fireworks', 'skipper', 'ricochet', 'earthmaker', 'blink', 'aegis']);
+  for (let i = 0; i < 6; i++) {
+    const g = flatScenario({ x0: 420 + i * 20, x1: 1350, wind: 0 });
+    const plan = planShot(g.state, 0, 'hard', new Rng(40 + i));
+    assert.ok(!cheap.has(plan.weapon), `opened with ${plan.weapon}`);
+  }
+});
+
+test('blocked: does not waste big guns; raises Aegis while the rival holds heavy weapons', () => {
+  // The rival sits under a thick dome: every lob ends ~150 px from it.
+  const g = flatScenario({ x0: 400, x1: 1300, wind: 0 });
+  g.state.terrain.fillCircle(1300, 690, 160, () => 0xff3c5a7a);
+  const t = g.state.tanks[0];
+  for (const id of WEAPON_ORDER) t.ammo[id] = id === 'thunderhead' || id === 'ember' || id === 'aegis' || id === 'trident' ? 1 : 0;
+  let aegis = 0;
+  for (let i = 0; i < 8; i++) {
+    const plan = planShot(g.state, 0, 'hard', new Rng(i), undefined, false);
+    assert.notEqual(plan.weapon, 'thunderhead');
+    if (plan.weapon === 'aegis') aegis++;
+  }
+  assert.ok(aegis >= 6, `aegis ${aegis}/8`);
+});
+
+test('avoids self-damage up close: big blasts are fired harmlessly away rather than into itself', () => {
+  for (let i = 0; i < 6; i++) {
+    const g = flatScenario({ x0: 900, x1: 990 + i * 8, seed: 60 + i, wind: (i - 3) * 2 });
+    const t = g.state.tanks[0];
+    for (const id of WEAPON_ORDER) t.ammo[id] = id === 'thunderhead' ? 1 : 0;
+    const plan = planShot(g.state, 0, i % 2 ? 'easy' : 'hard', new Rng(i));
+    assert.equal(plan.weapon, 'thunderhead');
+    const r = impactOf(g, 0, plan.angle, plan.power, plan.weapon);
+    const me = tankCenter(g.state.tanks[0]);
+    if (r.kind !== 0) assert.ok(Math.hypot(r.x - me.x, r.y - me.y) > WEAPONS.thunderhead.radius + TANK_HIT_RADIUS, 'dump lands clear');
+  }
+});
+
+test('a CPU fires every weapon by the end of the game', () => {
+  const g = flatScenario({ kinds: ['cpu', 'cpu'], difficulty: 'normal', x0: 350, x1: 1500 });
+  const fired: [Set<WeaponId>, Set<WeaponId>] = [new Set(), new Set()];
+  g.events.on(e => { if (e.type === 'fire') fired[e.player].add(e.weapon); });
+  runUntil(g, () => g.state.phase === 'matchOver', 500, 1 / 30);
+  assert.equal(g.state.phase, 'matchOver');
+  for (const p of [0, 1] as const) assert.equal(fired[p].size, WEAPON_ORDER.length, `player ${p}: ${[...fired[p]].join(',')}`);
 });
 
 test('gets past a towering wall: lobs over it, or picks a weapon that ignores cover, or drives', () => {
   const g = flatScenario({ x0: 300, x1: 760, wind: 0 });
   for (let x = 560; x < 640; x++) for (let y = 0; y < 700; y++) g.state.terrain.setPixel(x, y, 0xff3c5a7a);
-  const special = new Set<WeaponId>(['burrower', 'seeker', 'sunbeam', 'tesla', 'aegis', 'repair']);
+  const special = new Set<WeaponId>(['burrower', 'seeker', 'sunbeam', 'tesla', 'aegis', 'earthmaker', 'blink']);
   const foe = tankCenter(g.state.tanks[1]);
   let ok = 0;
   for (let i = 0; i < 8; i++) {

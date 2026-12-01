@@ -1,7 +1,15 @@
 /** Settings: audio, graphics, gameplay. Every change applies live through actions.applySettings. */
 import type { AimGuide, Quality, Settings } from '../../core/settings.ts';
+import type { WindSetting } from '../../core/types.ts';
 import { h, header, iconEl, row, segmented, slider, stagger, toggle, type Screen, type ScreenCtx, type Segmented, type Slider, type Toggle } from './dom.ts';
 import type { UiIconName } from './iconProvider.ts';
+
+/** Wind row hint per setting. */
+const WIND_HINT: Record<WindSetting, string> = {
+  off: 'Calm skies: shells fly true',
+  on: 'A breeze that shifts every turn',
+  strong: 'Gales from the first shot',
+};
 
 export class SettingsScreen implements Screen {
   readonly id = 'settings' as const;
@@ -11,6 +19,8 @@ export class SettingsScreen implements Screen {
   private readonly toggles: Partial<Record<keyof Settings, Toggle>> = {};
   private readonly quality: Segmented<Quality | 'auto'>;
   private readonly aim: Segmented<AimGuide>;
+  private readonly wind: Segmented<WindSetting>;
+  private readonly windHint: HTMLElement;
   private readonly name: HTMLInputElement;
   private readonly first: HTMLElement;
 
@@ -55,8 +65,24 @@ export class SettingsScreen implements Screen {
       else this.name.value = ctx.actions.getSettings().playerName;
     });
     this.name.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); this.name.blur(); } });
+    const aimRow = row('Aim guide', this.aim.el, 'Trajectory preview while aiming', 'mn-row--aim');
+    // Gravity Well caps the guide (GRAVITY_AIM_GUIDE_MAX) whatever this setting says.
+    aimRow.querySelector('.mn-row__label')?.append(h('span', 'mn-row__note', null, iconEl('planet', 'mn-row__note-ico'),
+      h('span', null, null, h('b', null, null, 'Gravity Well'), ' limits the guide to the launch, so reading the curve stays a skill.')));
+    this.wind = segmented<WindSetting>('Wind', [
+      { value: 'off', label: 'Off' }, { value: 'on', label: 'On' }, { value: 'strong', label: 'Strong' },
+    ], s.wind, v => {
+      this.apply({ wind: v });
+      this.windHint.textContent = WIND_HINT[v];
+    }, snd);
+    const windRow = row('Wind', this.wind.el, WIND_HINT[s.wind], 'mn-row--wind');
+    this.windHint = windRow.querySelector('.mn-row__hint') as HTMLElement;
+    // Space has no air: the setting only shapes Classic games (from the next game on).
+    windRow.querySelector('.mn-row__label')?.append(h('span', 'mn-row__note mn-row__note--classic', null, iconEl('wind', 'mn-row__note-ico'),
+      h('span', null, null, h('b', null, null, 'Classic'), ' battlefields only. Applies from the next game.')));
     const gameplay = this.group('Gameplay', 'fire',
-      row('Aim guide', this.aim.el, 'Trajectory preview while aiming'),
+      aimRow,
+      windRow,
       tg('showFps', 'Show FPS'),
       row('Player name', this.name, 'Used in solo matches'));
 
@@ -82,6 +108,8 @@ export class SettingsScreen implements Screen {
     for (const k in this.toggles) this.toggles[k as keyof Settings]?.set(s[k as 'postFx']);
     this.quality.set(s.quality);
     this.aim.set(s.aimGuide);
+    this.wind.set(s.wind);
+    this.windHint.textContent = WIND_HINT[s.wind];
     this.name.value = s.playerName;
   }
 

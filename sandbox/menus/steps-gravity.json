@@ -1,0 +1,12 @@
+[
+  { "eval": "sessionStorage.clear(); document.querySelector('.mn-gw').click(); 'clicked'" },
+  { "wait": 700 },
+  { "eval": "[document.querySelector('.mn-setup').classList.contains('is-gravity'), __menus.current(), document.querySelector('.mn-kicker').textContent]" },
+  { "shot": "shots/gw/flow-setup.png" },
+  { "eval": "window.__started = null; const a = __actions.startMatch; __actions.startMatch = c => { window.__started = c; a(c); }; 'hooked'" },
+  { "eval": "document.querySelector('.mn-biomes--gravity .mn-biome--galaxy').click(); document.querySelector('.mn-start').click(); [__started && __started.mode, __started && __started.biome]" },
+  { "eval": "location.reload(); 'reload'" },
+  { "wait": 1500 },
+  { "eval": "__menus.show('setup'); [document.querySelector('.mn-setup').classList.contains('is-gravity'), sessionStorage.getItem('cc.gameMode')]" },
+  { "eval": "document.querySelector('.mn-mode--classic').click(); document.querySelector('.mn-start').click(); sessionStorage.getItem('cc.gameMode')" }
+]

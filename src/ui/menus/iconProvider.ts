@@ -7,7 +7,11 @@ import { WEAPONS, type WeaponId } from '../../core/weapons.ts';
 
 export type UiIconName =
   | 'fire' | 'pause' | 'settings' | 'wind' | 'fuel' | 'shield' | 'heart' | 'left' | 'right' | 'up' | 'down'
-  | 'grid' | 'close' | 'sound' | 'mute' | 'crate' | 'trophy' | 'cpu' | 'user' | 'play' | 'help' | 'back';
+  | 'grid' | 'close' | 'sound' | 'mute' | 'crate' | 'trophy' | 'cpu' | 'user' | 'play' | 'help' | 'back'
+  | 'planet' | 'orbit' | 'blackhole'
+  | 'asteroid' | 'bonus' | 'target' | 'flowLines' | 'slingshot' | 'longShot' | 'bankShot'
+  | 'weightHeavy' | 'weightNormal' | 'weightLight'
+  | 'arsenal' | 'terrain' | 'calm' | 'shuffle';
 
 export interface IconProvider {
   ui(name: UiIconName): string;
@@ -26,7 +30,7 @@ const shared: IconsModule | undefined = Object.values(found)[0];
 const svg = (body: string): string =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 
-const FALLBACK: Record<UiIconName, string> = {
+const FALLBACK: Partial<Record<UiIconName, string>> = {
   fire: svg('<path d="M12 3c1 3.5 5 5.5 5 10a5 5 0 0 1-10 0c0-2.4 1.3-3.8 2.5-5 .2 1.7 1 2.6 2 3 0-3 .3-5.6.5-8z"/>'),
   pause: svg('<rect x="6.5" y="5" width="3.5" height="14" rx="1"/><rect x="14" y="5" width="3.5" height="14" rx="1"/>'),
   settings: svg('<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.6M12 18.6v2.6M21.2 12h-2.6M5.4 12H2.8M18.5 5.5l-1.8 1.8M7.3 16.7l-1.8 1.8M18.5 18.5l-1.8-1.8M7.3 7.3 5.5 5.5"/>'),
@@ -49,6 +53,9 @@ const FALLBACK: Record<UiIconName, string> = {
   play: svg('<path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/>'),
   help: svg('<circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.4 2.4c-.7.3-1 .9-1 1.6v.4"/><circle cx="12" cy="17" r=".6" fill="currentColor"/>'),
   back: svg('<path d="M10 6 4 12l6 6M4.5 12H20"/>'),
+  planet: svg('<circle cx="12" cy="12" r="5.5"/><path d="M7 14c-3 1.6-4.6 3.3-4 4.3.9 1.6 6.4-.2 12.2-3.6S24.4 7.6 23.4 6c-.5-.9-2.5-.8-5.2.1"/>'),
+  orbit: svg('<circle cx="13.5" cy="12.5" r="3.8"/><path d="M3 20C5 12.6 9 6.8 14.4 6.3c3.6-.3 5.6 2.4 5.2 5.6-.4 3.6-3.6 6.2-7.4 6.4"/>'),
+  blackhole: svg('<ellipse cx="12" cy="12" rx="9.5" ry="3.6" transform="rotate(-18 12 12)"/><circle cx="12" cy="12" r="4" fill="currentColor"/>'),
 };
 
 function fallbackWeapon(id: WeaponId, size = 24): string {
@@ -59,7 +66,7 @@ function fallbackWeapon(id: WeaponId, size = 24): string {
 }
 
 const defaultProvider: IconProvider = {
-  ui: name => shared?.UI_ICONS?.[name] ?? FALLBACK[name],
+  ui: name => shared?.UI_ICONS?.[name] ?? FALLBACK[name] ?? FALLBACK.help ?? '',
   weapon: (id, size) => {
     try {
       return shared?.weaponIcon?.(id, size) ?? fallbackWeapon(id, size);

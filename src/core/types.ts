@@ -6,6 +6,20 @@ import type { Terrain } from '../sim/terrain.ts';
 export type PlayerIndex = 0 | 1;
 export type PlayerKind = 'human' | 'cpu';
 export type Difficulty = 'easy' | 'normal' | 'hard';
+/**
+ * classic: the five planet-surface battlefields. gravity: "Gravity Well" deep-space battlefields where
+ * planets, moons, gas giants and black holes floating above the ground bend every shot.
+ */
+export type GameMode = 'classic' | 'gravity';
+/** Classic-mode wind (Settings → Wind). 'off' is the default; Gravity Well never has wind. */
+export type WindSetting = 'off' | 'on' | 'strong';
+/** Weapons per player: a random deal of 10 or 15 distinct weapons (the same set for both players), or the whole arsenal. */
+export type ArsenalSize = 10 | 15 | 'all';
+/**
+ * Classic terrain layout: the battlefield's large-scale shape. The biome supplies materials, palette and
+ * surface detail; names and taglines live in src/core/layouts.ts.
+ */
+export type TerrainLayout = 'rolling' | 'mesas' | 'canyon' | 'twinSummits' | 'terraces' | 'basin' | 'arches' | 'caverns';
 
 export interface PlayerConfig {
   name: string;
@@ -16,35 +30,53 @@ export interface PlayerConfig {
 
 export interface MatchConfig {
   players: [PlayerConfig, PlayerConfig];
-  /** Fixed biome, or a different random biome every round. */
+  /** Battlefield family. Gravity Well games use the space biomes (SPACE_BIOME_IDS) and celestial bodies. */
+  mode: GameMode;
+  /** Fixed biome, or 'random' (picked from the mode's biome list). */
   biome: BiomeId | 'random';
-  /** Round wins needed to take the match (first to N). */
-  roundsToWin: number;
   /** Parachute supply crates. */
   crates: boolean;
   /** Master seed; every round derives its own terrain seed from it. */
   seed: number;
-  /** Menu background demo: CPU vs CPU, rounds roll over forever, no match end. */
+  /** Menu background demo: CPU vs CPU; when a game ends a new one starts automatically. */
   attract: boolean;
+  /** Classic wind (Settings → Wind). Absent = 'off'. Ignored in Gravity Well (no wind in space). */
+  wind?: WindSetting;
+  /**
+   * Weapons per player: dealArsenal(mode, arsenal, seed) deals a random set of 10 or 15 distinct weapons
+   * (the same set for both players), or 'all' for the whole mode arsenal. Absent = 'all' (tools and
+   * tests); the setup screen and QA URLs default to 15, attract games use 10.
+   */
+  arsenal?: ArsenalSize;
+  /** Classic terrain layout, or 'random' (a seeded pick per game). Absent = 'random'. Ignored in Gravity Well. */
+  terrain?: TerrainLayout | 'random';
 }
 
 /**
- * Round flow:
- * intro → aiming → flight → settle → turnEnd → aiming (next player) … → roundOver → (nextRound() → intro) | matchOver
+ * Game flow (score mode: one game = one battlefield, no rounds, tanks cannot be destroyed):
+ * intro → aiming → flight → settle → turnEnd → aiming (other player) … → matchOver
  * - intro: tanks drop in from the sky and land (INTRO_TIME).
  * - aiming: the active player aims/drives/selects; CPU players think and animate their aim.
  * - flight: projectiles and hazards are active.
  * - settle: waits for collapsing terrain and falling tanks/crates to come to rest (≥ SETTLE_MIN_TIME).
- * - turnEnd: brief pause; may spawn a crate; then the other player's turn (with new wind).
- * - roundOver: a tank was destroyed (after ROUND_OVER_DELAY); waits for nextRound() (attract mode auto-advances).
- * - matchOver: someone reached roundsToWin.
+ * - turnEnd: brief pause; may spawn a crate; then the other player's turn (with new wind). A player with
+ *   no ammo left is skipped ('turnSkip').
+ * - matchOver: both players have fired every weapon and everything has settled (after GAME_OVER_DELAY).
+ *   Higher score wins. Attract mode starts a new game after ATTRACT_NEXT_GAME_DELAY instead.
  */
-export type GamePhase = 'intro' | 'aiming' | 'flight' | 'settle' | 'turnEnd' | 'roundOver' | 'matchOver';
+export type GamePhase = 'intro' | 'aiming' | 'flight' | 'settle' | 'turnEnd' | 'matchOver';
+
+/** Trick-shot kinds that earn bonus points (see the skill-shot constants). */
+export type SkillKind = 'slingshot' | 'orbit' | 'eventHorizon' | 'longShot' | 'bankShot';
 
 export interface TankStats {
   shots: number;
   hits: number;
   damageDealt: number;
+  /** Bonus points earned from skill shots this game. */
+  skillPoints: number;
+  /** Best single skill shot this game (total points it scored, and its kinds), or null. */
+  bestShot: { points: number; kinds: SkillKind[] } | null;
 }
 
 export interface TankState {
@@ -63,16 +95,24 @@ export interface TankState {
   angle: number;
   /** Shot power 0..100. */
   power: number;
-  hp: number;
-  maxHp: number;
+  /** Points scored: total damage the opponent's tank has taken (score mode). */
+  score: number;
+  /** Total damage this tank has taken (drives cosmetic wear: scorch, smoke, sparks). */
+  damageTaken: number;
   /** Shield points absorbed before hp (0 = none). */
   shield: number;
-  /** Remaining drive distance this round. */
+  /**
+   * Seconds of fire left on this tank (0 = not burning). While it burns it loses BURN_DAMAGE points to
+   * its opponent every BURN_TICK, until the fire goes out (see the burning constants).
+   */
+  burn: number;
+  /** Remaining drive distance this game. */
   fuel: number;
+  /** Always true in score mode (tanks cannot be destroyed); kept for renderer compatibility. */
   alive: boolean;
   /** Currently selected weapon. */
   weapon: WeaponId;
-  /** Remaining ammo per weapon (Infinity = unlimited). */
+  /** Remaining shots per weapon (every weapon starts at 1; crates add bonus shots). */
   ammo: Record<WeaponId, number>;
   // --- Animation drivers written by the sim and read by renderers ---------------
   /** Current drive direction. */
@@ -107,7 +147,7 @@ export interface ProjectileState {
   data: Record<string, number>;
 }
 
-export type HazardKind = 'lava' | 'tesla' | 'singularity' | 'beam' | 'quake';
+export type HazardKind = 'lava' | 'tesla' | 'singularity' | 'beam' | 'quake' | 'acid' | 'meteorCall' | 'chain' | 'eruption' | 'sinkhole' | 'wall';
 
 export interface HazardState {
   id: number;
@@ -126,6 +166,26 @@ export interface HazardState {
   radius: number;
   /** Per-kind scratch (pulses fired, charge state, front positions…). */
   data: Record<string, number>;
+}
+
+export type GravityBodyKind = 'planet' | 'gasGiant' | 'moon' | 'blackHole';
+
+/** A celestial body in Gravity Well mode: fixed in place for the whole game, pulls on every projectile. */
+export interface GravityBody {
+  id: number;
+  kind: GravityBodyKind;
+  x: number;
+  y: number;
+  /** Solid radius (black holes: event horizon). Projectiles touching it are absorbed. */
+  radius: number;
+  /** Gravitational parameter (px^3/s^2); see bodyAccel() in src/core/gravity.ts. */
+  mu: number;
+  /** Look variation (surface pattern, colours). */
+  seed: number;
+  /** Gas giants may have rings. */
+  ring: boolean;
+  /** Ring / accretion-disk tilt in radians. */
+  tilt: number;
 }
 
 export interface CrateState {
@@ -150,14 +210,13 @@ export interface GameState {
   /** Seconds spent in the current phase. */
   phaseTime: number;
   paused: boolean;
-  /** 1-based round number. */
+  /** Always 1 (a game is a single round). */
   round: number;
-  /** 1-based turn number within the round. */
+  /** 1-based turn number within the game. */
   turn: number;
   activePlayer: PlayerIndex;
-  wins: [number, number];
   biome: BiomeId;
-  /** Terrain seed for this round. */
+  /** Terrain seed for this game. */
   seed: number;
   /** Effective wind in [-MAX_WIND, MAX_WIND] (already biome-scaled); positive blows right. */
   wind: number;
@@ -168,9 +227,13 @@ export interface GameState {
   projectiles: ProjectileState[];
   hazards: HazardState[];
   crates: CrateState[];
-  /** Winner of the last finished round (null = draw / undecided). */
-  roundWinner: PlayerIndex | null;
-  /** Winner of the match once phase === 'matchOver'. */
+  /** Celestial bodies (Gravity Well mode); empty in classic games. Fixed for the whole game. */
+  bodies: GravityBody[];
+  /** This game's dealt weapons in the mode's display order (the whole arsenal when config.arsenal is 'all'). */
+  arsenal: WeaponId[];
+  /** Terrain layout of this classic game; null in Gravity Well (floating asteroids). */
+  layout: TerrainLayout | null;
+  /** Winner (higher score) once phase === 'matchOver'; null = draw or undecided. */
   matchWinner: PlayerIndex | null;
   /** True while a CPU player is choosing and animating its shot. */
   cpuThinking: boolean;

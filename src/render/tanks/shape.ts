@@ -2,7 +2,7 @@
  * Tank silhouette in hull space: origin at the ground contact point, x forward (facing right),
  * y down (so everything above the ground is negative). Shared by sprite baking and live drawing.
  */
-import { TURRET_PIVOT_HEIGHT } from '../../core/constants.ts';
+import { BASE_TURRET_PIVOT_HEIGHT } from '../../core/constants.ts';
 
 // --- Running gear ---------------------------------------------------------------------
 /** Tread loop: two half circles of radius TREAD_R centred at ±TREAD_CX, TREAD_CY. */
@@ -27,7 +27,8 @@ export const SKIRT_TOP = -13.6;
 export const SKIRT_BOTTOM = -9.2;
 
 // --- Turret -------------------------------------------------------------------------------
-export const PIVOT_Y = -TURRET_PIVOT_HEIGHT;
+/** Turret pivot in base (unscaled) hull units; the renderer draws under ctx.scale(TANK_SCALE). */
+export const PIVOT_Y = -BASE_TURRET_PIVOT_HEIGHT;
 export const DOME_BASE = -19.6;
 export const DOME_HALF_W = 13.2;
 export const DOME_TOP = -30.4;

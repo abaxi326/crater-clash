@@ -3,28 +3,33 @@
 //   ?scene=<name>   run one scene (see SCENES) · ?biome=<id> · ?quality=low|medium|high · ?rm=1 · ?stress=1
 //   window.__fx.seek(t) jumps the timeline (deterministic fixed-step replay) and freezes for screenshots.
 import { BIOMES, type BiomeId } from '../src/core/biomes.ts';
-import { WORLD_H, WORLD_W, MAX_HP, FUEL_PER_ROUND } from '../src/core/constants.ts';
+import { WORLD_H, WORLD_W, FUEL_PER_GAME } from '../src/core/constants.ts';
 import type { GameEvent } from '../src/core/events.ts';
 import { DEG, clamp } from '../src/core/math.ts';
 import type { Quality } from '../src/core/settings.ts';
 import { TEAMS } from '../src/core/teams.ts';
-import type { GameState, HazardKind, HazardState, TankState } from '../src/core/types.ts';
+import type { GameState, HazardKind, HazardState, TankState, TerrainLayout } from '../src/core/types.ts';
 import { startingAmmo, type WeaponId } from '../src/core/weapons.ts';
 import { muzzlePoint, tankCenter, turretPivot } from '../src/core/geometry.ts';
 import type { FxHooks, ViewInfo } from '../src/contracts.ts';
 import { generateTerrain } from '../src/sim/terrainGen.ts';
 import type { Terrain } from '../src/sim/terrain.ts';
 import { Fx } from '../src/render/fx.ts';
+import { TankRenderer } from '../src/render/tanks.ts';
 import { SCENES, type SceneApi } from './fx/scenes.ts';
+import { SCENES2, impactX } from './fx/scenes2.ts';
+
+Object.assign(SCENES, SCENES2);
 
 const params = new URLSearchParams(location.search);
 const biomeId = (params.get('biome') ?? 'verdant') as BiomeId;
 const quality = (params.get('quality') ?? 'high') as Quality;
 const reducedMotion = params.get('rm') === '1';
-const sceneName = params.get('scene') ?? 'all';
+let sceneName = params.get('scene') ?? 'all';
 const stress = params.get('stress') === '1';
 const seed = Number(params.get('seed') ?? 7);
 const zoomParam = Number(params.get('zoom') ?? 1);
+let zoomOverride = 0;
 let camX = Number(params.get('cx') ?? WORLD_W / 2), camY = Number(params.get('cy') ?? WORLD_H / 2);
 
 const canvas = document.getElementById('c') as HTMLCanvasElement;
@@ -61,7 +66,7 @@ let terrainImg = tctx.createImageData(WORLD_W, WORLD_H);
 function makeTank(index: 0 | 1, x: number): TankState {
   return {
     index, x, y: 0, vy: 0, airborne: false, fallStartY: 0, tilt: 0, angle: index === 0 ? 50 : 130, power: 60,
-    hp: MAX_HP, maxHp: MAX_HP, shield: 0, fuel: FUEL_PER_ROUND, alive: true, weapon: 'ember', ammo: startingAmmo(),
+    score: 0, damageTaken: 0, shield: 0, burn: 0, fuel: FUEL_PER_GAME, alive: true, weapon: 'ember', ammo: startingAmmo(),
     moveDir: 0, treadPhase: 0, recoil: 0, hitFlash: 0, stats: { shots: 0, hits: 0, damageDealt: 0 },
   };
 }
@@ -70,16 +75,16 @@ let state: GameState;
 let fx: Fx;
 
 function buildWorld(): void {
-  const gen = generateTerrain(BIOMES[biomeId], seed);
+  const gen = generateTerrain(BIOMES[biomeId], seed, (params.get('layout') ?? 'rolling') as TerrainLayout);
   terrain = gen.terrain;
   spawns = gen.spawns;
   terrain.markAllDirty();
   const t0 = makeTank(0, spawns[0]), t1 = makeTank(1, spawns[1]);
   state = {
-    config: { players: [{ name: 'A', kind: 'human', difficulty: 'normal' }, { name: 'B', kind: 'cpu', difficulty: 'normal' }], biome: biomeId, roundsToWin: 2, crates: true, seed, attract: false },
-    phase: 'flight', phaseTime: 0, paused: false, round: 1, turn: 1, activePlayer: 0, wins: [0, 0], biome: biomeId, seed,
+    config: { players: [{ name: 'A', kind: 'human', difficulty: 'normal' }, { name: 'B', kind: 'cpu', difficulty: 'normal' }], mode: 'classic', biome: biomeId, crates: true, seed, attract: false },
+    phase: 'flight', phaseTime: 0, paused: false, round: 1, turn: 1, activePlayer: 0, biome: biomeId, seed,
     wind: 4, gravity: 520 * BIOMES[biomeId].gravityScale, terrain, tanks: [t0, t1], projectiles: [], hazards: [], crates: [],
-    roundWinner: null, matchWinner: null, cpuThinking: false, nextId: 1,
+    bodies: [], matchWinner: null, cpuThinking: false, nextId: 1,
   };
   settleTanks(0);
   fx = new Fx(hooks);
@@ -219,39 +224,15 @@ resize();
 
 const view: ViewInfo = { left: 0, top: 0, right: WORLD_W, bottom: WORLD_H, scale: 1, cw: 0, ch: 0, dpr: 1, time: 0, dt: 0, quality, reducedMotion };
 
+const tankRenderer = new TankRenderer();
+
 function drawTank(t: TankState): void {
-  const team = TEAMS[t.index];
-  ctx.save();
-  ctx.translate(t.x, t.y);
-  ctx.rotate(t.tilt);
-  if (!t.alive) ctx.filter = 'none';
-  ctx.fillStyle = t.alive ? team.primary : '#2b2522';
-  ctx.strokeStyle = '#10131c';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.roundRect(-28, -18, 56, 14, 4);
-  ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#2a2f3a';
-  ctx.beginPath();
-  ctx.roundRect(-30, -7, 60, 9, 4);
-  ctx.fill();
-  if (t.alive) {
-    ctx.fillStyle = team.light;
-    ctx.beginPath();
-    ctx.ellipse(0, -19, 12, 9, 0, Math.PI, 0);
-    ctx.fill(); ctx.stroke();
-    ctx.restore();
-    const p = turretPivot(t), m = muzzlePoint(t);
-    ctx.strokeStyle = '#1a1e28';
-    ctx.lineWidth = 6;
-    ctx.lineCap = 'round';
-    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(m.x, m.y); ctx.stroke();
-  } else ctx.restore();
+  tankRenderer.draw(ctx, t, { team: TEAMS[t.index], active: false, aiming: false, time: view.time, dt: view.dt, biome: biomeId });
 }
 
 function render(): void {
   const cw = canvas.width, ch = canvas.height;
-  let scale = Math.min(cw / WORLD_W, ch / WORLD_H) * zoomParam;
+  let scale = Math.min(cw / WORLD_W, ch / WORLD_H) * (zoomOverride || zoomParam);
   let cx = camX, cy = camY;
   if (focusLeft > 0) {
     const f = Math.min(1, focusLeft / 0.4);
@@ -261,6 +242,7 @@ function render(): void {
   const sh = trauma * trauma * 26 * scale;
   const ox = cw / 2 - cx * scale + (Math.sin(realTime * 61) * sh), oy = ch / 2 - cy * scale + (Math.cos(realTime * 53) * sh);
   view.left = -ox / scale; view.top = -oy / scale; view.right = (cw - ox) / scale; view.bottom = (ch - oy) / scale;
+  view.dt = Math.min(0.1, Math.max(0, realTime - view.time));
   view.scale = scale; view.cw = cw; view.ch = ch; view.time = realTime;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   const pal = BIOMES[biomeId].palette;
@@ -343,6 +325,14 @@ loadScene();
 requestAnimationFrame(frame);
 
 (window as unknown as { __fx: unknown }).__fx = {
+  /** Switches scene (and optionally the camera: zoom, centre), then seek(t) as below. */
+  shot(scene: string, t: number, zoom?: number, x?: number, y?: number) {
+    sceneName = scene;
+    if (zoom) zoomOverride = zoom;
+    if (x !== undefined) camX = x;
+    if (y !== undefined) camY = y;
+    return (window as unknown as { __fx: { seek(t: number): unknown } }).__fx.seek(t);
+  },
   /** Replays the timeline from 0 to t with fixed steps, then freezes. */
   seek(t: number) {
     loadScene();
@@ -356,6 +346,14 @@ requestAnimationFrame(frame);
   stats: () => fx.debugStats(),
   perf: () => { const r = { updateMs: perf.update / Math.max(1, perf.frames), drawMs: perf.draw / Math.max(1, perf.frames), frames: perf.frames }; perf.update = perf.draw = perf.frames = 0; return r; },
   get fx() { return fx; },
+  get state() { return state; },
   scenes: () => Object.keys(SCENES),
+  /** Scene + time with the camera on the per-weapon impact point. */
+  impact(scene: string, t: number, zoom = 1.8) {
+    sceneName = scene;
+    loadScene();
+    const x = impactX(api);
+    return (window as unknown as { __fx: { shot(s: string, t: number, z: number, x: number, y: number): unknown } }).__fx.shot(scene, t, zoom, x, terrain.surfaceY(x, 0) - 110);
+  },
 };
 void DEG;

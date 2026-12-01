@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Terrain } from '../src/sim/terrain.ts';
 import { generateTerrain, makeDirtPainter } from '../src/sim/terrainGen.ts';
 import { BIOMES, BIOME_IDS } from '../src/core/biomes.ts';
-import { BEDROCK_ROWS, SOLID_ALPHA, WORLD_H, WORLD_W } from '../src/core/constants.ts';
+import { BEDROCK_ROWS, SOLID_ALPHA, TANK_HALF_WIDTH, WORLD_H, WORLD_W } from '../src/core/constants.ts';
 import { packRGBA } from '../src/core/color.ts';
 
 const SOLID = packRGBA(120, 90, 60);
@@ -140,8 +140,10 @@ test('generation is deterministic, bounded, with flat spawn pads for every biome
       assert.ok(s > WORLD_H * 0.2 && s < WORLD_H - BEDROCK_ROWS, `${id} surface at ${x} = ${s}`);
     }
     for (const sx of a.spawns) {
-      const l = a.terrain.surfaceY(sx - 20), r = a.terrain.surfaceY(sx + 20);
-      assert.ok(Math.abs(l - r) <= 2, `${id} spawn pad flat (${l} vs ${r})`);
+      // The pad must be flat under the whole (scaled) hull, not just near its centre.
+      const l = a.terrain.surfaceY(sx - TANK_HALF_WIDTH - 4), r = a.terrain.surfaceY(sx + TANK_HALF_WIDTH + 4);
+      const m = a.terrain.surfaceY(sx);
+      assert.ok(Math.abs(l - r) <= 2 && Math.abs(l - m) <= 2, `${id} spawn pad flat (${l} / ${m} / ${r})`);
     }
     assert.ok(a.spawns[0] < WORLD_W / 2 && a.spawns[1] > WORLD_W / 2);
     const c = generateTerrain(BIOMES[id], 999);
@@ -164,4 +166,103 @@ test('raiseMound piles a stable dome on the surface and keeps tank hulls clear',
   assert.equal(t.surfaceY(240), 200, 'outside the radius untouched');
   assert.equal(t.isSolid(150, 190), false, 'hull pocket stays clear');
   assert.equal(t.settling, false, 'mound rests on the ground, nothing collapses');
+});
+
+/** Translucent pixels with solid ground directly above and below: buried edges that render as seams. */
+function buriedEdges(t: Terrain): number {
+  let n = 0;
+  for (let x = 0; x < t.w; x++) {
+    for (let y = 1; y < t.h - 1; y++) {
+      const a = t.alphaAt(x, y);
+      if (a > 0 && a < 255 && t.isSolid(x, y - 1) && t.isSolid(x, y + 1)) n++;
+    }
+  }
+  return n;
+}
+
+/** Translucent pixels whose four neighbours are all solid. */
+function enclosedEdges(t: Terrain): number {
+  let n = 0;
+  for (let x = 1; x < t.w - 1; x++) {
+    for (let y = 1; y < t.h - 1; y++) {
+      const a = t.alphaAt(x, y);
+      if (a === 0 || a === 255) continue;
+      if (t.isSolid(x, y - 1) && t.isSolid(x, y + 1) && t.isSolid(x - 1, y) && t.isSolid(x + 1, y)) n++;
+    }
+  }
+  return n;
+}
+
+test('collapse fuses the anti-aliased crater edges it buries', () => {
+  // The crater spans every column, so all its edge pixels are top or bottom edges (none tangent).
+  const t = new Terrain(24, 220);
+  for (let x = 0; x < 24; x++) for (let y = 100; y < 220; y++) t.setPixel(x, y, SOLID);
+  t.carveCircle(12.3, 131.7, 17.4);
+  assert.equal(buriedEdges(t), 0, 'precondition: crater edges are exposed');
+  let partials = 0;
+  for (let i = 0; i < t.px.length; i++) { const a = t.px[i] >>> 24; if (a > 0 && a < 255) partials++; }
+  assert.ok(partials > 20, `crater has anti-aliased edges (${partials})`);
+  t.settleAll();
+  assert.ok(isCompacted(t));
+  assert.equal(buriedEdges(t), 0, 'no translucent seam left inside the settled ground');
+  assert.equal(t.colorAt(12, 150) & 0xffffff, SOLID & 0xffffff, 'fused pixels keep their colour');
+
+  // A crater under a ledge: its steep walls get buried from the side as well as from above.
+  const u = new Terrain(60, 220);
+  for (let x = 0; x < 60; x++) for (let y = 100; y < 220; y++) u.setPixel(x, y, SOLID);
+  u.carveCircle(30.3, 131.7, 17.4);
+  u.destabilize(0, 59);
+  u.settleAll();
+  assert.equal(enclosedEdges(u), 0, 'no translucent pixel enclosed by solid ground');
+
+  // A crater open to the sky with overhanging lips: the lips fall, the bowl stays anti-aliased.
+  const v = flat(200, 200, 120);
+  v.carveCircle(100.4, 142.3, 30);
+  v.settleAll();
+  let soft = 0;
+  for (let x = 75; x < 126; x++) { const a = v.alphaAt(x, v.surfaceY(x)); if (a < 255) soft++; }
+  assert.ok(soft > 25, `the exposed bowl keeps its anti-aliased edge (${soft} soft columns)`);
+});
+
+test('raiseMound fuses the old surface edge it covers, but not exposed edges', () => {
+  const t = flat(200, 200, 121);
+  for (let x = 0; x < 200; x++) t.setPixel(x, 120, (SOLID & 0xffffff) | (190 << 24));
+  t.raiseMound(100, 40, 30, () => SOLID);
+  assert.equal(t.alphaAt(100, 120), 255, 'buried surface edge is opaque');
+  assert.equal(buriedEdges(t), 0);
+  assert.equal(enclosedEdges(t), 0);
+  assert.equal(t.alphaAt(170, 120), 190, 'surface edge outside the mound keeps its anti-aliasing');
+});
+
+test('dirt painter uses the strata palette, banded, not the surface colour', () => {
+  for (const id of BIOME_IDS) {
+    const biome = BIOMES[id];
+    const gen = generateTerrain(biome, 5);
+    const paint = makeDirtPainter(biome, 5);
+    generateTerrain(BIOMES[BIOME_IDS[0] === id ? BIOME_IDS[1] : BIOME_IDS[0]], 6); // painter cache churn
+    assert.equal(paint(400, 300), makeDirtPainter(biome, 5)(400, 300), `${id} deterministic`);
+    // Compare a mound-sized patch above the surface with the strata just below the surface layer.
+    const stats = (get: (x: number, y: number) => number, x0: number, y0: (x: number) => number) => {
+      const sum = [0, 0, 0];
+      const lum: number[] = [];
+      for (let x = x0; x < x0 + 60; x++) {
+        for (let k = 0; k < 40; k++) {
+          const c = get(x, y0(x) + k);
+          const rgb = [c & 255, (c >>> 8) & 255, (c >>> 16) & 255];
+          for (let i = 0; i < 3; i++) sum[i] += rgb[i];
+          if (x === x0) lum.push(rgb[0] + rgb[1] + rgb[2]);
+        }
+      }
+      return { mean: sum.map((v) => v / 2400), lum };
+    };
+    const x0 = 900, depth = biome.terrain.surfaceDepth * 1.4 + 8;
+    const mound = stats(paint, x0, (x) => Math.floor(gen.surface[x]) - 45);
+    const ground = stats((x, y) => gen.terrain.colorAt(x, y), x0, (x) => Math.ceil(gen.surface[x] + depth));
+    for (let i = 0; i < 3; i++) {
+      const diff = Math.abs(mound.mean[i] - ground.mean[i]);
+      assert.ok(diff < 0.18 * ground.mean[i] + 8, `${id} channel ${i}: mound ${mound.mean[i].toFixed(0)} vs strata ${ground.mean[i].toFixed(0)}`);
+    }
+    const spread = Math.max(...mound.lum) - Math.min(...mound.lum);
+    assert.ok(spread > 12, `${id} mound shows strata bands (luminance spread ${spread})`);
+  }
 });

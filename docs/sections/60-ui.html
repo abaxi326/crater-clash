@@ -1,0 +1,825 @@
+<section id="ui" data-title="UI LLD">
+<h2 id="ui-lld">UI: low-level design (HUD, menus, input)</h2>
+
+<p>
+  The UI is plain TypeScript building DOM by hand (no framework), stacked over the battlefield canvas.
+  It follows the same rule as the renderer and audio: it reads <code>GameState</code>, reacts to <code>GameEvent</code>s and
+  changes the game only through <code>GameApi</code> commands (<code>adjustAngle</code>, <code>fire</code>, <code>selectWeapon</code>, ...) or
+  <code>UiActions</code> callbacks into the shell. Three contracts in <code>src/contracts.ts</code> define it: <code>HudApi</code>,
+  <code>MenusApi</code> and <code>InputApi</code> (plus <code>InputDeps</code> and <code>UiActions</code>).
+</p>
+
+<div class="kpis">
+  <div class="kpi"><b>3</b><span>DOM layers: <code>#stage</code>, <code>#hud</code>, <code>#overlay</code></span></div>
+  <div class="kpi"><b>8</b><span>HUD components incl. rotate hint</span></div>
+  <div class="kpi"><b>6</b><span>menu screens on a stack</span></div>
+  <div class="kpi"><b>0</b><span>layout reads per frame in the HUD</span></div>
+  <div class="kpi"><b>~4.7k</b><span>lines of UI TypeScript</span></div>
+  <div class="kpi"><b>~3.8k</b><span>lines of CSS (<code>base</code>, <code>hud</code>, <code>menus</code>)</span></div>
+</div>
+
+<h3 id="ui-modules">Module map</h3>
+
+<table class="data">
+  <thead><tr><th>Path</th><th>Exports</th><th>Role</th></tr></thead>
+  <tbody>
+    <tr><td><code>src/ui/hud.ts</code></td><td><code>Hud</code></td><td>Implements <code>HudApi</code>. Mounts <code>.cc-hud</code> in <code>#hud</code>, routes events to components, runs the per-frame diffed <code>update()</code>, FPS meter.</td></tr>
+    <tr><td><code>src/ui/hud/*.ts</code></td><td><code>PlayerCard</code>, <code>WindGauge</code>, <code>Dock</code>, <code>WeaponPicker</code>, <code>Banner</code>, <code>Toasts</code>, <code>RotateHint</code>; <code>dom.ts</code> helpers</td><td>One class per HUD widget. <code>dom.ts</code> holds <code>el</code>, <code>button</code>, <code>TextSlot</code>, <code>StyleSlot</code>, <code>ClassSlot</code>, <code>retrigger</code>, <code>f3</code> and <code>HoldRepeat</code>.</td></tr>
+    <tr><td><code>src/ui/menus.ts</code></td><td><code>Menus</code>, <code>setIconProvider</code></td><td>Implements <code>MenusApi</code>. Mounts <code>.mn-root</code> in <code>#overlay</code>, owns the screen stack, transitions and the keyboard focus model.</td></tr>
+    <tr><td><code>src/ui/menus/*.ts</code></td><td>One <code>Screen</code> per file, plus <code>dom.ts</code>, <code>confetti.ts</code>, <code>modeArt.ts</code>, <code>iconProvider.ts</code></td><td>Main, Setup, Pause, Settings, Help and MatchOver (results) screens.</td></tr>
+    <tr><td><code>src/ui/input.ts</code></td><td><code>Input</code></td><td>Implements <code>InputApi</code>. Keyboard on <code>window</code>; pointer, wheel and touch on <code>#stage</code>. Converts held keys to accelerating repeats in <code>update(dt)</code>.</td></tr>
+    <tr><td><code>src/ui/icons.ts</code></td><td><code>UI_ICONS</code>, <code>weaponIcon</code></td><td>Inline SVG icon strings shared by HUD and menus.</td></tr>
+    <tr><td><code>src/ui/base.css</code>, <code>hud.css</code>, <code>menus.css</code></td><td>&ndash;</td><td>Design tokens and fonts; HUD styles (<code>cc-</code> prefix); menu styles (<code>mn-</code> prefix).</td></tr>
+  </tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class HudApi {
+    &lt;&lt;interface&gt;&gt;
+    +mount(root)
+    +setVisible(visible)
+    +reset(state)
+    +update(state, game, dt)
+    +handleEvent(e, state)
+    +toggleWeaponPicker(open)
+    +isWeaponPickerOpen() boolean
+  }
+  class MenusApi {
+    &lt;&lt;interface&gt;&gt;
+    +mount(root)
+    +show(screen, state)
+    +current() MenuScreen
+    +back() boolean
+    +handleEvent(e, state)
+    +update(dt, state)
+  }
+  class InputApi {
+    &lt;&lt;interface&gt;&gt;
+    +attach(target)
+    +detach()
+    +update(dt)
+  }
+  class Screen {
+    &lt;&lt;interface&gt;&gt;
+    +id MenuScreen
+    +el HTMLElement
+    +enter(state)
+    +leave()
+    +update(dt, state)
+    +back() boolean
+    +initialFocus() HTMLElement
+  }
+  class Hud
+  class Menus {
+    -stack MenuScreen list
+    -screens Map
+    -lastFocus Map
+    -activate(next, dir)
+    -moveFocus(scr, dir)
+    -trapTab(e, scr)
+  }
+  class Input {
+    -keys Set
+    -angle Axis
+    -power Axis
+    -dragId number
+    -stepAxis(axis, dt, isAngle)
+    -nudge(isAngle, delta)
+    -aimAt(x, y)
+  }
+  class PlayerCard
+  class WindGauge
+  class Dock
+  class WeaponPicker
+  class Banner
+  class Toasts
+  class RotateHint
+  class HoldRepeat
+  class TextSlot
+  class StyleSlot
+  class ClassSlot
+  class MainScreen
+  class SetupScreen
+  class PauseScreen
+  class SettingsScreen
+  class HelpScreen
+  class MatchOverScreen
+  HudApi &lt;|.. Hud
+  MenusApi &lt;|.. Menus
+  InputApi &lt;|.. Input
+  Hud *-- "2" PlayerCard
+  Hud *-- WindGauge
+  Hud *-- Dock
+  Hud *-- WeaponPicker
+  Hud *-- Banner
+  Hud *-- Toasts
+  Hud *-- RotateHint
+  Dock *-- HoldRepeat
+  Dock ..&gt; StyleSlot
+  Dock ..&gt; TextSlot
+  PlayerCard ..&gt; ClassSlot
+  Menus *-- Screen
+  Screen &lt;|.. MainScreen
+  Screen &lt;|.. SetupScreen
+  Screen &lt;|.. PauseScreen
+  Screen &lt;|.. SettingsScreen
+  Screen &lt;|.. HelpScreen
+  Screen &lt;|.. MatchOverScreen
+</pre>
+<figcaption>UI class structure. Each top-level class implements a contract and is constructed once in <code>main.ts</code>: <code>new Hud(actions)</code>, <code>new Menus(actions)</code>, <code>new Input(deps)</code>. Widgets are plain classes composed by <code>Hud</code>. Screens share the small <code>Screen</code> interface from <code>menus/dom.ts</code> and talk to <code>Menus</code> through a <code>ScreenCtx</code> (<code>push</code>, <code>go</code>, <code>back</code>, <code>hideAll</code>, <code>sound</code>, <code>state</code>, <code>current</code>).</figcaption>
+</figure>
+
+<h3 id="ui-layering">DOM layering over the canvas</h3>
+
+<p><code>index.html</code> declares exactly three absolutely positioned siblings inside a fixed <code>#app</code>. The renderer puts <strong>one</strong> canvas into <code>#stage</code>: the WebGL2 post-FX canvas when post-processing is active, otherwise the Canvas2D scene canvas. <code>#hud</code> and <code>#overlay</code> are transparent DOM layers that pass clicks through by default (<code>pointer-events: none</code>). Interactive widgets opt back in with <code>pointer-events: auto</code>.</p>
+
+<figure>
+<svg viewBox="0 0 840 360" role="img" aria-labelledby="ui-layers-title" style="width:100%;max-width:840px">
+  <title id="ui-layers-title">Isometric stack of the three DOM layers over the canvas</title>
+  <defs>
+    <linearGradient id="uiL0" x1="0" x2="1"><stop offset="0" stop-color="#14527a"/><stop offset="1" stop-color="#8a2a14"/></linearGradient>
+  </defs>
+  <g font-family="var(--font-ui, sans-serif)" font-size="13" fill="currentColor">
+    <!-- stage -->
+    <polygon points="60,280 360,280 460,220 160,220" fill="url(#uiL0)" opacity="0.85" stroke="#b5ecff" stroke-width="1"/>
+    <text x="480" y="250" font-weight="700">#stage</text>
+    <text x="480" y="268" opacity="0.85">1 canvas: post-FX WebGL2 or scene 2D</text>
+    <text x="480" y="284" opacity="0.85">receives pointer, wheel, touch (Input)</text>
+    <!-- hud -->
+    <polygon points="60,200 360,200 460,140 160,140" fill="rgba(63,193,255,0.12)" stroke="#3fc1ff" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <polygon points="145,158 220,158 240,146 165,146" fill="#3fc1ff" opacity="0.75"/>
+    <polygon points="340,158 415,158 435,146 360,146" fill="#ff7448" opacity="0.75"/>
+    <polygon points="155,197 275,197 295,188 175,188" fill="#ffc457" opacity="0.75"/>
+    <text x="480" y="160" font-weight="700">#hud  &gt;  .cc-hud</text>
+    <text x="480" y="178" opacity="0.85">cards, wind, dock, picker, banners, toasts</text>
+    <text x="480" y="194" opacity="0.85">container: pointer-events none, widgets: auto</text>
+    <!-- overlay -->
+    <polygon points="60,120 360,120 460,60 160,60" fill="rgba(255,196,87,0.10)" stroke="#ffc457" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <text x="480" y="80" font-weight="700">#overlay  &gt;  .mn-root</text>
+    <text x="480" y="98" opacity="0.85">z-index var(--z-overlay) = 20, backdrop + screens</text>
+    <text x="480" y="114" opacity="0.85">.is-open when a screen is active</text>
+    <!-- arrows -->
+    <line x1="30" y1="40" x2="30" y2="300" stroke="currentColor" stroke-width="1.5" marker-end="url(#uiArrow)" opacity="0.6"/>
+    <defs><marker id="uiArrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+    <text x="8" y="330" opacity="0.8">pointer hit-test order: top layer first, falls through transparent areas</text>
+  </g>
+</svg>
+<figcaption>Layer stack, top to bottom. A pointer event is hit-tested on the topmost element with <code>pointer-events</code> enabled. Over empty HUD space it falls through to the canvas in <code>#stage</code>, where <code>Input</code> turns a drag into aiming. Over a dock button it is consumed by the button. When a menu is open, <code>isBlocked()</code> stops <code>Input</code> even when an event does reach the stage.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Layer</th><th>Mounted by</th><th>Root class</th><th>Pointer events</th><th>Stacking</th></tr></thead>
+  <tbody>
+    <tr><td><code>#stage</code></td><td><code>new Renderer(stageEl, time)</code></td><td><code>canvas</code> (one at a time)</td><td>Yes. <code>touch-action: none</code>; touch, gesture, double-click and context menu are prevented by <code>Input</code></td><td>DOM order (first)</td></tr>
+    <tr><td><code>#hud</code></td><td><code>hud.mount($('hud'))</code></td><td><code>.cc-hud</code> with <code>data-phase</code>, <code>is-visible</code>, <code>dock-on</code></td><td>None on the container; widgets opt in</td><td>DOM order; tokens <code>--z-hud: 10</code>, <code>--z-toast: 30</code></td></tr>
+    <tr><td><code>#overlay</code></td><td><code>menus.mount($('overlay'))</code></td><td><code>.mn-root</code> with <code>data-screen</code>, <code>data-dir</code>, <code>data-in-match</code></td><td>None until a screen is open</td><td><code>z-index: var(--z-overlay)</code> (20)</td></tr>
+  </tbody>
+</table>
+
+<div class="callout note">
+  <p><strong>HUD-aware camera.</strong> The renderer's <code>SafeArea</code> (<code>src/render/core/safeArea.ts</code>) measures how far <code>.cc-hud__top</code> reaches down and <code>.cc-dock</code> reaches up (or any element with <code>data-safe-area="top|bottom"</code>), and the camera keeps tanks out of those bands. It reads layout only on resize, never per frame.</p>
+</div>
+
+<h3 id="ui-hud-tree">HUD component tree</h3>
+
+<figure>
+<pre class="mermaid">
+mindmap
+  root((".cc-hud in #hud"))
+    top[".cc-hud__top"]
+      p0["PlayerCard 0 (Azure)"]
+        name and CPU badge
+        score count-up
+        plus N chips
+        shots-left pips
+        shield and fuel
+        crown and Leads by N
+      wg["WindGauge (centre)"]
+        Turn N of total
+        progress rail
+        wind pill levels 0 to 4
+        GRAVITY WELL badge
+      p1["PlayerCard 1 (Blaze)"]
+    corner[".cc-hud__corner"]
+      pause button
+      FPS readout
+    Toasts
+      three stacks
+      max 4 each
+    Banner
+      turn ribbon
+      game intro
+      final shot
+    Dock
+      weapon prev and next
+      angle dial
+      power slider
+      drive and fuel
+      FIRE
+      status pill
+    WeaponPicker
+      dialog
+      listbox grid
+      detail footer
+    RotateHint
+      portrait phones only
+</pre>
+<figcaption>The HUD tree as built by <code>Hud.mount()</code>. The wind gauge is inserted <em>between</em> the two cards with <code>insertBefore</code>, so DOM order (and therefore screen-reader and Tab order) reads left, centre, right.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Component</th><th>File</th><th>Driven by <code>update()</code> (per frame)</th><th>Driven by <code>handleEvent()</code></th><th>Key timings</th></tr></thead>
+  <tbody>
+    <tr><td><code>PlayerCard</code> &times;2</td><td><code>hud/playerCard.ts</code></td><td>Score count-up, fuel, shield, pips, <code>setLead()</code> crown</td><td><code>damage</code>: <code>hit()</code>, <code>scored()</code>; <code>turnStart</code>: <code>hurry()</code></td><td>Count-up 0.32 to 0.62 s; chips merge within 0.7 s and live 1.5 s</td></tr>
+    <tr><td><code>WindGauge</code></td><td><code>hud/wind.ts</code></td><td>Rolling wind value, turn progress</td><td><code>turnStart</code>: <code>changed(wind, previousWind)</code></td><td>Arrow speed <code>2.6 &minus; 2.15&middot;|w|/MAX_WIND</code> s</td></tr>
+    <tr><td><code>Dock</code></td><td><code>hud/dock.ts</code></td><td>Weapon, ammo, angle needle, power fill, knob, last-shot mark, fuel, lock state, team colours</td><td><code>weaponSelect</code>, <code>fire</code> (stores last power)</td><td><code>HoldRepeat</code>: 0.3 s delay, then 10 to 44 steps/s</td></tr>
+    <tr><td>Skill chip</td><td><code>hud/playerCard.ts</code>, <code>hud/skill.ts</code></td><td>Count-up of the shot's bonus, fade 3.6 s after the last event</td><td><code>fire</code> bumps the shot id; <code>skillShot</code>: <code>card.bonus(shotId, points, kinds)</code> on the scorer's card (one gold "+N BONUS" chip per shot listing the kinds)</td><td>Sheen and bump on every increase; static under reduced motion</td></tr>
+    <tr><td><code>WeaponPicker</code></td><td><code>hud/picker.ts</code></td><td><code>sync(tank)</code> while open; force-closes when <code>!game.canControl()</code>. Lists <code>arsenalFor(mode)</code> (rebuilt when the mode changes); in Gravity Well each card shows its gravity weight</td><td>Closed on <code>fire</code> and <code>matchOver</code></td><td>&ndash;</td></tr>
+    <tr><td><code>Banner</code></td><td><code>hud/overlays.ts</code></td><td>Timer countdown</td><td><code>roundStart</code> intro, <code>turnStart</code> ribbon or final banner, <code>lastShot</code> pill, cleared on <code>fire</code></td><td>Turn 1.35 s, intro 2.3 s, final 2.2 s</td></tr>
+    <tr><td><code>Toasts</code></td><td><code>hud/overlays.ts</code></td><td>Lifetimes</td><td><code>shieldUp</code>, <code>shieldBreak</code>, <code>crate</code>, <code>turnSkip</code>, <code>drive</code> (out of fuel)</td><td><code>TOAST_LIFE = 2.6</code> s, <code>MAX_TOASTS = 4</code> per stack</td></tr>
+    <tr><td>FPS</td><td><code>Hud.updateFps</code></td><td>Frames counted over a 0.5 s window</td><td>&ndash;</td><td><code>is-bad</code> under 50 fps</td></tr>
+    <tr><td><code>RotateHint</code></td><td><code>hud/rotateHint.ts</code></td><td>Portrait-phone check</td><td>&ndash;</td><td>Once per session; pauses only a game it paused itself</td></tr>
+  </tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  EV["hud.handleEvent(e, state)"] --&gt; SW{"e.type"}
+  SW -- roundStart --&gt; B1["Banner.showIntro&lt;br/&gt;biome name, Gravity Well subtitle"]
+  SW -- turnStart --&gt; B2["Banner.showTurn or showFinal&lt;br/&gt;skipped in attract"]
+  SW -- turnStart --&gt; W1["WindGauge.changed"]
+  SW -- turnStart --&gt; C0["cards hurry()"]
+  SW -- lastShot --&gt; B3["Banner.showFinalPill"]
+  SW -- fire --&gt; D1["Dock.onFire, close picker,&lt;br/&gt;Banner.clearTurn"]
+  SW -- damage --&gt; C1["card.hit(), scorer card.scored()"]
+  SW -- skillShot --&gt; C2["scorer card.bonus(shotId, points, kinds)"]
+  SW -- "shieldUp, shieldBreak, crate, turnSkip, drive" --&gt; T1["Toasts.show"]
+  SW -- weaponSelect --&gt; D2["Dock.onWeaponSelect"]
+  SW -- matchOver --&gt; X["close picker, Banner.clear"]
+</pre>
+<figcaption>Event routing inside the HUD. Events trigger one-off animations such as banners, toasts, hit shakes and score pops. Continuous values (angle, power, fuel, the displayed score) are pulled from <code>GameState</code> in <code>update()</code>, never pushed by events. Attract-mode games suppress banners and toasts.</figcaption>
+</figure>
+
+<h3 id="ui-diff-update">Diff-based update strategy</h3>
+
+<p>
+  <code>hud.update(state, game, dt)</code> runs every frame (from <code>main.ts</code> <code>tick()</code>, with <code>worldDt</code>, which is
+  0 while paused). The <code>HudApi</code> contract's own doc comment sets the rule: <em>"Diff against previous values; avoid layout thrash."</em>
+  The HUD implements that rule with three tiny cache classes in <code>hud/dom.ts</code>.
+</p>
+
+<pre><code class="language-ts">/** Caches the last written value per element/property so per-frame updates only touch the DOM on change. */
+export class TextSlot {
+  private last = '\u0000';
+  readonly node: HTMLElement;
+  constructor(node: HTMLElement) { this.node = node; }
+  set(v: string): void {
+    if (v === this.last) return;   // the common case: no DOM access at all
+    this.last = v;
+    this.node.textContent = v;
+  }
+}
+// StyleSlot: same idea for node.style.setProperty(prop, v)
+// ClassSlot: same idea for node.classList.toggle(cls, on)
+/** 3-decimal string for CSS numbers so tiny float noise does not cause DOM writes. */
+export const f3 = (v: number): string =&gt; (Math.round(v * 1000) / 1000).toString();</code></pre>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant L as main.ts tick()
+  participant H as Hud
+  participant D as Dock
+  participant S as StyleSlot needle
+  participant T as TextSlot angle
+  participant DOM as DOM
+  L-&gt;&gt;H: update(state, game, worldDt)
+  H-&gt;&gt;H: updateFps(dt), return if not visible
+  H-&gt;&gt;D: update(state, game, dt)
+  D-&gt;&gt;T: set(angle.toFixed(1) + deg)
+  alt text unchanged
+    T--&gt;&gt;D: return, no DOM access
+  else changed
+    T-&gt;&gt;DOM: textContent = value
+  end
+  D-&gt;&gt;S: set(rotate(f3(-angle)) deg)
+  alt same 3-decimal string
+    S--&gt;&gt;D: return
+  else changed
+    S-&gt;&gt;DOM: style.setProperty(transform, value)
+  end
+  Note over D,DOM: power fill, knob and fuel use scaleX and translateX transforms, compositor only
+  D-&gt;&gt;D: aria-valuenow written only when the rounded power changes
+  H-&gt;&gt;H: dataset.phase written only when state.phase changes
+</pre>
+<figcaption>A typical frame. While the player is not touching anything every slot returns early, and the HUD costs a handful of string comparisons. When the angle changes, exactly two writes happen: one text node and one <code>transform</code>.</figcaption>
+</figure>
+
+<div class="cards">
+  <div class="card"><h4 id="ui-rule-transform">Write transforms</h4><p>Per-frame visual writes are almost all <code>transform</code> (<code>scaleX</code>, <code>translateX</code>, <code>rotate</code>), so the browser re-composites without recalculating layout.</p></div>
+  <div class="card"><h4 id="ui-rule-noread">Never read layout per frame</h4><p>No <code>getBoundingClientRect</code> or <code>offsetWidth</code> in <code>update()</code>. The only reads are event-driven: <code>retrigger()</code> flushes one element's style to restart a CSS animation, and the picker reads its grid's column count only when an arrow key is pressed.</p></div>
+  <div class="card"><h4 id="ui-rule-f3">Quantize numbers</h4><p><code>f3()</code> rounds CSS numbers to 3 decimals, so float noise (45.00000001 vs 45) never produces a write.</p></div>
+  <div class="card"><h4 id="ui-rule-team">Change-gated rebinds</h4><p>The dock rebinds <code>--tc</code>, <code>--tc-light</code> and <code>--tc-dark</code> only when <code>activePlayer</code> changes, and rebuilds the weapon icon only when <code>tank.weapon</code> changes.</p></div>
+</div>
+
+<h4 id="ui-hold-repeat">Hold-to-repeat buttons</h4>
+
+<p><code>HoldRepeat</code> wraps the dock's angle and power &plusmn; buttons. <code>pointerdown</code> steps once and captures the pointer. <code>Dock.update(dt)</code> then advances it, so repeat speed does not depend on frame rate. Keyboard activation (a <code>click</code> with <code>detail === 0</code>) does exactly one step.</p>
+<div class="formula">held &lt; 0.3 s: no repeat &nbsp;|&nbsp; ramp = min(1, (held &minus; 0.3) / 1.3) &nbsp;|&nbsp; rate = 10 + 34&middot;ramp<sup>2</sup> steps/s (10 to 44)</div>
+
+<h3 id="ui-menus">Menus: screen stack and state machine</h3>
+
+<p>
+  <code>Menus</code> keeps a <strong>stack</strong> of <code>MenuScreen</code> ids (<code>'none' | 'main' | 'setup' | 'pause' | 'settings' | 'help' | 'matchOver'</code>).
+  The top of the stack is <code>current()</code>; an empty stack is <code>'none'</code>. All six screens are built once in
+  <code>mount()</code> and hidden; <code>activate()</code> swaps which one is visible and animates the change.
+</p>
+
+<table class="data">
+  <thead><tr><th>Operation</th><th>Stack effect</th><th>Transition <code>data-dir</code></th><th>Used for</th></tr></thead>
+  <tbody>
+    <tr><td><code>show(s, state?)</code> / <code>ctx.go(s)</code></td><td>Replace: <code>[s]</code>, or <code>[]</code> for <code>'none'</code></td><td><code>replace</code></td><td>Shell transitions (main, pause, results) and Main to Setup</td></tr>
+    <tr><td><code>ctx.push(s)</code></td><td>Push <code>s</code> (no-op if already on top)</td><td><code>forward</code></td><td>Settings and Help, from Main or Pause</td></tr>
+    <tr><td><code>back()</code></td><td>1. the screen's own <code>back()</code>; 2. pop if depth &gt; 1; 3. setup, settings or help at depth 1 go to <code>pause</code> (in a real match) or <code>main</code></td><td><code>back</code></td><td>Esc, header back buttons, P on the pause screen</td></tr>
+    <tr><td><code>ctx.hideAll()</code></td><td><code>[]</code></td><td><code>replace</code></td><td>Resume, Start Battle, Rematch</td></tr>
+  </tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Main : boot, startAttract() then show(main)
+  [*] --&gt; None : boot with ?play=cpu or duel
+  Main --&gt; Setup : Play vs CPU, Local Duel, Gravity Well banner (go)
+  Main --&gt; Settings : push
+  Main --&gt; Help : push
+  Setup --&gt; Main : back
+  Setup --&gt; None : Start Battle, actions.startMatch() then hideAll
+  None --&gt; Pause : Esc, P, pause button or hidden tab, via shell pause()
+  Pause --&gt; None : Resume or Esc, actions.resume()
+  Pause --&gt; Settings : push
+  Pause --&gt; Help : push
+  Settings --&gt; Pause : back (stack pop or in-match fallback)
+  Help --&gt; Pause : back
+  Settings --&gt; Main : back (outside a match)
+  Help --&gt; Main : back
+  Pause --&gt; Main : Quit then confirm, quitToMenu()
+  None --&gt; MatchOver : matchOver, after a 1.4 s real-time beat
+  MatchOver --&gt; None : Rematch
+  MatchOver --&gt; Main : Main Menu
+  MatchOver --&gt; MatchOver : Esc is swallowed
+</pre>
+<figcaption>The menu state machine. <code>None</code> means no screen: the player is in a match, or the attract demo runs with menus hidden (<code>?play=attract</code>). Settings and Help are <em>pushed</em>, so <code>back()</code> returns to whichever screen opened them. The results screen deliberately has no Esc exit: its <code>back()</code> returns <code>true</code> without doing anything.</figcaption>
+</figure>
+
+<pre><code class="language-ts">// src/ui/menus/dom.ts
+export interface Screen {
+  readonly id: MenuScreen;
+  readonly el: HTMLElement;
+  enter(state: GameState | null): void;        // refresh content right before animating in
+  leave?(): void;
+  update?(dt: number, state: GameState | null): void;
+  back?(): boolean;                             // screen-local Esc (close a confirm, a tab...)
+  initialFocus(): HTMLElement | null;
+}</code></pre>
+
+<table class="data">
+  <thead><tr><th>Screen</th><th>File</th><th>Highlights</th></tr></thead>
+  <tbody>
+    <tr><td>Main</td><td><code>mainScreen.ts</code></td><td>Wordmark over the live attract battle; Play vs CPU, Local Duel, the Gravity Well banner (art from <code>modeArt.ts</code>), How to Play, Settings</td></tr>
+    <tr><td>Setup</td><td><code>setupScreen.ts</code></td><td>Mode tiles remembered in <code>sessionStorage</code>; names (max 16 chars); difficulty; battlefield grid with thumbnails from <code>actions.thumbnail(id, w, h)</code> and a CSS gradient fallback; "Surprise Me"; crates toggle (disabled in Gravity Well: "No supply drops in deep space", and <code>launch()</code> sends <code>crates: false</code>); Gravity Well primer (interspace, everything pulls, skill shots); Start Battle builds a <code>MatchConfig</code></td></tr>
+    <tr><td>Pause</td><td><code>pauseScreen.ts</code></td><td>Resume, Settings, How to Play, Quit with an inline <code>alertdialog</code> confirm; <code>back()</code> cancels the confirm first, then resumes</td></tr>
+    <tr><td>Settings</td><td><code>settingsScreen.ts</code></td><td>Every control calls <code>actions.applySettings({ ...getSettings(), ...patch })</code> live</td></tr>
+    <tr><td>Help</td><td><code>helpScreen.ts</code>, <code>spaceArt.ts</code></td><td>Tabs Basics, Gravity Well, Arsenal; controls table. The Gravity Well tab has illustrated tips (interspace, flow lines, gravity weights, the Comet, trust the first bend, black holes), a weights table and a Skill shots section; the Arsenal marks the Comet "Gravity Well only" and Faultline "Classic only"</td></tr>
+    <tr><td>MatchOver</td><td><code>resultScreens.ts</code></td><td>Tone, count-up scores, tug-of-war bar, stats from <code>ShotTracker</code> (fed by <code>menus.handleEvent</code>), a gold "Skill bonus +N" cell and "Best trick shot" line (from <code>stats.skillPoints</code> / <code>bestShot</code>, falling back to tracked <code>skillShot</code> events), confetti or ash, Rematch and Main Menu</td></tr>
+  </tbody>
+</table>
+
+<h4 id="ui-transitions">Transitions</h4>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant C as caller (show, push, back)
+  participant M as Menus.activate(next, dir)
+  participant P as previous screen
+  participant N as next screen
+  C-&gt;&gt;M: activate(next, dir)
+  M-&gt;&gt;M: layer data-screen, data-dir, is-open, data-in-match
+  M-&gt;&gt;P: remember focused element in lastFocus
+  M-&gt;&gt;P: leave(), remove is-in, add is-out, aria-hidden true
+  M-&gt;&gt;M: setTimeout EXIT_MS 280, then hidden = true
+  M-&gt;&gt;N: cancel any pending exit timer
+  M-&gt;&gt;N: enter(lastState), hidden = false
+  M-&gt;&gt;N: force reflow, add is-in (staggered .st children use --i)
+  M-&gt;&gt;N: next frame: focus remembered element (on back) or initialFocus()
+</pre>
+<figcaption>Screen swap. Exit and entrance animations overlap; the old screen is hidden only after <code>EXIT_MS = 280</code> ms, which matches the CSS exit animation. <code>stagger()</code> gives each <code>.st</code> element a <code>--i</code> index for cascading entrances. <code>data-in-match</code> lets Settings and Help opened from Pause keep the pause blur.</figcaption>
+</figure>
+
+<h4 id="ui-focus">Keyboard focus model</h4>
+
+<p><code>Menus</code> listens for <code>keydown</code> on <code>window</code> in the <strong>capture</strong> phase, so it sees keys before the HUD and before <code>Input</code> (bubble phase). It acts only while a screen is open.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  K["keydown (window, capture)"] --&gt; O{"a screen is open?"}
+  O -- no --&gt; PASS["pass through to HUD and Input"]
+  O -- yes --&gt; ESC{"Escape?"}
+  ESC -- yes --&gt; TY{"typing in a text input?"}
+  TY -- yes --&gt; BL["blur the input"]
+  TY -- no --&gt; BK["back(), record keyBackAt&lt;br/&gt;stopPropagation"]
+  ESC -- no --&gt; PK{"P on the pause screen?"}
+  PK -- yes --&gt; BK2["back() resumes"]
+  PK -- no --&gt; TAB{"Tab?"}
+  TAB -- yes --&gt; TR["trapTab: wrap first and last focusable"]
+  TAB -- no --&gt; AR{"arrow key?"}
+  AR -- no --&gt; NATIVE["native handling"]
+  AR -- yes --&gt; RG{"left or right on a range or text input?"}
+  RG -- yes --&gt; NATIVE
+  RG -- no --&gt; MF["moveFocus: spatial navigation"]
+</pre>
+<figcaption>Menu key handling. The <code>keyBackAt</code> timestamp makes a second <code>back()</code> for the same Esc (forwarded by the shell within 120 ms) a no-op. Focusables are <code>button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])</code>, filtered to visible elements and to the active confirm state.</figcaption>
+</figure>
+
+<div class="formula">
+  moveFocus score = max(0, primary gap) + 2.2 &times; cross offset &nbsp;&nbsp; (candidates must lie beyond the current centre and must not share its row or column by more than half)
+</div>
+
+<div class="callout tip">
+  <p><strong>Focus memory.</strong> When a screen leaves, the element that had focus is stored in <code>lastFocus</code>. Going <em>back</em> restores it if it is still connected and visible; otherwise <code>initialFocus()</code> is used. Programmatic focus uses <code>preventScroll</code>, while keyboard focus inside <code>.mn-scroll</code> calls <code>scrollIntoView</code> so controls never hide under the sticky setup footer.</p>
+</div>
+
+<h3 id="ui-input">Input pipeline</h3>
+
+<p>
+  <code>Input</code> owns battlefield control. <code>attach(stageEl)</code> listens for keys on <code>window</code> (bubble phase, plus <code>blur</code> and
+  <code>visibilitychange</code> to release held keys) and for pointer, wheel and touch on <code>#stage</code>. It never touches the
+  DOM UI. It only sees the world through <code>InputDeps</code>, which <code>main.ts</code> provides.
+</p>
+
+<pre><code class="language-ts">// src/contracts.ts
+export interface InputDeps {
+  game: GameApi;
+  screenToWorld(clientX: number, clientY: number): Vec2;
+  onPause(): void;          // Esc / P
+  onToggleWeapons(): void;  // Tab / W
+  uiSound(sound: UiSound): void;
+  isBlocked(): boolean;     // true while a menu covers the game
+}
+// src/main.ts
+isBlocked: () =&gt; mode !== 'match' || menus.current() !== 'none' || game.state.paused,
+onPause: () =&gt; { if (hud.isWeaponPickerOpen()) hud.toggleWeaponPicker(false);
+                 else if (menus.current() !== 'none') menus.back();
+                 else pause(); },</code></pre>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph DEV["Devices"]
+    direction TB
+    KB["Keyboard"]
+    PT["Mouse / pen pointer"]
+    WH["Wheel / trackpad"]
+    TC["Touch"]
+  end
+  subgraph ORDER["Key dispatch order"]
+    direction TB
+    MC["Menus onKey&lt;br/&gt;window capture"] --&gt; PK["WeaponPicker onKey&lt;br/&gt;stops propagation"] --&gt; IK["Input onKeyDown&lt;br/&gt;window bubble"]
+  end
+  KB --&gt; MC
+  PT --&gt; HIT{"hit-test"}
+  TC --&gt; HIT
+  HIT -- "HUD widget" --&gt; BTN["button handlers&lt;br/&gt;HoldRepeat, power slider"]
+  HIT -- "empty space" --&gt; STG["#stage pointer listeners"]
+  WH --&gt; STG
+  IK --&gt; GATE
+  STG --&gt; GATE{"isBlocked() or&lt;br/&gt;!canControl()?"}
+  GATE -- yes --&gt; IGN["ignored&lt;br/&gt;Esc still reaches onPause"]
+  GATE -- no --&gt; CMD
+  BTN --&gt; CMD
+  subgraph CMD["GameApi commands"]
+    direction TB
+    C1["adjustAngle / setAngle"]
+    C2["adjustPower / setPower"]
+    C3["setMove(-1, 0, 1)"]
+    C4["cycleWeapon / selectWeapon"]
+    C5["fire()"]
+  end
+</pre>
+<figcaption>From device to command. Keys pass three listeners in a fixed order: a menu or the open picker that consumes a key calls <code>stopPropagation</code>/<code>preventDefault</code>, and <code>Input</code> returns early on <code>e.defaultPrevented</code>. Pointer events reach <code>Input</code> only when they fall through the HUD. Every path ends in the same gate, so HUD buttons and keys cannot drift apart in what they allow.</figcaption>
+</figure>
+
+<h4 id="ui-blocking">Blocking rules</h4>
+
+<table class="data">
+  <thead><tr><th>Rule</th><th>Where</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>isBlocked()</code></td><td><code>main.ts</code></td><td>No game input outside <code>mode === 'match'</code>, while any menu is open, or while paused</td></tr>
+    <tr><td><code>game.canControl()</code></td><td><code>GameApi</code></td><td><code>phase === 'aiming' &amp;&amp; !paused &amp;&amp; !isCpu(activePlayer)</code>. Checked before every command; the dock disables itself too</td></tr>
+    <tr><td>Text targets and modifiers</td><td><code>onKeyDown</code></td><td>Ignored in <code>INPUT</code>, <code>TEXTAREA</code>, <code>SELECT</code> and contentEditable, and when Ctrl, Meta or Alt is held</td></tr>
+    <tr><td>Focused button</td><td><code>onKeyDown</code></td><td>Space and Enter activate a focused <code>button</code>, <code>[role=button]</code> or <code>[role=option]</code> instead of firing</td></tr>
+    <tr><td>Tab</td><td><code>onKeyDown</code></td><td>Toggles the picker only while nothing is focused; with Shift or a focused control, Tab moves focus normally</td></tr>
+    <tr><td>Key repeat</td><td><code>onKeyDown</code></td><td><code>e.repeat</code> is ignored; <code>update(dt)</code> produces its own frame-rate-independent repeats</td></tr>
+    <tr><td>Release on loss</td><td><code>releaseAll</code></td><td>On <code>blur</code> and <code>visibilitychange</code>, held keys, fine mode and any drag are cleared</td></tr>
+    <tr><td>Control lost mid-drive</td><td><code>update()</code></td><td>Sends <code>setMove(0)</code> once and forgets the drive intent so it is re-sent later</td></tr>
+  </tbody>
+</table>
+
+<h4 id="ui-bindings">Bindings</h4>
+
+<table class="data">
+  <thead><tr><th>Input</th><th>Action</th><th>Detail (<code>src/ui/input.ts</code>)</th></tr></thead>
+  <tbody>
+    <tr><td><kbd>&larr;</kbd> / <kbd>&rarr;</kbd></td><td>Angle</td><td>&larr; swings the barrel left (angle grows toward 180). One step on press, repeats after <code>REPEAT_DELAY</code> 0.24 s, rate ramps 9 to 46 steps/s over <code>RAMP_TIME</code> 1.4 s</td></tr>
+    <tr><td><kbd>Shift</kbd> + arrows</td><td>Fine adjust</td><td>0.1 per step, rate 7 to 22 steps/s</td></tr>
+    <tr><td><kbd>&uarr;</kbd> / <kbd>&darr;</kbd></td><td>Power</td><td>Same repeat model as angle; if both keys are held, the last pressed wins</td></tr>
+    <tr><td><kbd>A</kbd> / <kbd>D</kbd></td><td>Drive</td><td>Continuous <code>setMove(&minus;1 | 1)</code> while held (uses fuel); last pressed wins</td></tr>
+    <tr><td><kbd>Q</kbd> / <kbd>E</kbd></td><td>Previous / next weapon</td><td><code>cycleWeapon(&minus;1 | 1)</code> plus the <code>select</code> sound</td></tr>
+    <tr><td><kbd>Tab</kbd> / <kbd>W</kbd></td><td>Weapon picker</td><td><code>onToggleWeapons()</code>; inside the picker, Esc, Tab or W close it, arrows, Home and End move through the grid, Enter or Space picks</td></tr>
+    <tr><td><kbd>Space</kbd> / <kbd>Enter</kbd> / <kbd>NumpadEnter</kbd></td><td>Fire</td><td>Stops driving first; plays <code>error</code> if <code>fire()</code> returns false</td></tr>
+    <tr><td><kbd>Esc</kbd> / <kbd>P</kbd></td><td>Pause, back, close picker</td><td>Esc always reaches <code>onPause</code>; P is ignored in text fields or while blocked</td></tr>
+    <tr><td>Primary-button drag on the stage</td><td>Aim</td><td>Direction from <code>turretPivot(tank)</code> sets the angle, distance sets power (<code>DRAG_FULL_POWER</code> = 420 world units). 10-unit deadzone for the angle; below the pivot the angle pins to 0 or 180. <strong>Release never fires.</strong></td></tr>
+    <tr><td>Wheel</td><td>Cycle weapons</td><td>One weapon per notch, debounced to 140 ms (<code>WHEEL_CYCLE_INTERVAL</code>)</td></tr>
+    <tr><td><kbd>Shift</kbd> + wheel</td><td>Power</td><td><code>WHEEL_POWER_STEP</code> = 2 per ~100 px notch; uses the dominant axis because Shift+wheel arrives as horizontal scroll; clamped to &plusmn;10</td></tr>
+    <tr><td>Touch</td><td>Aim, HUD buttons</td><td>The same drag; scroll, pinch, double-tap zoom and the context menu are prevented on the stage</td></tr>
+  </tbody>
+</table>
+
+<div class="callout warn">
+  <p><strong>Source of truth.</strong> <code>ARCHITECTURE.md</code> &sect;11.3 describes the wheel the other way round ("wheel = power, Shift + wheel = cycle"). The code is authoritative: <code>Input.onWheel</code> cycles weapons on a plain wheel and nudges power with Shift held, which matches the controls line in <code>DESIGN.md</code> ("Q/E or mouse wheel cycle weapon").</p>
+</div>
+
+<div class="formula">
+  ramp = clamp((held &minus; 0.24) / 1.4, 0, 1) &nbsp;&nbsp; rate = r<sub>0</sub> + (r<sub>1</sub> &minus; r<sub>0</sub>)&middot;ramp<sup>2</sup> &nbsp;&nbsp; acc += rate&middot;dt, &nbsp; steps = floor(acc)<br/>
+  drag: angle = atan2(p<sub>y</sub> &minus; w<sub>y</sub>, w<sub>x</sub> &minus; p<sub>x</sub>) in degrees (0.1&deg; resolution), &nbsp; power = clamp(100&middot;d / 420, 0, 100)
+</div>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as Player
+  participant I as Input
+  participant G as GameApi
+  participant A as AudioEngine
+  U-&gt;&gt;I: keydown ArrowLeft
+  I-&gt;&gt;I: keys.add(angle-l), refreshAxes()
+  I-&gt;&gt;I: pressStep: held = 1e-6
+  I-&gt;&gt;G: adjustAngle(+1)
+  I-&gt;&gt;A: uiSound(tick) if the angle changed (65 ms cooldown)
+  loop every frame while held
+    I-&gt;&gt;I: update(dt) calls stepAxis(angle, dt)
+    alt held &gt; 0.24 s
+      I-&gt;&gt;G: adjustAngle(steps)
+    end
+  end
+  U-&gt;&gt;I: keyup ArrowLeft
+  I-&gt;&gt;I: keys.delete, refreshAxes(), dir = 0
+</pre>
+<figcaption>Keys are tracked as <em>held state</em> and turned into commands in <code>update(dt)</code>, which <code>main.ts</code> calls first in every tick using real time. A quick tap is never lost between frames because the press itself steps once immediately.</figcaption>
+</figure>
+
+<h3 id="ui-styling">Styling system</h3>
+
+<p><code>src/ui/base.css</code> (imported by <code>hud.ts</code>) defines every shared design token on <code>:root</code>, loads the two variable fonts from <code>/fonts</code> with <code>@font-face</code> (<code>font-display: swap</code>), and sets base rules: <code>:focus-visible</code> outline in <code>--accent</code>, the <code>.glass</code> surface and <code>.tabular</code> numerals. The HUD uses the <code>cc-</code> prefix, menus use <code>mn-</code>, and both use BEM-style <code>block__element</code> names with <code>is-*</code> state classes.</p>
+
+<h4 id="ui-tokens">Design tokens</h4>
+
+<table class="data">
+  <thead><tr><th>Swatch</th><th>Token</th><th>Value</th><th>Purpose</th></tr></thead>
+  <tbody>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:rgba(11,15,27,0.58)"></span></td><td><code>--glass</code></td><td><code>rgba(11, 15, 27, 0.58)</code></td><td>Default dark glass panel</td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:rgba(8,11,21,0.84)"></span></td><td><code>--glass-strong</code></td><td><code>rgba(8, 11, 21, 0.84)</code></td><td>Dense panels, hover state of the pause button</td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:rgba(255,255,255,0.07)"></span></td><td><code>--glass-light</code> / <code>--glass-hover</code></td><td><code>rgba(255,255,255, 0.07 / 0.12)</code></td><td>Raised and hovered sub-surfaces</td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:2px solid rgba(255,255,255,0.22);background:transparent"></span></td><td><code>--stroke</code> / <code>--stroke-strong</code></td><td><code>rgba(255,255,255, 0.1 / 0.22)</code></td><td>Hairline borders; <code>--blur: 16px</code> for <code>backdrop-filter</code></td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:#f3f6fc"></span></td><td><code>--text</code></td><td><code>#f3f6fc</code></td><td>Primary text; <code>--text-dim</code> (68%) and <code>--text-faint</code> (40%) are tinted alphas</td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:#ffc457"></span></td><td><code>--accent</code></td><td><code>#ffc457</code></td><td>Gold: focus ring, FIRE, final shot, crown</td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:#ff8a3d"></span></td><td><code>--accent-2</code></td><td><code>#ff8a3d</code></td><td>Secondary warm accent; <code>--accent-glow</code> is gold at 45%</td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:#ff4d5e"></span></td><td><code>--danger</code></td><td><code>#ff4d5e</code></td><td>Errors, low fuel, bad toasts</td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:#5dff9b"></span></td><td><code>--heal</code></td><td><code>#5dff9b</code></td><td>Good toasts, bonuses</td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:#6ee7ff"></span></td><td><code>--shield</code></td><td><code>#6ee7ff</code></td><td>Shield bars and toasts</td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:#3fc1ff"></span></td><td><code>--c-p0</code></td><td><code>#3fc1ff</code></td><td>Player 1, Azure. Variants: <span style="color:#b5ecff">-light <code>#b5ecff</code></span>, <span style="color:#3fc1ff">-dark <code>#14527a</code></span>, <span style="color:#59d5ff">-glow <code>#59d5ff</code></span></td></tr>
+    <tr><td><span style="display:inline-block;width:1.4em;height:1.4em;border-radius:5px;vertical-align:middle;border:1px solid rgba(255,255,255,.3);background:#ff7448"></span></td><td><code>--c-p1</code></td><td><code>#ff7448</code></td><td>Player 2, Blaze. Variants: <span style="color:#ffc6a8">-light <code>#ffc6a8</code></span>, <span style="color:#ff7448">-dark <code>#8a2a14</code></span>, <span style="color:#ff8f5e">-glow <code>#ff8f5e</code></span></td></tr>
+  </tbody>
+</table>
+
+<div class="callout note">
+  <p><strong>Team colours are bound locally.</strong> The <code>--c-p*</code> values mirror <code>src/core/teams.ts</code>. Components never hard-code a team; they read <code>--tc</code>, <code>--tc-light</code> and <code>--tc-dark</code>, which a container binds to <code>var(--c-p0...)</code> or <code>var(--c-p1...)</code>. The dock rebinds them whenever the active player changes, which re-themes the whole dock with three style writes.</p>
+</div>
+
+<table class="data">
+  <thead><tr><th>Group</th><th>Tokens</th></tr></thead>
+  <tbody>
+    <tr><td>Typography</td><td><code>--font-display</code>: Outfit (then Segoe UI Variable Display, system-ui); <code>--font-ui</code>: DM Sans (then Segoe UI Variable Text, system-ui). Both are preloaded in <code>index.html</code>.</td></tr>
+    <tr><td>Radii</td><td><code>--r-s</code> 0.5rem, <code>--r-m</code> 0.875rem, <code>--r-l</code> 1.375rem, <code>--r-pill</code> 999px</td></tr>
+    <tr><td>Shadows</td><td><code>--shadow</code>, <code>--shadow-lift</code> (drop shadow plus a 1 px inner top highlight)</td></tr>
+    <tr><td>Easing</td><td><code>--ease-out</code> <code>cubic-bezier(0.22, 1, 0.36, 1)</code>, <code>--ease-in-out</code>, <code>--ease-spring</code> <code>cubic-bezier(0.34, 1.56, 0.64, 1)</code></td></tr>
+    <tr><td>Durations</td><td><code>--t-fast</code> 140ms, <code>--t-med</code> 260ms, <code>--t-slow</code> 520ms</td></tr>
+    <tr><td>Safe areas</td><td><code>--safe-top|bottom|left|right</code> = <code>env(safe-area-inset-*, 0px)</code></td></tr>
+    <tr><td>Layers</td><td><code>--z-hud</code> 10, <code>--z-overlay</code> 20, <code>--z-toast</code> 30</td></tr>
+  </tbody>
+</table>
+
+<h4 id="ui-responsive">Responsiveness: rem scaling and breakpoints</h4>
+
+<p>All UI is sized in <code>rem</code>, and <code>base.css</code> scales the <em>root font size</em> with the viewport. One set of media queries therefore resizes the whole UI proportionally. Component breakpoints in <code>hud.css</code> and <code>menus.css</code> then rearrange layouts.</p>
+
+<figure>
+<svg viewBox="0 0 700 230" role="img" aria-labelledby="ui-rem-title" style="width:100%;max-width:700px">
+  <title id="ui-rem-title">Root font size by viewport tier</title>
+  <g font-family="var(--font-ui, sans-serif)" font-size="12" fill="currentColor">
+    <line x1="140" y1="200" x2="680" y2="200" stroke="currentColor" opacity="0.35"/>
+    <rect x="140" y="22" width="437" height="26" rx="5" fill="#ffc457" opacity="0.85"/>
+    <text x="10" y="40">&#8805; 2200 &#215; 1200</text><text x="585" y="40" font-weight="700">19 px</text>
+    <rect x="140" y="58" width="368" height="26" rx="5" fill="#3fc1ff" opacity="0.85"/>
+    <text x="10" y="76">default</text><text x="516" y="76" font-weight="700">16 px</text>
+    <rect x="140" y="94" width="333" height="26" rx="5" fill="#3fc1ff" opacity="0.7"/>
+    <text x="10" y="112">&#8804; 1280w or 720h</text><text x="481" y="112" font-weight="700">14.5 px</text>
+    <rect x="140" y="130" width="299" height="26" rx="5" fill="#3fc1ff" opacity="0.55"/>
+    <text x="10" y="148">&#8804; 1000w or 600h</text><text x="447" y="148" font-weight="700">13 px</text>
+    <rect x="140" y="166" width="264" height="26" rx="5" fill="#ff7448" opacity="0.8"/>
+    <text x="10" y="184">&#8804; 720w or 460h</text><text x="412" y="184" font-weight="700">11.5 px</text>
+  </g>
+</svg>
+<figcaption>The root font ladder in <code>base.css</code>. Each tier uses <code>(max-width) , (max-height)</code>, an OR condition, so a short landscape phone shrinks as much as a narrow portrait one. Touch targets are the exception: they are set in px (44 px under <code>pointer: coarse</code>) because rem shrinks on small screens.</figcaption>
+</figure>
+
+<table class="data">
+  <thead><tr><th>Media query</th><th>File</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>(max-width: 1100px), (max-height: 640px)</code></td><td><code>hud.css</code></td><td>Tablets and small laptops: tighter padding, narrower cards, the dock's inline weapon grid hidden</td></tr>
+    <tr><td><code>(max-height: 520px), (max-width: 760px)</code></td><td><code>hud.css</code></td><td>Landscape phones down to 844&times;390: compact cards, smaller avatars</td></tr>
+    <tr><td><code>(pointer: coarse)</code></td><td><code>hud.css</code></td><td><code>--touch: 44px</code> minimum for icon buttons, steppers, FIRE, picker cards</td></tr>
+    <tr><td><code>(pointer: coarse) and (max-width: 1100px)</code>, or the same with <code>max-height: 640px</code></td><td><code>hud.css</code></td><td>Hides the decorative dial and the dock fuel gauge to buy width</td></tr>
+    <tr><td><code>(orientation: portrait) and (max-width: 600px)</code></td><td><code>hud.css</code></td><td>Portrait phone grid: cards side by side with turn and wind below; the dock stacks into rows</td></tr>
+    <tr><td><code>(max-height: 640px)</code>, <code>(max-width: 1000/760/520px)</code>, <code>(max-height: 460px)</code></td><td><code>menus.css</code></td><td>Menu grids collapse; the main menu footer hides on very short screens</td></tr>
+    <tr><td><code>(hover: none)</code></td><td><code>menus.css</code></td><td>Removes hover lifts on touch screens</td></tr>
+  </tbody>
+</table>
+
+<h4 id="ui-safe-areas">Safe areas</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  META["index.html viewport-fit=cover"] --&gt; ENV["env(safe-area-inset-*)"]
+  ENV --&gt; TOK["base.css --safe-top, -bottom, -left, -right"]
+  TOK --&gt; HUDV["hud.css --hud-l, --hud-r, --hud-t, --hud-b&lt;br/&gt;safe inset + --pad-x or --pad-y"]
+  TOK --&gt; MNV["menus.css --mn-pad = max(1.5rem, safe-left, safe-right)"]
+  HUDV --&gt; POS["cards, corner, dock, picker positions and max sizes"]
+  MNV --&gt; MPOS["screen padding, sticky footers"]
+  POS --&gt; SA["render SafeArea measures .cc-hud__top and .cc-dock"]
+  SA --&gt; CAM["camera keeps tanks clear of HUD bands"]
+</pre>
+<figcaption>Safe-area propagation. Opting into <code>viewport-fit=cover</code> lets the canvas fill behind notches and home indicators. Only the DOM chrome is inset, and the camera then frames the battle around the HUD that results.</figcaption>
+</figure>
+
+<h4 id="ui-a11y">Accessibility</h4>
+
+<table class="data">
+  <thead><tr><th>Widget</th><th>Semantics</th></tr></thead>
+  <tbody>
+    <tr><td>Wind gauge</td><td><code>role="status"</code></td></tr>
+    <tr><td>Toasts, results</td><td><code>aria-live="polite"</code></td></tr>
+    <tr><td>Power bar</td><td><code>role="slider"</code> with <code>aria-valuemin</code>, <code>aria-valuemax</code>, <code>aria-valuenow</code> (written only on change), <code>aria-valuetext</code></td></tr>
+    <tr><td>Weapon picker</td><td><code>role="dialog"</code> containing a <code>listbox</code> of <code>option</code>s; focus is restored on close</td></tr>
+    <tr><td>Pause, quit confirm</td><td><code>dialog</code> with <code>aria-modal</code>; the quit confirm is an <code>alertdialog</code></td></tr>
+    <tr><td>Settings and setup controls</td><td>Segmented controls are <code>radiogroup</code>/<code>radio</code> with <code>aria-checked</code>; toggles are <code>switch</code></td></tr>
+    <tr><td>Help</td><td><code>tablist</code>/<code>tab</code>/<code>tabpanel</code>; the controls list is a <code>table</code></td></tr>
+    <tr><td>Icon buttons</td><td><code>button()</code> in <code>hud/dom.ts</code> always sets <code>aria-label</code> and <code>title</code>; decorative SVGs are <code>aria-hidden</code></td></tr>
+    <tr><td>Focus</td><td><code>:focus-visible</code> gold outline; HUD buttons call <code>preventDefault</code> on <code>mousedown</code> so a mouse click does not steal keyboard focus from the battlefield</td></tr>
+  </tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  OS["OS prefers-reduced-motion"] -- "seeds the default on a first visit only" --&gt; LS["loadSettings()"]
+  USR["Settings toggle"] --&gt; AS["actions.applySettings"]
+  LS --&gt; SET["settings.reducedMotion"]
+  AS --&gt; SET
+  SET --&gt; PS["pushSettings()"]
+  PS --&gt; HTML["html.reduced-motion class"]
+  PS --&gt; REN["renderer.applySettings"]
+  HTML --&gt; CSS["base.css: animation and transition&lt;br/&gt;durations 0.001ms"]
+  REN --&gt; CAMR["camera.setOptions: no shake, no focus moves"]
+  REN --&gt; FXR["no chroma, shockwaves off,&lt;br/&gt;no flash, hit-stop or slow-mo"]
+  SET --&gt; RES["results: no count-up, no confetti"]
+</pre>
+<figcaption>Reduced motion has a single switch. The <code>html.reduced-motion</code> class is the source of truth for CSS, so a player who turns the toggle <em>off</em> really gets animations back even if the OS asks for reduced motion. The OS preference only seeds the default when there is nothing in storage.</figcaption>
+</figure>
+
+<h3 id="ui-settings">Settings persistence</h3>
+
+<p>Settings live in <code>src/core/settings.ts</code> as one flat <code>Settings</code> record, stored as JSON in <code>localStorage</code> under <code>crater-clash:settings:v1</code>. UI code never writes storage directly. Every change goes through <code>UiActions.applySettings()</code>, so the shell remains the single owner of "what is in force".</p>
+
+<table class="data">
+  <thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Sanitized as</th><th>Consumer</th></tr></thead>
+  <tbody>
+    <tr><td><code>masterVolume</code>, <code>sfxVolume</code>, <code>musicVolume</code></td><td>number</td><td>0.8, 0.9, 0.45</td><td>Finite, clamped to 0..1</td><td><code>audio.setVolumes</code> (master forced to 0 by <code>?mute</code>)</td></tr>
+    <tr><td><code>quality</code></td><td><code>'low' | 'medium' | 'high' | 'auto'</code></td><td><code>'auto'</code></td><td>Whitelist</td><td><code>renderer.applySettings</code>; switching to auto restarts adaptation at high</td></tr>
+    <tr><td><code>postFx</code></td><td>boolean</td><td><code>true</code></td><td>Type check</td><td>Renderer (WebGL2 canvas or 2D canvas)</td></tr>
+    <tr><td><code>screenShake</code></td><td>number</td><td>1</td><td>Clamped to 0..1</td><td><code>camera.setOptions</code></td></tr>
+    <tr><td><code>reducedMotion</code></td><td>boolean</td><td><code>false</code> (true on a first visit with OS reduce)</td><td>Type check</td><td>Renderer, <code>html.reduced-motion</code>, results screen</td></tr>
+    <tr><td><code>aimGuide</code></td><td><code>'off' | 'short' | 'full'</code></td><td><code>'short'</code></td><td>Whitelist</td><td>Polled per frame via <code>frame.settings.aimGuide</code></td></tr>
+    <tr><td><code>showFps</code></td><td>boolean</td><td><code>false</code></td><td>Type check</td><td>Polled per frame by <code>Hud.updateFps</code> via <code>getSettings()</code></td></tr>
+    <tr><td><code>playerName</code></td><td>string</td><td><code>'You'</code></td><td>Trimmed, max 16 chars, empty becomes default</td><td>Setup screen and solo match config</td></tr>
+  </tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as Player
+  participant SS as SettingsScreen
+  participant UA as UiActions
+  participant M as main.ts
+  participant ST as settings.ts
+  participant LS as localStorage
+  participant R as Renderer
+  participant A as AudioEngine
+  participant D as document.documentElement
+  U-&gt;&gt;SS: moves the music slider
+  SS-&gt;&gt;UA: applySettings({ ...getSettings(), musicVolume })
+  UA-&gt;&gt;M: applySettings(next)
+  M-&gt;&gt;ST: sanitizeSettings(next)
+  ST--&gt;&gt;M: clean
+  M-&gt;&gt;M: reconcile URL overrides (see below)
+  M-&gt;&gt;ST: saveSettings(stored)
+  ST-&gt;&gt;LS: setItem(crater-clash:settings:v1, JSON)
+  Note over ST,LS: storage errors are swallowed, settings then last for the session
+  M-&gt;&gt;M: settings = stored merged with overrides
+  M-&gt;&gt;M: pushSettings()
+  M-&gt;&gt;R: applySettings(settings)
+  M-&gt;&gt;A: setVolumes(master or 0 with ?mute, sfx, music)
+  M-&gt;&gt;D: classList.toggle(reduced-motion)
+  Note over SS: the HUD FPS meter and the aim guide poll settings each frame
+</pre>
+<figcaption>The settings write path. The same path runs at boot (<code>pushSettings()</code> right after the modules are built) and on every live change. Because <code>AudioEngine.setVolumes</code> glides gains over about 80 ms, dragging a slider is click-free.</figcaption>
+</figure>
+
+<h4 id="ui-overrides">URL overrides are never persisted by accident</h4>
+
+<p><code>?quality=</code>, <code>?nopost</code> and <code>?fps</code> fill an <code>overrides</code> object that applies for the session only. <code>applySettings</code> keeps them out of storage:</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  N["clean = sanitizeSettings(next)"] --&gt; L{"for each key k in overrides"}
+  L --&gt; EQ{"clean[k] equals overrides[k]?"}
+  EQ -- "yes, player did not change it" --&gt; KEEP["persisted[k] = stored[k]&lt;br/&gt;override stays in force"]
+  EQ -- "no, player picked a new value" --&gt; DROP["delete overrides[k]&lt;br/&gt;new value is persisted"]
+  KEEP --&gt; SAVE["stored = persisted, saveSettings(stored)"]
+  DROP --&gt; SAVE
+  SAVE --&gt; MERGE["settings = stored merged with overrides"]
+  MERGE --&gt; PUSH["pushSettings()"]
+</pre>
+<figcaption>Override reconciliation. A QA link such as <code>?quality=low</code> never overwrites the player's saved quality, but once the player picks a quality in Settings, their choice wins and is saved.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+erDiagram
+  DEFAULT_SETTINGS ||--|| STORED : "fills missing or invalid fields"
+  LOCAL_STORAGE ||--o| STORED : "loadSettings parses JSON"
+  STORED ||--|| SETTINGS_IN_FORCE : "base layer"
+  URL_OVERRIDES |o--|| SETTINGS_IN_FORCE : "session layer on top"
+  SETTINGS_IN_FORCE ||--|| RENDERER : "applySettings"
+  SETTINGS_IN_FORCE ||--|| AUDIO : "setVolumes"
+  SETTINGS_IN_FORCE ||--|| HTML_CLASS : "reduced-motion"
+  STORED {
+    number masterVolume
+    number sfxVolume
+    number musicVolume
+    string quality
+    boolean postFx
+    number screenShake
+    boolean reducedMotion
+    string aimGuide
+    boolean showFps
+    string playerName
+  }
+</pre>
+<figcaption>Settings layers. <code>stored</code> is what goes to disk; <code>settings</code> (in force) is <code>{ ...stored, ...overrides }</code>. Only <code>stored</code> is ever serialized. The <code>:v1</code> suffix in the key leaves room for a future migration.</figcaption>
+</figure>
+
+<h3 id="ui-extending">Extending the UI safely</h3>
+
+<div class="cards">
+  <div class="card"><h4 id="ui-ext-screen">New menu screen</h4><p>Add a <code>MenuScreen</code> id in <code>contracts.ts</code>, implement <code>Screen</code> in <code>src/ui/menus/</code>, register it in <code>Menus.mount()</code>, and decide whether callers <code>go</code> or <code>push</code> it. Give it an <code>initialFocus()</code> and, if it holds sub-state, a <code>back()</code>.</p></div>
+  <div class="card"><h4 id="ui-ext-widget">New HUD widget</h4><p>Build DOM once in the constructor. Use <code>TextSlot</code>, <code>StyleSlot</code> and <code>ClassSlot</code> for everything written in <code>update()</code>, write transforms rather than layout properties, and use <code>retrigger()</code> only from <code>handleEvent()</code>.</p></div>
+  <div class="card"><h4 id="ui-ext-binding">New binding</h4><p>Add it to <code>Input.onKeyDown</code> behind the <code>isBlocked()</code> and <code>canControl()</code> gates. Keep the Help screen's controls table and <code>DESIGN.md</code> in sync.</p></div>
+</div>
+
+<div class="callout warn">
+  <p><strong>Gravity Well interspace in the UI.</strong> The skill-shot bonus arrives as <code>skillShot</code> events through the same <code>handleEvent</code> path (a gold chip on the scorer's card; the world-space callout and "SO CLOSE" belong to <code>Fx</code>). The picker lists <code>arsenalFor(mode)</code>, so the Comet replaces Faultline in Gravity Well, and <code>gravityWeight(id)</code> in <code>icons.ts</code> turns <code>bodyPull</code> into a heavy / normal / light tag for the picker and dock. Setup disables crates in Gravity Well, and the settings screen notes that Gravity Well limits the aim guide to the launch. The layering, the diff-based update model, the screen stack and the settings path described here did not change.</p>
+</div>
+</section>

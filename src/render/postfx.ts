@@ -8,7 +8,16 @@
  */
 import type { PostFxApi, PostFxFrame } from '../contracts.ts';
 import type { Quality } from '../core/settings.ts';
-import { BRIGHT_FRAG, COMPOSITE_FRAG, DOWN_FRAG, MAX_SHOCKWAVES, UP_FRAG, VERT } from './postfx/shaders.ts';
+import { BRIGHT_FRAG, COMPOSITE_FRAG, DOWN_FRAG, MAX_HAZES, MAX_LENSES, MAX_SHOCKWAVES, UP_FRAG, VERT } from './postfx/shaders.ts';
+
+/**
+ * Heat-haze sources published by the FX module each frame it draws (src/render/fx.ts): count, then
+ * x, y (uv, y down), radius (fraction of the canvas height) and strength per source; `time` = the
+ * view time of that frame, so a stale list (FX no longer drawing) is ignored. Module-level so no
+ * contract change is needed; post FX off (low tier) simply never reads it.
+ */
+export const heatHaze = { count: 0, time: -1, data: new Float32Array(MAX_HAZES * 4) };
+export { MAX_HAZES };
 
 /** Bloom pyramid depth (levels below the half-res bright pass) per quality tier. */
 const LEVELS: Record<Quality, number> = { high: 4, medium: 3, low: 2 };
@@ -117,9 +126,9 @@ const BRIGHT_U = ['uSrc', 'uTexel', 'uThreshold', 'uKnee'] as const;
 const DOWN_U = ['uSrc', 'uTexel'] as const;
 const UP_U = ['uSrc', 'uTexel', 'uWeight'] as const;
 const COMPOSITE_U = [
-  'uScene', 'uBloom', 'uBloomTexel', 'uSize', 'uAspect', 'uShock', 'uShockStr', 'uShockCount',
+  'uScene', 'uBloom', 'uBloomTexel', 'uSize', 'uAspect', 'uShock', 'uShockStr', 'uShockCount', 'uLens', 'uLensCount',
   'uChroma', 'uBloomAmt', 'uLift', 'uInvGamma', 'uGain', 'uSaturation', 'uContrast', 'uFlash',
-  'uVignette', 'uGrain', 'uTime',
+  'uVignette', 'uGrain', 'uTime', 'uHaze', 'uHazeCount',
 ] as const;
 
 function buildResources(gl: WebGL2RenderingContext): Resources | null {
@@ -194,6 +203,7 @@ class PostFx implements PostFxApi {
   // Preallocated uniform staging (render() must not allocate).
   private readonly shock = new Float32Array(MAX_SHOCKWAVES * 4);
   private readonly shockStr = new Float32Array(MAX_SHOCKWAVES);
+  private readonly lens = new Float32Array(MAX_LENSES * 4);
 
   constructor(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext) {
     this.canvas = canvas;
@@ -301,7 +311,10 @@ class PostFx implements PostFxApi {
     gl.bindVertexArray(res.vao);
     gl.disable(gl.BLEND);
     const grade = frame.grade;
-    const bloomAmt = Math.max(0, grade.bloom * frame.bloomScale);
+    // A full-screen flash already brightens everything; easing bloom off while it is up keeps the
+    // two from stacking into a white-out on big hits.
+    const flashDuck = 1 - FLASH_BLOOM_DUCK * clampN(frame.flash.amount, 0, 1);
+    const bloomAmt = Math.max(0, grade.bloom * frame.bloomScale * flashDuck);
     const levels = LEVELS[frame.quality] ?? 3;
     const L = res.levels;
 
@@ -311,7 +324,9 @@ class PostFx implements PostFxApi {
       const thr = Math.min(Math.max(grade.bloomThreshold, 0), 1.5);
       gl.uniform2f(res.bright.u.uTexel, 1 / this.srcW, 1 / this.srcH);
       gl.uniform1f(res.bright.u.uThreshold, thr);
-      gl.uniform1f(res.bright.u.uKnee, Math.max(0.05, thr * 0.5));
+      // Narrow knee tied to the threshold: only genuinely bright pixels (emissives, blast cores)
+      // feed the bloom. A wide knee let pale day skies and soft glow halos bloom as well.
+      gl.uniform1f(res.bright.u.uKnee, clampN(thr * KNEE_FRACTION, 0.05, 0.15));
       this.drawTo(L[0]);
 
       // Downsample pyramid.
@@ -367,6 +382,23 @@ class PostFx implements PostFxApi {
     gl.uniform1fv(u.uShockStr, ss);
     gl.uniform1i(u.uShockCount, n);
 
+    const lenses = frame.lenses;
+    const nl = lenses ? Math.min(lenses.length, MAX_LENSES) : 0;
+    const ln = this.lens;
+    for (let i = 0; i < nl; i++) {
+      const l = lenses![i];
+      ln[i * 4] = l.x;
+      ln[i * 4 + 1] = l.y;
+      ln[i * 4 + 2] = Math.max(0, l.radius);
+      ln[i * 4 + 3] = clampN(l.strength, 0, 1.5);
+    }
+    gl.uniform4fv(u.uLens, ln);
+    gl.uniform1i(u.uLensCount, nl);
+
+    const nh = Math.abs(frame.time - heatHaze.time) < 0.25 ? Math.min(heatHaze.count, MAX_HAZES) : 0;
+    gl.uniform4fv(u.uHaze, heatHaze.data);
+    gl.uniform1i(u.uHazeCount, nh);
+
     const bl = res.levels[0];
     gl.uniform2f(u.uBloomTexel, 1 / bl.w, 1 / bl.h);
     gl.uniform2f(u.uSize, this.width, this.height);
@@ -417,6 +449,10 @@ class PostFx implements PostFxApi {
 
 /** Overall bloom gain applied to the normalised pyramid sum. */
 const BLOOM_NORM = 1.1;
+/** Bright-pass soft knee as a fraction of the threshold (clamped to 0.05..0.15). */
+const KNEE_FRACTION = 0.2;
+/** Fraction of bloom removed at full flash amount. */
+const FLASH_BLOOM_DUCK = 0.5;
 
 const clampN = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
 

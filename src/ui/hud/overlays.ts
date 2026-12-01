@@ -1,4 +1,4 @@
-/** Turn/round banners and per-side toast stacks. Animations are pure CSS (transform/opacity). */
+/** Game-start / turn / final-shot banners and per-side toast stacks. Animations are pure CSS (transform/opacity). */
 import { TEAMS } from '../../core/teams.ts';
 import type { PlayerIndex } from '../../core/types.ts';
 import { el, retrigger } from './dom.ts';
@@ -8,10 +8,15 @@ export class Banner {
   private turn: HTMLElement;
   private turnName: HTMLElement;
   private turnSub: HTMLElement;
-  private round: HTMLElement;
-  private roundTitle: HTMLElement;
-  private roundSub: HTMLElement;
+  private intro: HTMLElement;
+  private introTitle: HTMLElement;
+  private introSub: HTMLElement;
+  private final: HTMLElement;
+  private finalSub: HTMLElement;
+  private pill: HTMLElement;
+  private pillSub: HTMLElement;
   private timer = 0;
+  private pillTimer = 0;
 
   constructor(parent: HTMLElement) {
     const r = el('div', 'cc-banner', '', parent);
@@ -21,11 +26,21 @@ export class Banner {
     const tt = el('div', 'cc-banner__turn-txt', '', this.turn);
     this.turnName = el('span', 'cc-banner__turn-name', '', tt);
     this.turnSub = el('span', 'cc-banner__turn-sub', '', tt);
-    this.round = el('div', 'cc-banner__round', '', r);
-    el('span', 'cc-banner__rule', '', this.round);
-    this.roundTitle = el('div', 'cc-banner__round-title', '', this.round);
-    this.roundSub = el('div', 'cc-banner__round-sub', '', this.round);
-    el('span', 'cc-banner__rule', '', this.round);
+    // Game start: biome name between two rules, then the one-line rule of the game.
+    this.intro = el('div', 'cc-banner__round', '', r);
+    el('span', 'cc-banner__rule', '', this.intro);
+    this.introTitle = el('div', 'cc-banner__round-title', '', this.intro);
+    this.introSub = el('div', 'cc-banner__round-sub', '', this.intro);
+    el('span', 'cc-banner__rule', '', this.intro);
+    // Final shot of the game: a gold slammed-in title with light rays.
+    this.final = el('div', 'cc-banner__final', '', r);
+    el('span', 'cc-banner__final-rays', '', this.final);
+    el('div', 'cc-banner__final-title', 'Final shot!', this.final);
+    this.finalSub = el('div', 'cc-banner__final-sub', '', this.final);
+    // While the final shell flies: a compact gold pill under the top bar, clear of the shell's climb.
+    this.pill = el('div', 'cc-banner__pill', '', r);
+    el('span', 'cc-banner__pill-title', 'Final shot', this.pill);
+    this.pillSub = el('span', 'cc-banner__pill-sub', '', this.pill);
   }
 
   showTurn(player: PlayerIndex, title: string, sub: string): void {
@@ -35,29 +50,71 @@ export class Banner {
     this.turn.classList.toggle('is-right', player === 1);
     this.turnName.textContent = title;
     this.turnSub.textContent = sub;
-    this.round.classList.remove('is-on');
+    this.turnSub.hidden = !sub;
+    this.intro.classList.remove('is-on');
+    this.final.classList.remove('is-on');
     retrigger(this.turn, 'is-on');
-    this.timer = 1.25;
+    this.timer = 1.35;
   }
 
-  showRound(round: number, biome: string, sub: string): void {
-    this.roundTitle.textContent = `Round ${round}`;
-    this.roundSub.textContent = sub ? `${biome}  ·  ${sub}` : biome;
+  /** Game start: '<BIOME NAME>' + the rule line. */
+  showIntro(title: string, sub: string): void {
+    this.introTitle.textContent = title;
+    this.introSub.textContent = sub;
     this.turn.classList.remove('is-on');
-    retrigger(this.round, 'is-on');
-    this.timer = 2.1;
+    this.final.classList.remove('is-on');
+    retrigger(this.intro, 'is-on');
+    this.timer = 2.3;
   }
 
-  clear(): void {
+  /** The game's very last turn begins: the gold FINAL SHOT treatment while the shooter aims. */
+  showFinal(sub: string): void {
+    this.finalSub.textContent = sub;
+    this.finalSub.hidden = !sub;
     this.turn.classList.remove('is-on');
-    this.round.classList.remove('is-on');
+    this.intro.classList.remove('is-on');
+    retrigger(this.final, 'is-on');
+    this.timer = 2.2;
+  }
+
+  /** The final shot is in the air: compact pill naming the weapon (cleared at its first impact). */
+  showFinalPill(weapon: string): void {
+    this.pillSub.textContent = weapon;
+    this.pillSub.hidden = !weapon;
+    this.pill.classList.remove('is-out');
+    retrigger(this.pill, 'is-on');
+    // Fallback only: the HUD clears it on the shell's first impact or exit.
+    this.pillTimer = 6;
+  }
+
+  clearFinalPill(): void {
+    this.pillTimer = 0;
+    if (this.pill.classList.contains('is-on')) this.pill.classList.add('is-out');
+    this.pill.classList.remove('is-on');
+  }
+
+  /** Shot fired: hides the turn/intro ribbons and the final-turn banner so the shell's climb is clear. */
+  clearTurn(): void {
+    this.turn.classList.remove('is-on');
+    this.intro.classList.remove('is-on');
+    this.final.classList.remove('is-on');
     this.timer = 0;
   }
 
+  clear(): void {
+    this.clearTurn();
+    this.pill.classList.remove('is-on', 'is-out');
+    this.pillTimer = 0;
+  }
+
   update(dt: number): void {
+    if (this.pillTimer > 0) {
+      this.pillTimer -= dt;
+      if (this.pillTimer <= 0) this.clearFinalPill();
+    }
     if (this.timer <= 0) return;
     this.timer -= dt;
-    if (this.timer <= 0) this.clear();
+    if (this.timer <= 0) this.clearTurn();
   }
 }
 

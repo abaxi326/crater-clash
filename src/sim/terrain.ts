@@ -30,6 +30,10 @@ export class Terrain {
   readonly bedrockTop: number;
   /** Incremented on every modification. */
   version = 0;
+  /** Unsupported ground falls (planet surfaces). False for floating interspace rocks, which never collapse. */
+  collapse = true;
+  /** Below the world is solid. False in interspace, where the void below is open space. */
+  floor = true;
 
   private dirty: Rect | null = null;
   private readonly unstable: Uint8Array;
@@ -38,6 +42,8 @@ export class Terrain {
   private unstableCount = 0;
   private unstableLo: number;
   private unstableHi = -1;
+  /** Region moved by the collapse in progress; swept for buried edges when it finishes. */
+  private collapsed: Rect | null = null;
 
   constructor(w: number, h: number) {
     this.w = w;
@@ -56,7 +62,7 @@ export class Terrain {
   isSolid(x: number, y: number): boolean {
     const xi = Math.floor(x), yi = Math.floor(y);
     if (xi < 0 || xi >= this.w || yi < 0) return false;
-    if (yi >= this.h) return true;
+    if (yi >= this.h) return this.floor;
     return this.px[xi * this.h + yi] >>> 24 >= SOLID_ALPHA;
   }
 
@@ -256,7 +262,9 @@ export class Terrain {
         px[base + y] = ((a << 24) | (paint(x, y) & 0x00ffffff)) >>> 0;
       }
     }
-    this.touch(x0, y0, x1 + 1, y1 + 1, true);
+    // Edges of the ground the fill engulfed are now interior.
+    this.fuseBuried(x0 - 1, y0 - 1, x1 + 2, y1 + 2);
+    this.touch(x0 - 1, y0 - 1, x1 + 2, y1 + 2, true);
     return added;
   }
 
@@ -289,7 +297,11 @@ export class Terrain {
       if (yTop < minY) minY = yTop;
       if (s > maxY) maxY = s;
     }
-    if (minY < maxY) this.touch(x0, minY, x1 + 1, maxY, false);
+    if (minY < maxY) {
+      // The old surface's anti-aliased edge is now buried under the mound.
+      this.fuseBuried(x0 - 1, minY, x1 + 2, maxY + 1);
+      this.touch(x0 - 1, minY, x1 + 2, maxY + 1, false);
+    }
     return added;
   }
 
@@ -308,6 +320,7 @@ export class Terrain {
 
   /** Marks columns [x0, x1] as possibly holding unsupported ground. */
   destabilize(x0: number, x1: number): void {
+    if (!this.collapse) return;
     const a = Math.max(0, Math.floor(x0)), b = Math.min(this.w - 1, Math.ceil(x1));
     for (let x = a; x <= b; x++) {
       if (!this.unstable[x]) {
@@ -375,7 +388,17 @@ export class Terrain {
       this.unstableLo = lo;
       this.unstableHi = hi;
     }
-    if (moved > 0) this.touch(dx0, dy0, dx1 + 1, dy1, false);
+    if (moved > 0) {
+      this.touch(dx0, dy0, dx1 + 1, dy1, false);
+      this.collapsed = unionRect(this.collapsed, dx0, dy0, dx1 + 1, dy1);
+    }
+    const c = this.collapsed;
+    if (this.unstableCount === 0 && c) {
+      // Falling blocks carried crater edges into contact with other ground (from above and from
+      // the side); now that everything rests, make the ones that ended up inside solid opaque.
+      this.collapsed = null;
+      if (this.fuseBuried(c.x0 - 1, c.y0 - 1, c.x1 + 1, c.y1 + 1)) this.touch(c.x0 - 1, c.y0 - 1, c.x1 + 1, c.y1 + 1, false);
+    }
     return moved;
   }
 
@@ -412,6 +435,36 @@ export class Terrain {
     }
   }
 
+  /**
+   * Makes buried anti-aliased edge pixels in [x0, x1) × [y0, y1) fully opaque, keeping colour.
+   * With linear-coverage anti-aliasing, a pixel on an exposed edge always has a 4-neighbour
+   * with coverage below one half (the neighbour along the outward normal). A translucent pixel
+   * whose four neighbours are all solid therefore lies inside the ground: it is the remains of
+   * an old surface (crater edge carried by a collapse, surface buried under a mound or fill).
+   * Left translucent it would let the sky through and the renderer's rim/lip/AO passes would
+   * trace it as a dotted seam. The world's side borders are not edges, so a border column
+   * only consults its inward neighbour. Returns true when any pixel changed.
+   */
+  private fuseBuried(x0: number, y0: number, x1: number, y1: number): boolean {
+    const px = this.px, h = this.h, last = this.w - 1;
+    const xa = Math.max(0, Math.floor(x0)), xb = Math.min(this.w, Math.ceil(x1));
+    const ya = Math.max(1, Math.floor(y0)), yb = Math.min(h - 1, Math.ceil(y1));
+    let changed = false;
+    for (let x = xa; x < xb; x++) {
+      const base = x * h;
+      const left = x > 0 ? -h : h, right = x < last ? h : -h;
+      for (let y = ya; y < yb; y++) {
+        const i = base + y, c = px[i], a = c >>> 24;
+        if (a === 0 || a === 255) continue;
+        if (px[i - 1] >>> 24 < SOLID_ALPHA || px[i + 1] >>> 24 < SOLID_ALPHA) continue;
+        if (px[i + left] >>> 24 < SOLID_ALPHA || px[i + right] >>> 24 < SOLID_ALPHA) continue;
+        px[i] = (c | 0xff000000) >>> 0;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   private touch(x0: number, y0: number, x1: number, y1: number, destabilize: boolean): void {
     this.version++;
     const d = this.dirty;
@@ -423,6 +476,13 @@ export class Terrain {
     }
     if (destabilize) this.destabilize(x0 - 1, x1);
   }
+}
+
+function unionRect(r: Rect | null, x0: number, y0: number, x1: number, y1: number): Rect {
+  if (!r) return { x0, y0, x1, y1 };
+  r.x0 = Math.min(r.x0, x0); r.y0 = Math.min(r.y0, y0);
+  r.x1 = Math.max(r.x1, x1); r.y1 = Math.max(r.y1, y1);
+  return r;
 }
 
 function inRects(rects: readonly Rect[], x: number, y: number): boolean {

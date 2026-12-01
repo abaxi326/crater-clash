@@ -7,6 +7,8 @@ RUN npm ci --no-audit --no-fund
 COPY tsconfig.json vite.config.ts index.html ./
 COPY public ./public
 COPY src ./src
+# The engineering learning portal (served at /docs/) is built as a second Vite page.
+COPY docs ./docs
 RUN npm run build
 
 # Runtime stage: the game is static files, so nginx serves them directly.

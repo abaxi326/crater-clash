@@ -78,9 +78,6 @@ export function traceGlyph(g: CanvasRenderingContext2D, id: WeaponId): void {
     case 'faultline': // zigzag crack
       g.moveTo(-0.2, -1); g.lineTo(0.35, -1); g.lineTo(0.05, -0.3); g.lineTo(0.5, -0.3); g.lineTo(-0.3, 1); g.lineTo(-0.05, 0.1); g.lineTo(-0.5, 0.1); g.closePath();
       break;
-    case 'repair': // plus
-      g.rect(-0.28, -0.9, 0.56, 1.8); g.rect(-0.9, -0.28, 1.8, 0.56);
-      break;
     case 'aegis': // hex shield
       for (let i = 0; i <= 6; i++) {
         const a = -Math.PI / 2 + (i * Math.PI) / 3;

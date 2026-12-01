@@ -1,0 +1,938 @@
+<section id="data-model" data-title="Data model and events (LLD)">
+<h2 id="data-model-title">Low-level design: the data model and the event system</h2>
+
+<p class="lead">Everything the game knows lives in one plain object graph: a <code>GameState</code> owned and mutated by the simulation
+(<code>src/sim/game.ts</code>, <code>class Game</code>). Renderers, audio, HUD and menus only <em>read</em> it, and learn what
+<em>happened</em> from a typed stream of <code>GameEvent</code> facts published on a synchronous <code>EventBus</code>. This section
+documents every type in <code>src/core/types.ts</code>, the static definition tables (<code>WeaponDef</code>, <code>BiomeDef</code>,
+<code>Settings</code>), the full event catalog of <code>src/core/events.ts</code>, and the timing of one turn.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>1</b><span>mutable root: <code>GameState</code></span></div>
+  <div class="kpi"><b>5</b><span>entity types: tank, projectile, hazard, crate, body</span></div>
+  <div class="kpi"><b>6</b><span><code>GamePhase</code> values</span></div>
+  <div class="kpi"><b>35</b><span><code>GameEvent</code> variants</span></div>
+  <div class="kpi"><b>18</b><span><code>WeaponId</code>s in <code>WEAPONS</code> (17 per mode)</span></div>
+  <div class="kpi"><b>7</b><span><code>BiomeId</code>s (5 classic + 2 space)</span></div>
+</div>
+
+<h3 id="dm-ownership">Ownership: one writer, many readers</h3>
+
+<p>The rule that keeps a 29k-line codebase tractable: <b>only the simulation writes state</b>. Presentation modules receive
+<code>(state, event)</code> pairs and keep their own private caches (trail histories, particle pools, terrain textures). Input never
+touches state directly either: it calls the <code>GameApi</code> methods (<code>setAngle</code>, <code>fire</code>, ...), each guarded by
+<code>canControl()</code>.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph Writers["Writers (src/sim)"]
+    G["Game&lt;br/&gt;game.ts"]
+    W["weapons.ts&lt;br/&gt;via SimCtx"]
+    T["Terrain&lt;br/&gt;terrain.ts"]
+  end
+  S[("GameState&lt;br/&gt;state")]
+  B{{"EventBus&lt;br/&gt;events"}}
+  subgraph Readers["Readers (presentation)"]
+    R["Renderer"]
+    A["AudioEngine"]
+    H["Hud"]
+    M["Menus"]
+  end
+  I["Input / UiActions"] -- "GameApi calls&lt;br/&gt;(guarded by canControl)" --&gt; G
+  G -- mutates --&gt; S
+  W -- mutates --&gt; S
+  T -- "owns px bitmap" --&gt; S
+  G -- "emit(e)" --&gt; B
+  W -- "ctx.emit(e)" --&gt; B
+  B -- "onEvent in main.ts" --&gt; R &amp; A &amp; H &amp; M
+  S -. "read every frame" .-&gt; R &amp; A &amp; H &amp; M
+</pre>
+<figcaption>Solid arrows are writes or calls; dotted arrows are per-frame reads. Notice there is no arrow from any reader back into
+<code>GameState</code>: the HUD reads <code>state.tanks[i].score</code> but the score only ever changes inside
+<code>Game.damageTank()</code>.</figcaption>
+</figure>
+
+<div class="callout note"><b>Why a plain object and not classes per entity?</b> Entities are data records (<code>interface</code>, not
+<code>class</code>) so they can be iterated in tight loops, copied in tests, compared in determinism checks and read by any layer without
+importing simulation code. Behaviour is dispatched by a tag (<code>p.mode</code>, <code>h.kind</code>, <code>p.weapon</code>) inside
+<code>src/sim/weapons.ts</code>.</div>
+
+<h3 id="dm-type-map">Type map (class diagram)</h3>
+
+<p>The full graph of state and configuration types. Composition diamonds mark ownership by <code>GameState</code>; plain arrows mark
+references by id or key (for example <code>TankState.weapon</code> is a <code>WeaponId</code> key into the static <code>WEAPONS</code>
+table).</p>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class GameState {
+    +config: MatchConfig
+    +phase: GamePhase
+    +phaseTime: number
+    +paused: boolean
+    +round: number = 1
+    +turn: number
+    +activePlayer: PlayerIndex
+    +biome: BiomeId
+    +seed: number
+    +wind: number
+    +gravity: number
+    +terrain: Terrain
+    +tanks: TankState x2
+    +projectiles: ProjectileState[]
+    +hazards: HazardState[]
+    +crates: CrateState[]
+    +bodies: GravityBody[]
+    +matchWinner: PlayerIndex or null
+    +cpuThinking: boolean
+    +nextId: number
+  }
+  class MatchConfig {
+    +players: PlayerConfig x2
+    +mode: GameMode
+    +biome: BiomeId or random
+    +crates: boolean
+    +seed: number
+    +attract: boolean
+  }
+  class PlayerConfig {
+    +name: string
+    +kind: human or cpu
+    +difficulty: Difficulty
+  }
+  class TankState {
+    +index: PlayerIndex
+    +x, y, vy: number
+    +airborne: boolean
+    +tilt, angle, power: number
+    +score, damageTaken, shield: number
+    +fuel: number
+    +weapon: WeaponId
+    +ammo: WeaponId to count
+    +stats: TankStats
+  }
+  class TankStats {
+    +shots: number
+    +hits: number
+    +damageDealt: number
+    +skillPoints: number
+    +bestShot: points and kinds, or null
+  }
+  class ProjectileState {
+    +id: number
+    +weapon: WeaponId
+    +owner: PlayerIndex
+    +x, y, vx, vy, age: number
+    +mode: string
+    +bounces: number
+    +fragment: boolean
+    +data: scratch map
+  }
+  class HazardState {
+    +id: number
+    +kind: HazardKind
+    +weapon: WeaponId
+    +owner: PlayerIndex
+    +age, life, radius: number
+    +data: scratch map
+  }
+  class CrateState {
+    +id: number
+    +x, y, vy: number
+    +weapon: WeaponId
+    +amount: number
+    +landed: boolean
+    +parachute, sway, age: number
+  }
+  class GravityBody {
+    +id: number
+    +kind: GravityBodyKind
+    +x, y, radius: number
+    +mu: number
+    +seed: number
+    +ring: boolean
+    +tilt: number
+  }
+  class Terrain {
+    +w, h: number
+    +px: Uint32Array
+    +bedrockTop: number
+    +floor: boolean
+    +collapse: boolean
+    +version: number
+  }
+  class WeaponDef {
+    +id: WeaponId
+    +category: WeaponCategory
+    +damage, radius: number
+    +gravityScale, windScale: number
+    +bodyPull: number
+    +instant, inCrates: boolean
+    +params: map
+  }
+  class BiomeDef {
+    +id: BiomeId
+    +space: boolean
+    +gravityScale, windScale: number
+    +terrain: style, base, amplitude
+  }
+  GameState *-- MatchConfig : config
+  MatchConfig *-- "2" PlayerConfig : players
+  GameState *-- "2" TankState : tanks
+  TankState *-- TankStats : stats
+  GameState *-- "0..64" ProjectileState : projectiles
+  GameState *-- "0..64" HazardState : hazards
+  GameState *-- "0..2" CrateState : crates
+  GameState *-- "0..4" GravityBody : bodies
+  GameState *-- Terrain : terrain
+  TankState ..&gt; WeaponDef : weapon, ammo keys
+  ProjectileState ..&gt; WeaponDef : weapon
+  HazardState ..&gt; WeaponDef : weapon
+  CrateState ..&gt; WeaponDef : weapon
+  GameState ..&gt; BiomeDef : biome
+</pre>
+<figcaption>Multiplicities come from the code's caps: <code>MAX_PROJECTILES</code> = 64 and <code>MAX_HAZARDS</code> = 64 (with at most
+<code>MAX_LAVA</code> = 48 lava blobs) in <code>game.ts</code>, <code>MAX_CRATES</code> = 2 in <code>constants.ts</code> (classic only;
+Gravity Well has no crates), and 3 to 5 bodies from <code>generateBodies()</code> in interspace (Gravity Well only; empty in classic
+games). <code>Terrain.floor</code> and <code>Terrain.collapse</code> are both false on the floating-asteroid battlefields. <code>Terrain</code> is the one class in the
+graph: it owns a large bitmap and methods to query and edit it.</figcaption>
+</figure>
+
+<h3 id="dm-config">Configuration: <code>MatchConfig</code> and <code>PlayerConfig</code></h3>
+
+<table class="data">
+<thead><tr><th>Type</th><th>Definition (<code>src/core/types.ts</code>)</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><code>PlayerIndex</code></td><td><code>0 | 1</code></td><td>Index into every per-player tuple (<code>tanks</code>, <code>scores</code>, <code>shotsLeft</code>).</td></tr>
+<tr><td><code>PlayerKind</code></td><td><code>'human' | 'cpu'</code></td><td><code>Game.isCpu(p)</code> is <code>config.attract || kind === 'cpu'</code>.</td></tr>
+<tr><td><code>Difficulty</code></td><td><code>'easy' | 'normal' | 'hard'</code></td><td>Only read for CPU players (<code>SKILL</code> table in <code>ai.ts</code>).</td></tr>
+<tr><td><code>GameMode</code></td><td><code>'classic' | 'gravity'</code></td><td>Selects the biome family and whether celestial bodies exist.</td></tr>
+<tr><td><code>PlayerConfig</code></td><td><code>{ name, kind, difficulty }</code></td><td>Copied per player by <code>newMatch</code>.</td></tr>
+<tr><td><code>MatchConfig</code></td><td><code>{ players, mode, biome, crates, seed, attract }</code></td><td><code>biome</code> is a <code>BiomeId</code> or <code>'random'</code>; <code>seed</code> is the master seed.</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  IN["newMatch(config)"] --&gt; CP["copy config and both PlayerConfig objects"]
+  CP --&gt; MD{"config.mode === 'gravity'?"}
+  MD -- yes --&gt; MG["mode = 'gravity'"]
+  MD -- "no / missing" --&gt; MC["mode = 'classic'"]
+  MG &amp; MC --&gt; SD["seed = floor(seed) &gt;&gt;&gt; 0 (u32)"]
+  SD --&gt; RS["paused = false, gameIndex = 0, prevBiome = null"]
+  RS --&gt; SG["startGame()"]
+  SG --&gt; GS["gameSeed = hashInt(cfg.seed + (gameIndex + 1) * 7919)"]
+  GS --&gt; FAM{"mode"}
+  FAM -- classic --&gt; F1["family = BIOME_IDS: verdant, dunes, frost, cinder, lunar"]
+  FAM -- gravity --&gt; F2["family = SPACE_BIOME_IDS: nebula, galaxy"]
+  F1 &amp; F2 --&gt; BI{"cfg.biome in family?"}
+  BI -- yes --&gt; FIX["use cfg.biome"]
+  BI -- "no or 'random'" --&gt; RND["i = gameSeed mod n, re-rolled once if it equals prevBiome"]
+  FIX &amp; RND --&gt; GEN["generateTerrain, bodies, painters, tanks"]
+  GEN --&gt; EV["emit matchStart, then roundStart"]
+</pre>
+<figcaption>Config normalization and game setup. Note two subtle rules: a fixed biome from the <em>other</em> family silently counts as
+<code>'random'</code>, and the random pick avoids repeating the previous game's biome (this matters in attract mode, which chains games
+and flips <code>config.mode</code> between them).</figcaption>
+</figure>
+
+<h3 id="dm-gamestate">The root: <code>GameState</code></h3>
+
+<table class="data">
+<thead><tr><th>Field</th><th>Type</th><th>Written by</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>config</code></td><td><code>MatchConfig</code></td><td><code>newMatch</code>, <code>endGame</code> (attract flips <code>mode</code>)</td><td>Normalized copy of the requested match.</td></tr>
+<tr><td><code>phase</code>, <code>phaseTime</code></td><td><code>GamePhase</code>, s</td><td><code>setPhase()</code> resets the timer; <code>update()</code> advances it</td><td>Current phase and seconds spent in it.</td></tr>
+<tr><td><code>paused</code></td><td>boolean</td><td><code>setPaused()</code></td><td><code>update()</code> is a no-op while true.</td></tr>
+<tr><td><code>round</code></td><td>number</td><td><code>startGame</code></td><td>Always 1 (one game = one battlefield).</td></tr>
+<tr><td><code>turn</code></td><td>number</td><td><code>beginTurn</code></td><td>1-based; 0 during the intro.</td></tr>
+<tr><td><code>activePlayer</code></td><td><code>PlayerIndex</code></td><td><code>beginTurn</code></td><td>Whose turn it is.</td></tr>
+<tr><td><code>biome</code>, <code>seed</code></td><td><code>BiomeId</code>, u32</td><td><code>startGame</code></td><td>Resolved battlefield and per-game seed.</td></tr>
+<tr><td><code>wind</code></td><td>number</td><td><code>beginTurn</code></td><td>In [-10, 10], biome-scaled, rounded to 0.1; positive blows right.</td></tr>
+<tr><td><code>gravity</code></td><td>px/s&sup2;</td><td><code>startGame</code></td><td><code>GRAVITY</code> (520) &times; <code>biome.gravityScale</code>.</td></tr>
+<tr><td><code>terrain</code></td><td><code>Terrain</code></td><td>replaced per game; edited in place</td><td>A <b>new object</b> each game: the renderer detects a new battlefield by identity.</td></tr>
+<tr><td><code>tanks</code></td><td><code>[TankState, TankState]</code></td><td>sim</td><td>The two tank objects are created once and reset in place.</td></tr>
+<tr><td><code>projectiles</code>, <code>hazards</code>, <code>crates</code></td><td>arrays</td><td>sim</td><td>Mutated in place; dead entries removed by allocation-free <code>compact()</code>.</td></tr>
+<tr><td><code>bodies</code></td><td><code>GravityBody[]</code></td><td><code>startGame</code></td><td>Fixed for the whole game; <code>[]</code> in classic games.</td></tr>
+<tr><td><code>matchWinner</code></td><td><code>PlayerIndex | null</code></td><td><code>endGame</code></td><td>Higher score; <code>null</code> = draw or undecided.</td></tr>
+<tr><td><code>cpuThinking</code></td><td>boolean</td><td><code>beginTurn</code>, <code>fireActive</code></td><td>True while a CPU plans and animates its aim.</td></tr>
+<tr><td><code>nextId</code></td><td>number</td><td><code>spawnProjectile</code>, <code>spawnHazard</code>, crate spawn</td><td>Monotonic id source shared by all three entity kinds.</td></tr>
+</tbody>
+</table>
+
+<div class="callout tip"><b>Stable identity, reset in place.</b> <code>startGame()</code> clears arrays with <code>length = 0</code> and resets
+each <code>TankState</code> field by field instead of allocating new objects. Renderers that hold a reference to
+<code>state.tanks[0]</code> stay valid across games. Only <code>terrain</code> (and <code>bodies</code>) are replaced, and that change of
+identity is the documented "new battlefield" signal.</div>
+
+<h3 id="dm-tank">Tanks: <code>TankState</code> and <code>TankStats</code></h3>
+
+<p>A tank is a pose (contact point and tilt), an aim (angle and power), score-mode counters, resources, and animation drivers the
+renderer reads. Tanks are never destroyed: <code>alive</code> is always true in score mode and kept only for renderer compatibility.</p>
+
+<table class="data">
+<thead><tr><th>Group</th><th>Fields</th><th>Units and conventions</th></tr></thead>
+<tbody>
+<tr><td>Identity and pose</td><td><code>index</code>, <code>x</code>, <code>y</code>, <code>tilt</code></td><td>(x, y) is the bottom centre of the treads in world px (y down). <code>tilt</code> in radians, clockwise positive, clamped to &plusmn;<code>MAX_TILT</code> 0.8.</td></tr>
+<tr><td>Falling</td><td><code>vy</code>, <code>airborne</code>, <code>fallStartY</code></td><td><code>vy</code> px/s, positive down. Fall distance = landing y &minus; <code>fallStartY</code>.</td></tr>
+<tr><td>Aim</td><td><code>angle</code>, <code>power</code></td><td>Degrees, world-absolute (0 = right, 90 = up, 180 = left), clamped 0..180; power 0..100. Both rounded to 0.1.</td></tr>
+<tr><td>Score mode</td><td><code>score</code>, <code>damageTaken</code>, <code>shield</code></td><td><code>score</code> = damage the rival has taken; <code>shield</code> absorbs first (cap <code>AEGIS_CAP</code> 60).</td></tr>
+<tr><td>Resources</td><td><code>fuel</code>, <code>weapon</code>, <code>ammo</code></td><td><code>fuel</code> starts at <code>FUEL_PER_GAME</code> 600 px of driving. <code>ammo</code> maps every <code>WeaponId</code> to shots left (1 each at start).</td></tr>
+<tr><td>Animation drivers</td><td><code>moveDir</code>, <code>treadPhase</code>, <code>recoil</code>, <code>hitFlash</code></td><td><code>recoil</code> decays 1 &rarr; 0 over 0.5 s, <code>hitFlash</code> over 0.4 s.</td></tr>
+<tr><td>Stats</td><td><code>stats: { shots, hits, damageDealt, skillPoints, bestShot }</code></td><td><code>hits</code> counts once per shot per rival; self-damage never counts. <code>skillPoints</code> is the total skill bonus; <code>bestShot</code> is the best per-shot bonus total with its kinds (or null). <code>score</code> = damage points scored + <code>skillPoints</code>.</td></tr>
+</tbody>
+</table>
+
+<h4 id="dm-tank-geometry">Tank geometry: the points every layer agrees on</h4>
+
+<p><code>src/core/geometry.ts</code> derives all tank reference points from <code>(x, y, tilt)</code> so the barrel the renderer draws,
+the muzzle the shell leaves and the circle a direct hit tests are the same. Sim dimensions are the art's base units &times;
+<code>TANK_SCALE</code> (1.3).</p>
+
+<figure>
+<svg viewBox="0 0 780 300" role="img" aria-labelledby="dm-geo-t" style="max-width:100%;height:auto">
+  <title id="dm-geo-t">Tank reference points drawn at 3x scale</title>
+  <defs>
+    <marker id="dm-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9fb4d8"/></marker>
+  </defs>
+  <rect x="0" y="0" width="780" height="300" fill="#0b1020" rx="10"/>
+  <line x1="40" y1="250" x2="420" y2="250" stroke="#6b5a3e" stroke-width="3"/>
+  <rect x="40" y="250" width="380" height="36" fill="#3a2f22" opacity="0.7"/>
+  <circle cx="220" cy="203" r="82" fill="#ff7448" fill-opacity="0.08" stroke="#ff7448" stroke-dasharray="6 5"/>
+  <rect x="111" y="164" width="218" height="86" rx="14" fill="#3fc1ff" fill-opacity="0.18" stroke="#3fc1ff" stroke-width="2"/>
+  <line x1="220" y1="168" x2="314" y2="74" stroke="#e6edf7" stroke-width="7" stroke-linecap="round"/>
+  <g fill="#ffd28a">
+    <circle cx="144" cy="250" r="4"/><circle cx="182" cy="250" r="4"/><circle cx="220" cy="250" r="4"/><circle cx="258" cy="250" r="4"/><circle cx="296" cy="250" r="4"/>
+  </g>
+  <circle cx="220" cy="250" r="7" fill="none" stroke="#fff" stroke-width="2"/>
+  <circle cx="220" cy="203" r="5" fill="#ff7448"/>
+  <circle cx="220" cy="168" r="5" fill="#a6ff6e"/>
+  <circle cx="314" cy="74" r="6" fill="#ffe66d"/>
+  <path d="M262 168 A42 42 0 0 0 250 138" fill="none" stroke="#ffe66d" stroke-width="1.5"/>
+  <text x="268" y="160" fill="#ffe66d" font-size="12">angle</text>
+  <line x1="350" y1="250" x2="350" y2="168" stroke="#9fb4d8" marker-start="url(#dm-arr)" marker-end="url(#dm-arr)"/>
+  <text x="356" y="214" fill="#9fb4d8" font-size="11">27.3</text>
+  <line x1="111" y1="268" x2="329" y2="268" stroke="#9fb4d8" marker-start="url(#dm-arr)" marker-end="url(#dm-arr)"/>
+  <text x="196" y="282" fill="#9fb4d8" font-size="11">2 x 36.4</text>
+  <g font-size="12.5" fill="#cdd6f4">
+    <text x="440" y="60"><tspan fill="#ffe66d">&#9679;</tspan> muzzlePoint(): pivot + BARREL_LENGTH 44.2</text>
+    <text x="440" y="90"><tspan fill="#a6ff6e">&#9679;</tspan> turretPivot(): TURRET_PIVOT_HEIGHT 27.3</text>
+    <text x="440" y="120"><tspan fill="#ff7448">&#9679;</tspan> tankCenter(): TANK_CENTER_HEIGHT 15.6</text>
+    <text x="440" y="150"><tspan fill="#ff7448">&#9711;</tspan> direct-hit circle TANK_HIT_RADIUS 27.3</text>
+    <text x="440" y="180"><tspan fill="#ffffff">&#9711;</tspan> (x, y): tread contact point</text>
+    <text x="440" y="210"><tspan fill="#ffd28a">&#9679;</tspan> TREAD_OFFSETS: &#177;0.7, &#177;0.35, 0 x half-width</text>
+    <text x="440" y="240"><tspan fill="#3fc1ff">&#9632;</tspan> hull: TANK_HALF_WIDTH 36.4, height 28.6</text>
+  </g>
+</svg>
+<figcaption>Reference points at tilt 0 (drawn 3&times;). With tilt, <code>hullPoint(tank, h)</code> rotates the hull-space offset
+<code>(along, -h)</code> by <code>tilt</code>: <code>x + along&middot;cos + h&middot;sin</code>, <code>y + along&middot;sin &minus; h&middot;cos</code>.
+Muzzle velocity is <code>(cos a, &minus;sin a) &middot; powerToSpeed(power)</code> with
+<code>powerToSpeed(p) = 170 + 950&middot;p/100</code> px/s.</figcaption>
+</figure>
+
+<h3 id="dm-entities">Transient entities</h3>
+
+<div class="cards">
+  <div class="card"><h4 id="dm-card-projectile"><code>ProjectileState</code></h4>
+    <p><code>id, weapon, owner, x, y, vx, vy, age, mode, bounces, fragment, rotation, data</code>. <code>mode</code> is a string tag:
+    <code>'ballistic'</code>, <code>'beacon'</code> (sunbeam, blink), <code>'star'</code> (starfall starlets, firework stars),
+    <code>'homing'</code> (seeker after lock-on), <code>'drill'</code> (burrower underground).</p></div>
+  <div class="card"><h4 id="dm-card-hazard"><code>HazardState</code></h4>
+    <p><code>id, kind, weapon, owner, x, y, vx, vy, age, life, radius, data</code>. <code>kind</code> is one of
+    <code>'lava' | 'tesla' | 'singularity' | 'beam' | 'quake'</code>. <code>radius</code> is overloaded per kind: void radius,
+    beam half-width, lava blob size, quake front distance.</p></div>
+  <div class="card"><h4 id="dm-card-crate"><code>CrateState</code></h4>
+    <p><code>id, x, y, vy, weapon, amount, landed, parachute, sway, age</code>. <code>y</code> is the crate's bottom edge.
+    <code>amount</code> &le; 0 marks it for removal (<code>compactCrates</code>).</p></div>
+  <div class="card"><h4 id="dm-card-body"><code>GravityBody</code></h4>
+    <p><code>id, kind, x, y, radius, mu, seed, ring, tilt</code>. <code>kind</code> is
+    <code>'planet' | 'gasGiant' | 'moon' | 'blackHole'</code>; <code>mu</code> in px&sup3;/s&sup2;. Fixed for the whole game.</p></div>
+</div>
+
+<h4 id="dm-scratch">The <code>data</code> scratch bag</h4>
+
+<p>Projectiles and hazards carry <code>data: Record&lt;string, number&gt;</code> for per-behaviour state, so the record types stay
+small and uniform. Every key in use, from <code>src/sim/weapons.ts</code>:</p>
+
+<table class="data">
+<thead><tr><th>Owner</th><th>Key</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>any projectile or hazard</td><td><code>dead</code></td><td><code>1</code> = remove at the next <code>compact()</code>. Set by <code>kill()</code>; also set at birth when <code>MAX_PROJECTILES</code> is reached.</td></tr>
+<tr><td>projectile</td><td><code>apex</code></td><td><code>1</code> once <code>onApex()</code> ran (splits, seeker lock-on).</td></tr>
+<tr><td>projectile</td><td><code>sling</code></td><td>Bit mask of bodies already announced by <code>slingshot</code> (bit <i>i</i> = body index <i>i</i>, up to 30). Fragments inherit it; renderers turn the trail gold once it is non-zero.</td></tr>
+<tr><td>projectile</td><td><code>v0</code></td><td>Launch speed, set for every fired shell. The Comet's tail length and impact scale use <code>speed / v0</code>.</td></tr>
+<tr><td>projectile</td><td><code>impactScale</code></td><td>The Comet's damage multiplier, <code>clamp(impact speed / v0, 0.6, 2.4)</code>, written just before its blast.</td></tr>
+<tr><td>firework star</td><td><code>fuse</code>, <code>hue</code></td><td>Burst time (0.5 s &times; 0.85..1.15) and render hue. Starlets also get <code>hue</code>.</td></tr>
+<tr><td>seeker</td><td><code>homeT</code></td><td>Seconds of homing (turn rate grows with it).</td></tr>
+<tr><td>burrower</td><td><code>drilled</code>, <code>carveAcc</code>, <code>cx</code>, <code>cy</code></td><td>Distance drilled, distance since the last carve, last carve point.</td></tr>
+<tr><td>lava</td><td><code>st</code>, <code>t0</code>, <code>t1</code></td><td>0 airborne / 1 sliding; per-tank burn tick timers.</td></tr>
+<tr><td>tesla</td><td><code>pulses</code>, <code>next</code></td><td>Pulses fired and next pulse time.</td></tr>
+<tr><td>singularity</td><td><code>carved</code></td><td>Radius already carved.</td></tr>
+<tr><td>beam</td><td><code>surface</code>, <code>bottom</code>, <code>carved</code>, <code>fired</code>, <code>ended</code>, <code>hit0</code>, <code>hit1</code></td><td>Trench geometry, phase flags and once-per-tank damage flags.</td></tr>
+<tr><td>quake</td><td><code>front</code>, <code>steps</code></td><td>Front distance and eruptions done.</td></tr>
+</tbody>
+</table>
+
+<h4 id="dm-lifecycle">Entity lifecycle</h4>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --&gt; Spawned : spawnProjectile / spawnHazard (id = nextId++)
+  Spawned --&gt; BornDead : over MAX_PROJECTILES (64), data.dead = 1
+  Spawned --&gt; Rejected : spawnHazard over MAX_HAZARDS (64) or MAX_LAVA (48), returns null
+  Spawned --&gt; Active : pushed into state array
+  Active --&gt; Active : updateProjectile / updateHazard each substep
+  Active --&gt; Dead : kill() sets data.dead = 1
+  Active --&gt; Dead : forceResolve() at flight timeout
+  Dead --&gt; [*] : compact() at end of the substep loop
+  BornDead --&gt; [*] : never simulated
+  Rejected --&gt; [*]
+</pre>
+<figcaption>Removal is deferred: behaviours only flag <code>data.dead</code>, and <code>compact()</code> (a stable, in-place, allocation-free
+filter) runs after the whole array was iterated. That is why splitting projectiles can safely <code>push</code> fragments while the loop
+runs: <code>substep()</code> iterates only the first <code>n0</code> entries, so fragments start moving on the next substep.</figcaption>
+</figure>
+
+<h3 id="dm-er">Entity-relationship view</h3>
+
+<figure>
+<pre class="mermaid">
+erDiagram
+  MATCH_CONFIG ||--|{ PLAYER_CONFIG : "players (2)"
+  GAME_STATE ||--|| MATCH_CONFIG : config
+  GAME_STATE ||--|| TERRAIN : terrain
+  GAME_STATE ||--|{ TANK_STATE : "tanks (2)"
+  GAME_STATE ||--o{ PROJECTILE_STATE : projectiles
+  GAME_STATE ||--o{ HAZARD_STATE : hazards
+  GAME_STATE ||--o{ CRATE_STATE : crates
+  GAME_STATE ||--o{ GRAVITY_BODY : bodies
+  GAME_STATE }o--|| BIOME_DEF : biome
+  TANK_STATE ||--|| TANK_STATS : stats
+  TANK_STATE }o--|| WEAPON_DEF : "selected weapon"
+  TANK_STATE ||--|{ AMMO_ENTRY : ammo
+  AMMO_ENTRY }o--|| WEAPON_DEF : weaponId
+  PROJECTILE_STATE }o--|| WEAPON_DEF : weapon
+  PROJECTILE_STATE }o--|| TANK_STATE : owner
+  HAZARD_STATE }o--|| WEAPON_DEF : weapon
+  HAZARD_STATE }o--|| TANK_STATE : owner
+  CRATE_STATE }o--|| WEAPON_DEF : contents
+  TANK_STATE {
+    int index PK
+    float x
+    float y
+    float angle
+    float power
+    int score
+    int shield
+    float fuel
+  }
+  PROJECTILE_STATE {
+    int id PK
+    string weapon FK
+    int owner FK
+    string mode
+    float age
+  }
+  HAZARD_STATE {
+    int id PK
+    string kind
+    int owner FK
+    float life
+  }
+  CRATE_STATE {
+    int id PK
+    string weapon FK
+    int amount
+    bool landed
+  }
+  GRAVITY_BODY {
+    int id PK
+    string kind
+    float radius
+    float mu
+  }
+  WEAPON_DEF {
+    string id PK
+    string category
+    int damage
+    int radius
+  }
+</pre>
+<figcaption>The same model as a relational sketch. <code>owner</code> is a <code>PlayerIndex</code> foreign key into <code>tanks</code>;
+<code>weapon</code> is a <code>WeaponId</code> key into the static <code>WEAPONS</code> table. Projectile, hazard and crate ids share one
+sequence (<code>nextId</code>), so an id is unique across all three kinds within a game.</figcaption>
+</figure>
+
+<h3 id="dm-static">Static definition tables</h3>
+
+<p>Three read-only tables parameterize the whole game. They are pure data with no behaviour: the simulation, renderers and audio all key
+their own code by the same ids.</p>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class WeaponDef {
+    +id: WeaponId
+    +name, tagline, description: string
+    +category: WeaponCategory
+    +ammo: number
+    +damage: number
+    +radius: number
+    +color, glow: hex string
+    +projectile: style, size, trail, spin
+    +gravityScale: number
+    +windScale: number
+    +explosion: ExplosionKind
+    +sound: SoundProfile
+    +instant: boolean
+    +inCrates: boolean
+    +aiWeight: number
+    +params: readonly map
+  }
+  class BiomeDef {
+    +id: BiomeId
+    +name, tagline: string
+    +timeOfDay: day, sunset, night
+    +celestial: sun, planet, moon, none
+    +space: boolean optional
+    +gravityScale: number
+    +windScale: number
+    +terrain: TerrainSpec
+    +ambient: AmbientKind
+    +palette: BiomePalette
+    +grade: ColorGrade
+  }
+  class TerrainSpec {
+    +style: TerrainStyle
+    +base: number
+    +amplitude: number
+    +roughness: number
+    +surfaceDepth: number
+  }
+  class BiomePalette {
+    +sky: 3 colours
+    +far: 3 colours
+    +surface, surfaceDark
+    +strata: 4 colours
+    +bedrock, rim, scorch
+    +accent, ambientLight
+  }
+  class ColorGrade {
+    +lift, gamma, gain: RGB
+    +saturation, contrast: number
+    +vignette: number
+    +bloom, bloomThreshold: number
+  }
+  class Settings {
+    +masterVolume: 0..1
+    +sfxVolume: 0..1
+    +musicVolume: 0..1
+    +quality: Quality or auto
+    +postFx: boolean
+    +screenShake: 0..1
+    +reducedMotion: boolean
+    +aimGuide: off, short, full
+    +showFps: boolean
+    +playerName: string
+  }
+  BiomeDef *-- TerrainSpec
+  BiomeDef *-- BiomePalette
+  BiomeDef *-- ColorGrade
+  note for WeaponDef "WEAPONS: Record of WeaponId to WeaponDef, src/core/weapons.ts"
+  note for BiomeDef "BIOMES, BIOME_IDS, SPACE_BIOME_IDS, src/core/biomes.ts"
+  note for Settings "DEFAULT_SETTINGS, sanitizeSettings, src/core/settings.ts"
+</pre>
+<figcaption>The sim reads only a small slice of these: from <code>WeaponDef</code> the <code>damage</code>, <code>radius</code>,
+<code>gravityScale</code>, <code>windScale</code>, <code>instant</code>, <code>inCrates</code>, <code>aiWeight</code>,
+<code>projectile.style</code> (beacon mode) and <code>params</code>; from <code>BiomeDef</code> the <code>gravityScale</code>,
+<code>windScale</code>, <code>space</code>, <code>terrain</code> and the palette colours used to paint soil. <code>Settings</code> is never
+read by the sim at all.</figcaption>
+</figure>
+
+<h4 id="dm-biome-physics">Biome physics parameters</h4>
+
+<table class="data">
+<thead><tr><th><code>BiomeId</code></th><th>Family</th><th><code>gravityScale</code></th><th>Effective g (px/s&sup2;)</th><th><code>windScale</code></th><th>Terrain style</th><th>base / amplitude / roughness</th></tr></thead>
+<tbody>
+<tr><td><code>verdant</code></td><td>classic</td><td>1</td><td>520</td><td>1</td><td><code>hills</code></td><td>0.60 / 150 / 0.40</td></tr>
+<tr><td><code>dunes</code></td><td>classic</td><td>1</td><td>520</td><td>1</td><td><code>dunes</code></td><td>0.60 / 150 / 0.35</td></tr>
+<tr><td><code>frost</code></td><td>classic</td><td>1</td><td>520</td><td>1.2</td><td><code>peaks</code></td><td>0.56 / 210 / 0.60</td></tr>
+<tr><td><code>cinder</code></td><td>classic</td><td>1.05</td><td>546</td><td>0.9</td><td><code>rift</code></td><td>0.60 / 190 / 0.55</td></tr>
+<tr><td><code>lunar</code></td><td>classic</td><td>0.62</td><td>322.4</td><td>0 (no wind)</td><td><code>craters</code></td><td>0.62 / 110 / 0.30</td></tr>
+<tr><td><code>nebula</code></td><td>space</td><td>0.2</td><td>104</td><td>0</td><td><code>islands</code></td><td>0.70 / 95 / 0.45</td></tr>
+<tr><td><code>galaxy</code></td><td>space</td><td>0.2</td><td>104</td><td>0</td><td><code>islands</code></td><td>0.70 / 115 / 0.45</td></tr>
+</tbody>
+</table>
+
+<h4 id="dm-settings">Settings persistence</h4>
+
+<p><code>Settings</code> is presentation-only and lives in <code>localStorage</code> under <code>crater-clash:settings:v1</code>.
+<code>sanitizeSettings()</code> treats stored JSON as untrusted: every number is clamped to [0, 1] (non-finite values fall back to the
+default), enums are whitelisted, and <code>playerName</code> is trimmed to 16 characters.</p>
+
+<table class="data">
+<thead><tr><th>Field</th><th>Default</th><th>Validation</th></tr></thead>
+<tbody>
+<tr><td><code>masterVolume</code> / <code>sfxVolume</code> / <code>musicVolume</code></td><td>0.8 / 0.9 / 0.45</td><td><code>unit()</code>: finite number clamped to 0..1</td></tr>
+<tr><td><code>quality</code></td><td><code>'auto'</code></td><td><code>'low' | 'medium' | 'high' | 'auto'</code></td></tr>
+<tr><td><code>postFx</code></td><td><code>true</code></td><td>boolean</td></tr>
+<tr><td><code>screenShake</code></td><td>1</td><td>0..1</td></tr>
+<tr><td><code>reducedMotion</code></td><td><code>false</code></td><td>boolean; first run honours <code>prefers-reduced-motion</code></td></tr>
+<tr><td><code>aimGuide</code></td><td><code>'short'</code></td><td><code>'off' | 'short' | 'full'</code></td></tr>
+<tr><td><code>showFps</code></td><td><code>false</code></td><td>boolean</td></tr>
+<tr><td><code>playerName</code></td><td><code>'You'</code></td><td>string, trimmed, max 16 chars, empty falls back</td></tr>
+</tbody>
+</table>
+
+<h3 id="dm-phases">The phase state machine</h3>
+
+<p><code>GamePhase = 'intro' | 'aiming' | 'flight' | 'settle' | 'turnEnd' | 'matchOver'</code>. Transitions happen in
+<code>Game.phaseLogic()</code> (run at the end of every <code>update()</code>) and in <code>beginTurn()</code>, <code>fireActive()</code>,
+<code>nextTurn()</code>, <code>forceResolve()</code> and <code>endGame()</code>.</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  state "settle (endTimer running)" as countdown
+  [*] --&gt; intro : startGame, emits matchStart + roundStart
+  intro --&gt; aiming : INTRO_TIME 2.2 s and tanks at rest (beginTurn)
+  intro --&gt; aiming : INTRO_TIME + 4 s, forceGround then beginTurn
+  aiming --&gt; flight : fireActive spawns a projectile
+  aiming --&gt; settle : fireActive with an instant weapon (aegis)
+  flight --&gt; settle : no projectiles and no hazards
+  flight --&gt; settle : FLIGHT_TIMEOUT 15 s (28 s gravity), forceResolve
+  settle --&gt; turnEnd : quiet, SETTLE_MIN_TIME 0.55 s, shots remain
+  settle --&gt; countdown : quiet and no shots remain (endTimer = 0)
+  countdown --&gt; settle : a crate was collected, shots remain again
+  countdown --&gt; matchOver : GAME_OVER_DELAY 0.7 s (endGame)
+  countdown --&gt; intro : attract, ATTRACT_NEXT_GAME_DELAY 4 s, next game
+  turnEnd --&gt; aiming : TURN_END_TIME 0.45 s, nextTurn
+  turnEnd --&gt; settle : nextTurn finds nobody with shots
+  matchOver --&gt; [*]
+</pre>
+<figcaption>"Quiet" means: the terrain is not settling, both tanks are grounded and not teetering (<code>tanksAtRest()</code>), and no
+crate without a parachute is still falling. If the field is not quiet after <code>SETTLE_TIMEOUT</code> (9 s), <code>forceGround()</code>
+finishes the collapse and puts everything down. During <code>aiming</code>, a tank that stays unsettled for
+<code>AIM_UNSETTLED_LIMIT</code> (6 s) is also forced down.</figcaption>
+</figure>
+
+<h3 id="dm-events">The event system</h3>
+
+<p>Events are <b>facts about what happened</b>, never commands. The simulation emits them synchronously, inside the very call that
+caused them, so when a handler runs the state already reflects the change (for example on <code>damage</code>, the scorer's
+<code>score</code> already equals <code>scoreAfter</code>). <code>GameEvent</code> is a discriminated union on <code>type</code>; helper
+types give typed narrowing:</p>
+
+<pre><code class="language-ts">export type GameEventType = GameEvent['type'];
+export type GameEventOf&lt;T extends GameEventType&gt; = Extract&lt;GameEvent, { type: T }&gt;;
+export type GameEventHandler = (event: GameEvent) =&gt; void;
+/** What dealt a damage instance. */
+export type DamageSource = WeaponId | 'fall';</code></pre>
+
+<h4 id="dm-eventbus">EventBus internals (<code>src/core/events.ts</code>)</h4>
+
+<pre><code class="language-ts">export class EventBus {
+  private handlers: GameEventHandler[] = [];
+
+  /** Subscribe to all events; returns an unsubscribe function. */
+  on(handler: GameEventHandler): () =&gt; void {
+    this.handlers.push(handler);
+    return () =&gt; {
+      const i = this.handlers.indexOf(handler);
+      if (i &gt;= 0) this.handlers.splice(i, 1);
+    };
+  }
+
+  /** Dispatch synchronously. A throwing handler is logged and never breaks the simulation. */
+  emit(event: GameEvent): void {
+    for (const handler of this.handlers.slice()) {
+      try {
+        handler(event);
+      } catch (error) {
+        console.error('[events] handler failed for', event.type, error);
+      }
+    }
+  }
+
+  clear(): void {
+    this.handlers.length = 0;
+  }
+}</code></pre>
+
+<div class="cards">
+  <div class="card"><h4 id="dm-bus-copy">Snapshot iteration</h4><p><code>handlers.slice()</code> means a handler may subscribe or
+  unsubscribe during dispatch without skipping or double-calling anyone in the current emit.</p></div>
+  <div class="card"><h4 id="dm-bus-isolation">Fault isolation</h4><p>Each call is wrapped in <code>try/catch</code>. A broken particle effect
+  can never abort <code>Game.update()</code> halfway through a substep and corrupt state.</p></div>
+  <div class="card"><h4 id="dm-bus-sync">Synchronous, re-entrant</h4><p>No queue: an <code>explosion</code> handler runs before the blast
+  carves the terrain, and the <code>damage</code> events of that blast are emitted after it returns. Order is causal order.</p></div>
+  <div class="card"><h4 id="dm-bus-single">One subscriber in production</h4><p><code>main.ts</code> registers a single
+  <code>onEvent</code> with <code>game.events.on(onEvent)</code> and fans out in a fixed order. Tests subscribe their own recorders.</p></div>
+</div>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph SIM["Simulation (inside Game.update or a GameApi call)"]
+    E1["Game.emit(e)"]
+    E2["weapons.ts ctx.emit(e)"]
+  end
+  E1 &amp; E2 --&gt; BUS["EventBus.emit(e)&lt;br/&gt;for h of handlers.slice()&lt;br/&gt;try h(e) catch log"]
+  BUS --&gt; ON["onEvent(e) in main.ts"]
+  ON --&gt; RS{"e.type === 'roundStart'?"}
+  RS -- yes --&gt; ORS["1. onRoundStart(state)&lt;br/&gt;renderer.onRoundStart, hud.reset, ?weapon= override, battle music"]
+  RS -- no --&gt; R
+  ORS --&gt; R["2. renderer.handleEvent&lt;br/&gt;Fx, EntityRenderer, BodyRenderer, then RendererCore switch"]
+  R --&gt; AU["3. audio.handleEvent&lt;br/&gt;exhaustive switch (never)"]
+  AU --&gt; HU["4. hud.handleEvent"]
+  HU --&gt; ME["5. menus.handleEvent&lt;br/&gt;and MatchOverScreen.track"]
+  ME --&gt; SH["6. shell logic for matchOver&lt;br/&gt;results timer, winner focus, music"]
+</pre>
+<figcaption>The fan-out order is fixed and meaningful: <code>onRoundStart</code> must rebuild renderer caches <em>before</em>
+<code>renderer.handleEvent</code> sees the same <code>roundStart</code>, so its terrain-identity check finds the new bitmap already
+uploaded. <code>AudioEngine.handleEvent</code> assigns the event to <code>never</code> in its <code>default</code> branch, so adding an
+event type without a sound case is a compile error.</figcaption>
+</figure>
+
+<h4 id="dm-event-catalog">Event catalog</h4>
+
+<p>All 33 variants, in declaration order. "Consumers" lists the modules whose <code>handleEvent</code> switches on the type
+(Fx = <code>src/render/fx/events.ts</code>, Entities = <code>EntityRenderer</code>, Core = <code>RendererCore</code>,
+Bodies = <code>BodyRenderer</code>, Results = <code>MatchOverScreen</code>, Shell = <code>main.ts</code>). <b>Audio handles every
+event</b> and is omitted from the column.</p>
+
+<table class="data">
+<thead><tr><th>type</th><th>Emitted when (where)</th><th>Payload</th><th>Consumers</th></tr></thead>
+<tbody>
+<tr><td><code>matchStart</code></td><td>Every <code>startGame()</code>, incl. each chained attract game</td><td><code>config</code></td><td>Entities, Menus, Results</td></tr>
+<tr><td><code>roundStart</code></td><td>Right after <code>matchStart</code>; terrain, tanks and ammo are in place</td><td><code>round</code> (1), <code>biome</code>, <code>seed</code></td><td>Shell, Core, Entities, Fx, HUD</td></tr>
+<tr><td><code>tankLanded</code></td><td><code>land()</code>: touchdown after the intro drop (always) or a fall of &ge; <code>MIN_LANDING_EVENT</code> 8 px; <code>teleport()</code> also emits one with distance 0</td><td><code>player, x, y, fallDistance, damage, intro</code></td><td>Fx</td></tr>
+<tr><td><code>turnStart</code></td><td><code>beginTurn()</code></td><td><code>player, turn, wind, previousWind, shotsLeft</code></td><td>Core, Fx, HUD</td></tr>
+<tr><td><code>turnSkip</code></td><td><code>nextTurn()</code>: the player due next has no shots (crate bonus case)</td><td><code>player</code> (the skipped one)</td><td>HUD</td></tr>
+<tr><td><code>weaponSelect</code></td><td><code>pickWeapon()</code> from select, cycle or a CPU plan</td><td><code>player, weapon</code></td><td>HUD</td></tr>
+<tr><td><code>drive</code></td><td><code>setMoveDir()</code> when moving starts or stops</td><td><code>player, moving</code></td><td>HUD</td></tr>
+<tr><td><code>fire</code></td><td><code>fireActive()</code>, also for instant utilities</td><td><code>player, weapon, x, y</code> (muzzle), <code>angle, power</code></td><td>Core, Fx, HUD, Results</td></tr>
+<tr><td><code>lastShot</code></td><td>Right after the <code>fire</code> that leaves both arsenals empty (once, guarded by <code>lastShotAnnounced</code>)</td><td><code>player, weapon</code></td><td>Fx, HUD</td></tr>
+<tr><td><code>utility</code></td><td><code>applyUtility()</code> (aegis), then <code>shieldUp</code></td><td><code>player, weapon, x, y, amount</code></td><td>Fx, HUD</td></tr>
+<tr><td><code>split</code></td><td>Trident or starfall at the apex; fireworks when its stars fly out</td><td><code>weapon, x, y, count</code></td><td>Entities, Fx</td></tr>
+<tr><td><code>bounce</code></td><td>Each skipstone skip or ricochet rebound</td><td><code>weapon, x, y, speed</code></td><td>Entities, Fx</td></tr>
+<tr><td><code>drill</code></td><td>Burrower starts / ends tunnelling (<code>'end'</code> precedes its explosion)</td><td><code>phase, x, y</code></td><td>Entities, Fx</td></tr>
+<tr><td><code>lockOn</code></td><td>Seeker switches to <code>'homing'</code> at the apex</td><td><code>x, y, target</code></td><td>Fx</td></tr>
+<tr><td><code>explosion</code></td><td>Every blast, before its damage; earthmaker uses kind <code>'dirt'</code>, sunbeam <code>'beam'</code></td><td><code>weapon, kind, x, y, radius, owner, primary</code></td><td>Core, Fx, HUD</td></tr>
+<tr><td><code>bodyImpact</code></td><td>Gravity Well: a projectile is absorbed by a body</td><td><code>bodyId, kind, x, y, weapon, owner</code></td><td>Bodies, Fx, HUD</td></tr>
+<tr><td><code>slingshot</code></td><td>Gravity Well: first entry within <code>SLINGSHOT_RANGE</code> &times; radius, once per body per projectile</td><td><code>bodyId, x, y, speed</code></td><td>Bodies, Entities, Fx</td></tr>
+<tr><td><code>mound</code></td><td>Earthmaker heap raised; cooled lava blob (radius 3)</td><td><code>x, y, radius</code></td><td>Fx, HUD</td></tr>
+<tr><td><code>damage</code></td><td><code>damageTank()</code>, every damage instance</td><td><code>target, amount, absorbed, x, y, weapon, direct, by, scorer, scoreAfter</code></td><td>Fx, HUD, Results</td></tr>
+<tr><td><code>skillShot</code></td><td>Right after a <code>damage</code> the shooter scores against the rival during a shot whose skill record has <code>bonus &gt; 0</code></td><td><code>player, kinds, bonus, points, x, y</code> (<code>kinds</code> repeats <code>'slingshot'</code> once per body; <code>points</code> is already in the score)</td><td>Fx, Audio, HUD, Results</td></tr>
+<tr><td><code>nearMiss</code></td><td>Once per shot: the first blast whose edge passes within 70 px of the rival's hull before the shot has hit them</td><td><code>player, x, y, distance</code></td><td>Fx, Audio</td></tr>
+<tr><td><code>shieldUp</code></td><td>Aegis applied</td><td><code>target, amount</code> (shield total)</td><td>Fx</td></tr>
+<tr><td><code>shieldBreak</code></td><td>A hit depletes a shield (emitted before that hit's <code>damage</code>)</td><td><code>target, x, y</code></td><td>Fx, HUD</td></tr>
+<tr><td><code>lightning</code></td><td>Tesla pulse: one per tank in range plus 2-3 cosmetic ground arcs</td><td><code>x1, y1, x2, y2, target | null</code></td><td>Fx</td></tr>
+<tr><td><code>singularity</code></td><td>Opens on impact; collapses right before its void blast</td><td><code>phase, x, y, radius</code></td><td>Fx</td></tr>
+<tr><td><code>beam</code></td><td>Sunbeam <code>'mark'</code> when planted, <code>'fire'</code> after charge, <code>'end'</code></td><td><code>phase, x, y, halfWidth</code></td><td>Fx</td></tr>
+<tr><td><code>lava</code></td><td>Per droplet <code>'spawn'</code>; <code>'cool'</code> when it hardens</td><td><code>phase, x, y</code></td><td>Fx</td></tr>
+<tr><td><code>quake</code></td><td>Each faultline eruption, before its blast</td><td><code>x, y, step</code></td><td>Fx</td></tr>
+<tr><td><code>teleport</code></td><td><code>Game.teleport()</code> (blink), followed by <code>tankLanded</code></td><td><code>player, fromX, fromY, toX, toY</code></td><td>Entities, Fx, HUD</td></tr>
+<tr><td><code>fizzle</code></td><td>Projectile ends without effect: max age, blink on a tank / off-world, flight timeout; also crates removed at the cutoff</td><td><code>weapon, x, y</code></td><td>Fx, HUD</td></tr>
+<tr><td><code>crate</code></td><td>Supply crate spawns (at <code>turnEnd</code>), lands (every touchdown) or is collected</td><td><code>phase, id, x, y, weapon, amount, by</code></td><td>Entities, Fx, HUD</td></tr>
+<tr><td><code>dirtFall</code></td><td>Terrain collapsing; throttled to one per <code>DIRT_EVENT_INTERVAL</code> 0.125 s</td><td><code>x0, x1, amount</code></td><td>Fx</td></tr>
+<tr><td><code>outOfBounds</code></td><td>Projectile beyond <code>OUT_OF_BOUNDS_MARGIN</code> 220 px left, right or below (and above, in interspace)</td><td><code>weapon, x, y</code></td><td>Fx, HUD</td></tr>
+<tr><td><code>turnEnd</code></td><td>Settle completes and shots remain</td><td><code>player</code></td><td>HUD, Results</td></tr>
+<tr><td><code>matchOver</code></td><td><code>endGame()</code>, never in attract mode</td><td><code>winner | null, scores</code></td><td>Shell, Fx, HUD, Menus, Results</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+mindmap
+  root((GameEvent))
+    Flow
+      matchStart
+      roundStart
+      turnStart
+      turnSkip
+      turnEnd
+      matchOver
+    Player intent
+      weaponSelect
+      drive
+      fire
+      lastShot
+      utility
+    Flight
+      split
+      bounce
+      drill
+      lockOn
+      slingshot
+      bodyImpact
+      fizzle
+      outOfBounds
+    Impact and scoring
+      explosion
+      damage
+      skillShot
+      nearMiss
+      shieldUp
+      shieldBreak
+      tankLanded
+    Hazards
+      lightning
+      singularity
+      beam
+      lava
+      quake
+    World changes
+      mound
+      dirtFall
+      teleport
+      crate
+</pre>
+<figcaption>The 35 event types grouped by what they describe. Flow events drive HUD banners and music; flight and hazard events are
+almost exclusively consumed by FX and audio; <code>damage</code> is the single source of truth for score animations.</figcaption>
+</figure>
+
+<h4 id="dm-cascade">One shot's event cascade</h4>
+
+<p>A Trident fired by player 0. The shell splits at the apex; one fragment hits the rival directly, another lands under the rival's
+treads and the undermined tank falls. Every arrow into <code>Bus</code> is a synchronous <code>emit</code>; the fan-out to presentation
+happens inside that call.</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant In as Input / CPU driver
+  participant G as Game
+  participant W as sim/weapons.ts
+  participant T as Terrain
+  participant Bus as EventBus
+  In-&gt;&gt;G: fire()
+  G-&gt;&gt;G: canControl, fireActive: ammo--, stats.shots++, recoil = 1
+  G-&gt;&gt;Bus: fire {player 0, weapon trident, muzzle x/y, angle, power}
+  G-&gt;&gt;G: spawnProjectile(mode ballistic), setPhase(flight)
+  loop every substep (1/240 s)
+    G-&gt;&gt;W: updateProjectile(ctx, p, h, targets)
+    W-&gt;&gt;W: stepFlight, sweepBodies, sweep (tanks, then terrain)
+  end
+  Note over W: vy crosses from negative to non-negative
+  W-&gt;&gt;G: ctx.spawnProjectile x3 (fragment = true, age inherited)
+  W-&gt;&gt;Bus: split {trident, x, y, count 3}
+  W-&gt;&gt;W: kill(parent)
+  Note over W: fragment A touches the rival hit circle
+  W-&gt;&gt;G: ctx.blast(x, y, 34, 22, directTarget = 1)
+  G-&gt;&gt;Bus: explosion {kind standard, radius 34, primary false}
+  G-&gt;&gt;T: carveCircle(x, y, 34, scorch 1), destabilize columns
+  G-&gt;&gt;G: damageTank(1, 22, direct): shield absorbs first
+  G-&gt;&gt;Bus: damage {target 1, amount, scorer 0, scoreAfter}
+  Note over W: fragment B lands beside the rival
+  W-&gt;&gt;G: ctx.blast(..., directTarget = -1)
+  G-&gt;&gt;Bus: explosion
+  G-&gt;&gt;G: splash: round(D x (0.25 + 0.75 x (1 - max(0, d - 6) / reach)))
+  G-&gt;&gt;Bus: damage {direct false}
+  Note over G: projectiles and hazards empty, phaseLogic sets settle
+  loop every frame while columns are unstable
+    G-&gt;&gt;T: settle(dt)
+    G-&gt;&gt;Bus: dirtFall {x0, x1, amount} (at most every 0.125 s)
+  end
+  G-&gt;&gt;G: tankStep: supportMask is 0, tank 1 airborne, fallBy = 0
+  G-&gt;&gt;Bus: tankLanded {player 1, fallDistance, damage}
+  G-&gt;&gt;Bus: damage {weapon fall, by 0, scorer 0}
+  Note over G: quiet and SETTLE_MIN_TIME 0.55 s reached
+  G-&gt;&gt;Bus: turnEnd {player 0}
+  G-&gt;&gt;G: updateCrates: maybeSpawnCrate (15 percent, gated)
+  opt crate roll succeeds
+    G-&gt;&gt;Bus: crate {phase spawn}
+  end
+  Note over G: TURN_END_TIME 0.45 s later, nextTurn
+  G-&gt;&gt;Bus: turnStart {player 1, turn, wind, previousWind, shotsLeft}
+</pre>
+<figcaption>Things to notice: <code>explosion</code> always precedes the <code>damage</code> it causes; a fall is credited to the shot in
+progress when the fall <em>began</em> (<code>fallBy</code>), and its points still go to the faller's rival; <code>turnEnd</code> and any
+crate spawn happen in the same <code>phaseLogic</code> call; the next <code>turnStart</code> carries freshly drifted wind.</figcaption>
+</figure>
+
+<h4 id="dm-turn-timeline">Turn timeline</h4>
+
+<p>Phase durations for a typical CPU turn, in simulated seconds. CPU sub-stages run inside <code>aiming</code>
+(<code>CPU_PLAN</code> waits 0.25 s, <code>CPU_AIM</code> animates for a random <code>thinkTime</code> of 0.9..1.6 s, <code>CPU_HOLD</code>
+0.22 s); flight and settle depend on the shot.</p>
+
+<figure>
+<pre class="mermaid">
+gantt
+  title One CPU turn (simulated seconds)
+  dateFormat x
+  axisFormat %S.%L
+  section Phase
+  aiming            :ph1, 0, 1700ms
+  flight            :ph2, after ph1, 2600ms
+  settle            :ph3, after ph2, 900ms
+  turnEnd           :ph4, after ph3, 450ms
+  next aiming       :ph5, after ph4, 400ms
+  section CPU stages
+  CPU_PLAN 0.25 s   :c1, 0, 250ms
+  CPU_AIM thinkTime :c2, after c1, 1230ms
+  CPU_HOLD 0.22 s   :c3, after c2, 220ms
+  section Events
+  turnStart         :milestone, m1, 0, 0ms
+  weaponSelect      :milestone, m2, 250, 0ms
+  fire              :milestone, m3, 1700, 0ms
+  explosion and damage :milestone, m4, 4300, 0ms
+  dirtFall          :milestone, m5, 4500, 0ms
+  turnEnd           :milestone, m6, 5200, 0ms
+  turnStart next    :milestone, m7, 5650, 0ms
+</pre>
+<figcaption>Read top to bottom: the phase bar, the CPU driver inside <code>aiming</code>, and when the main events land. Settle can never
+be shorter than <code>SETTLE_MIN_TIME</code> (0.55 s); <code>turnEnd</code> is always exactly <code>TURN_END_TIME</code> (0.45 s).
+A human turn has no time limit in <code>aiming</code>; driving does not end the turn, only firing does.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Phase</th><th>Constant(s)</th><th>Value</th><th>Defined in</th></tr></thead>
+<tbody>
+<tr><td><code>intro</code></td><td><code>INTRO_TIME</code>, <code>INTRO_DROP</code></td><td>2.2 s, tanks drop from 260 px; fallback at +4 s</td><td><code>constants.ts</code>, <code>game.ts</code></td></tr>
+<tr><td><code>aiming</code></td><td><code>AIM_UNSETTLED_LIMIT</code>, <code>CPU_REST_WAIT</code></td><td>6 s, 1.5 s</td><td><code>game.ts</code></td></tr>
+<tr><td><code>flight</code></td><td><code>FLIGHT_TIMEOUT</code>, <code>FLIGHT_TIMEOUT_GRAVITY</code></td><td>15 s, 28 s (= 20 + 8)</td><td><code>game.ts</code></td></tr>
+<tr><td><code>settle</code></td><td><code>SETTLE_MIN_TIME</code>, <code>SETTLE_TIMEOUT</code></td><td>0.55 s, 9 s</td><td><code>constants.ts</code>, <code>game.ts</code></td></tr>
+<tr><td><code>turnEnd</code></td><td><code>TURN_END_TIME</code></td><td>0.45 s</td><td><code>constants.ts</code></td></tr>
+<tr><td>end countdown</td><td><code>GAME_OVER_DELAY</code>, <code>ATTRACT_NEXT_GAME_DELAY</code></td><td>0.7 s, 4 s</td><td><code>constants.ts</code></td></tr>
+</tbody>
+</table>
+
+<h4 id="dm-events-lab">Live lab: the event stream of a real game</h4>
+
+<p>The lab below runs the real <code>Game</code> headless (CPU vs CPU) and prints every event as it is emitted. Watch for the patterns
+described above: <code>matchStart</code> then <code>roundStart</code>; <code>explosion</code> before <code>damage</code>;
+<code>dirtFall</code> bursts after big craters; <code>turnEnd</code> then <code>turnStart</code> with drifting wind.</p>
+
+<div class="lab" data-lab="events"></div>
+
+<h3 id="dm-invariants">Invariants worth remembering</h3>
+
+<div class="callout warn"><b>Do not break these.</b>
+<ul>
+<li>Only <code>src/sim</code> mutates <code>GameState</code>; presentation keeps private caches keyed by entity id.</li>
+<li>Points are conserved: after every <code>damage</code>, <code>tanks[0].score === tanks[1].damageTaken</code> and vice versa
+(shield-absorbed points go to neither).</li>
+<li>Every event payload is plain data (numbers, strings, ids). Handlers must not keep references to state objects from a payload past the
+call, because entities are reused and compacted in place.</li>
+<li>New event types need: the union member in <code>events.ts</code>, an emit site in <code>src/sim</code>, and a case in
+<code>AudioEngine.handleEvent</code> (enforced by the <code>never</code> check).</li>
+<li><code>round</code> is always 1 and <code>alive</code> is always true in score mode; both survive for renderer compatibility.</li>
+</ul>
+</div>
+
+<div class="callout note"><b>Gravity Well interspace.</b> Space biomes use terrain style <code>'islands'</code>: each tank on its own floating
+asteroid, <code>terrain.floor = false</code> and <code>terrain.collapse = false</code>. The arsenal depends on the mode:
+<code>arsenalFor(mode)</code> is <code>WEAPON_ORDER</code> in classic and <code>GRAVITY_WEAPON_ORDER</code> in Gravity Well (the
+<code>comet</code> replaces <code>faultline</code>), and <code>startingAmmo(mode)</code> gives 0 to the other mode's weapon. Every
+<code>WeaponDef</code> carries <code>bodyPull</code>, its gravity weight. Skill-shot bonuses arrive as <code>skillShot</code> events and
+are already included in <code>score</code>; <code>damage.scoreAfter</code> excludes them.</div>
+</section>

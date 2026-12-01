@@ -1,0 +1,597 @@
+<section id="quality" data-title="Quality: tests, harnesses, QA">
+<h2 id="quality-title">Quality engineering: tests, harnesses and QA</h2>
+
+<p class="lead">Crater Clash is verified on four layers. Fast deterministic <b>unit tests</b> run the real simulation in Node with no DOM.
+<b>Sandbox pages</b> exercise one presentation module at a time. <b>Headless-Chrome harnesses</b> drive the real game through
+<code>window.__cc</code>. <b>Screenshot review</b> closes the loop on visuals. Each layer is cheaper and more precise than the one above it,
+so most bugs should be caught as low down as possible.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>7</b><span>test files in <code>tests/</code></span></div>
+  <div class="kpi"><b>~99</b><span><code>node:test</code> cases (incl. one per space biome)</span></div>
+  <div class="kpi"><b>0</b><span>DOM or browser needed for unit tests</span></div>
+  <div class="kpi"><b>5</b><span>maintained Chrome harnesses</span></div>
+  <div class="kpi"><b>60</b><span>one-off <code>qa-*</code> probes</span></div>
+  <div class="kpi"><b>14</b><span>sandbox pages</span></div>
+</div>
+
+<div class="callout note"><b>Counts move.</b> The numbers on this page were counted from the source at the time of writing. Gravity Well
+"interspace" asteroids (<code>src/sim/islands.ts</code>, <code>tests/islands.test.ts</code>), flow lines, the Comet weapon and skill-shot bonuses
+are being added in parallel, so expect test and probe counts to grow. Recount with
+<code>grep -cE "^\s*test\(" tests/*.ts</code>.</div>
+
+<h3 id="quality-pyramid">The test pyramid</h3>
+
+<p>The pyramid is wide at the bottom on purpose. The simulation (<code>src/sim</code>, <code>src/core</code>) is deterministic and DOM-free
+(<code>DESIGN.md</code> §2), so almost every rule of the game can be asserted in milliseconds in Node. Only the things that need pixels,
+audio or a real event loop go up to the browser.</p>
+
+<figure>
+<svg viewBox="0 0 760 420" role="img" aria-labelledby="pyr-t" style="width:100%;max-width:760px;height:auto">
+  <title id="pyr-t">Crater Clash test pyramid</title>
+  <defs>
+    <linearGradient id="pyr-g1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff7448"/><stop offset="1" stop-color="#c2410c"/></linearGradient>
+    <linearGradient id="pyr-g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f59e0b"/><stop offset="1" stop-color="#b45309"/></linearGradient>
+    <linearGradient id="pyr-g3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#22c55e"/><stop offset="1" stop-color="#15803d"/></linearGradient>
+    <linearGradient id="pyr-g4" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#0369a1"/></linearGradient>
+  </defs>
+  <polygon points="380,20 455,110 305,110" fill="url(#pyr-g1)"/>
+  <polygon points="305,110 455,110 530,200 230,200" fill="url(#pyr-g2)"/>
+  <polygon points="230,200 530,200 605,290 155,290" fill="url(#pyr-g3)"/>
+  <polygon points="155,290 605,290 680,390 80,390" fill="url(#pyr-g4)"/>
+  <g font-family="DM Sans, sans-serif" fill="#fff" text-anchor="middle">
+    <text x="380" y="88" font-size="13" font-weight="700">Screens</text>
+    <text x="380" y="150" font-size="15" font-weight="700">Headless playtests</text>
+    <text x="380" y="170" font-size="11">score-game, attract-check, playtest</text>
+    <text x="380" y="240" font-size="15" font-weight="700">Sandbox pages</text>
+    <text x="380" y="260" font-size="11">14 module pages + shot.mjs step files</text>
+    <text x="380" y="335" font-size="16" font-weight="700">Unit tests (node:test, Node type stripping)</text>
+    <text x="380" y="357" font-size="11">game, weapons, ai, terrain, gravity, bodies, islands</text>
+  </g>
+  <g font-family="DM Sans, sans-serif" font-size="11" fill="currentColor">
+    <text x="470" y="60">human review of PNGs in shots/</text>
+    <text x="545" y="150">real Chrome, real renderer, ~minutes</text>
+    <text x="590" y="240">one module, fake neighbours</text>
+    <text x="10" y="410">fast, deterministic, ~20 s for the whole suite</text>
+    <text x="520" y="410">slow, visual, judgement</text>
+  </g>
+  <path d="M40 395 L40 30" stroke="currentColor" stroke-width="1.5" marker-end="url(#pyr-arrow)" opacity=".6"/>
+  <defs><marker id="pyr-arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+  <text x="48" y="40" font-family="DM Sans, sans-serif" font-size="11" fill="currentColor">cost per check, realism</text>
+</svg>
+<figcaption>The four verification layers. Notice that the sim is tested <em>below</em> the browser: the same <code>Game</code> class that
+the browser runs is imported directly by <code>tests/*.test.ts</code> through Node's native TypeScript type stripping, with no build step.</figcaption>
+</figure>
+
+<h4 id="quality-unit-split">Where the unit tests live</h4>
+
+<figure>
+<pre class="mermaid">
+pie showData
+  title node:test cases per file (at time of writing)
+  "game.test.ts" : 30
+  "weapons.test.ts" : 24
+  "terrain.test.ts" : 14
+  "ai.test.ts" : 13
+  "gravity.test.ts" : 13
+  "bodies.test.ts" : 4
+  "islands.test.ts" : 1
+</pre>
+<figcaption>Distribution of test cases. <code>gravity.test.ts</code> has 11 literal tests plus a <code>for</code> loop that registers one
+full CPU-vs-CPU game per entry in <code>SPACE_BIOME_IDS</code> (currently <code>nebula</code> and <code>galaxy</code>), so its count grows
+automatically when a space biome is added.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>File</th><th>Tests</th><th>What it asserts</th></tr></thead>
+<tbody>
+<tr><td><code>tests/game.test.ts</code></td><td>30</td><td>Idle state; <b>fixed timestep</b> (same landing spot at any frame rate); <code>newMatch</code> arsenal, intro drop and wind;
+turn flow <code>fire → flight → settle → turnEnd</code>; control clamping. Scoring: direct hits, splash falloff, self-hits scoring for the rival,
+shields denying points, fall damage. Tank support (slots, spires, bowls). Tanks are never destroyed. Driving, fuel, slopes. Crates (spawn, parachute,
+undermined). A full 34-shot game with one <code>lastShot</code> and <code>matchOver</code> after <code>GAME_OVER_DELAY</code>, draw and win.
+Crate bonus shot plus <code>turnSkip</code> (35 shots). Attract never reaching <code>matchOver</code>. <code>lastShotPath</code>. Aim guide equals the real
+path. Determinism. CPU-vs-CPU soak on every biome.</td></tr>
+<tr><td><code>tests/weapons.test.ts</code></td><td>24</td><td>One behaviour test per weapon (ember, trident split of 3, starfall 9 starlets, skipstone 3 skips, ricochet reflection,
+burrower tunnel and thin-wall pop-out, seeker lock-on, magma lava, tesla 3 pulses through cover, singularity, sunbeam, earthmaker mound, faultline
+4 eruptions per side, fireworks 7 stars, aegis cap 60, blink teleport). Owner immunity (0.15 s). Crates collected by projectiles. Flight timeout.
+Every weapon resolves its turn. Gravity Well fragments, starlets and the seeker feel the pull.</td></tr>
+<tr><td><code>tests/terrain.test.ts</code></td><td>14</td><td>Solidity and surface queries; <code>carveCircle</code> never touches bedrock; scorch; <b>mass-conserving collapse</b>;
+tunnel roof collapse; <code>fillCircle</code> with protected rects; <code>writeRGBA</code> column-major to row-major; dirty tracking and versioning;
+deterministic generation with flat spawn pads per biome; dirt painter; <code>raiseMound</code>; anti-aliased edge fusing.</td></tr>
+<tr><td><code>tests/ai.test.ts</code></td><td>13</td><td><code>planShot</code> accuracy with and without wind, never into its own blast, planning speed, ammo awareness, big hitters first,
+Aegis logic when blocked, getting past walls, bracketing on normal, animated aim, easy misses more than hard.</td></tr>
+<tr><td><code>tests/gravity.test.ts</code></td><td>11 + 1 per space biome</td><td>Gravity Well setup; the bent aim guide reproduces the real flight at any frame rate; the guide stops on a planet;
+body absorption (no crater, damage or hazards); black-hole capture; slingshot once per body; <code>PROJECTILE_MAX_AGE_GRAVITY</code>; lava ignores bodies;
+determinism; CPU finds bent hits; CPU work budget (&le; 200 000 steps, &lt; 400 ms); full CPU games per space biome.</td></tr>
+<tr><td><code>tests/bodies.test.ts</code></td><td>4</td><td>Each space biome gets its own sky from the same seed; deterministic placement and clearances; <code>bodyAccel</code> pulls,
+weakens with distance and is capped; a passing shot bends.</td></tr>
+<tr><td><code>tests/islands.test.ts</code> <span class="badge">in flux</span></td><td>1</td><td>Interspace: two separate tank asteroids at different heights (&ge; <code>ISLAND_MIN_HEIGHT_GAP</code>), one per side,
+open space below, deterministic pixels and spawns over 25 seeds per space biome.</td></tr>
+</tbody>
+</table>
+
+<h4 id="quality-unit-anatomy">Anatomy of a simulation test</h4>
+
+<p>Every suite follows the same shape: build a <code>Game</code>, optionally reshape it with the helpers in <code>src/sim/scenario.ts</code>
+(a test and sandbox helper, never imported by the shipped game), subscribe to the event bus, advance time with <code>runUntil</code>, then assert on
+<code>GameState</code> and on the recorded <code>GameEvent</code> stream.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph Arrange
+    A1["new Game()"] --> A2["flatScenario(opts) / newMatch(cfg)"]
+    A2 --> A3["placeTank(game, i, x)"]
+    A3 --> A4["record(g): g.events.on(e =&gt; out.push(e))"]
+  end
+  subgraph Act
+    B1["g.setAngle / g.setPower / g.fire()"] --> B2["runUntil(g, pred, maxSeconds, dt = 1/60)"]
+  end
+  subgraph Assert
+    C1["GameState: scores, phase, terrain px"]
+    C2["event stream: of(evs, 'damage'), counts, order"]
+  end
+  A4 --> B1
+  B2 --> C1
+  B2 --> C2
+</pre>
+<figcaption>Arrange, act, assert with the scenario helpers. <code>runUntil</code> calls <code>game.update(dt)</code> in a loop until the predicate
+holds or <code>maxSeconds</code> of simulated time pass, and returns the simulated time used; a timeout is itself a failure signal for stalls.</figcaption>
+</figure>
+
+<pre><code class="language-ts">// tests/game.test.ts (abridged): the determinism contract in one test
+test('determinism: same config and inputs give identical event streams', () =&gt; {
+  const run = (): string =&gt; {
+    const g = new Game();
+    const log: string[] = [];
+    g.events.on(e =&gt; log.push(JSON.stringify(e)));
+    g.newMatch(cfg({ attract: true, seed: 99, crates: true, biome: 'random' }));
+    runUntil(g, () =&gt; false, 45);          // 45 s of CPU-vs-CPU play
+    return log.join('\n') + JSON.stringify(g.state.tanks);
+  };
+  assert.equal(run(), run());
+});</code></pre>
+
+<h4 id="quality-invariants">Invariants the suite pins down</h4>
+
+<figure>
+<pre class="mermaid">
+mindmap
+  root((Sim invariants))
+    Determinism
+      same seed and inputs give same events
+      fixed timestep, same landing at any fps
+      aim guide equals real path
+    Score rules
+      every weapon fired once
+      34 turns, 1 lastShot
+      self hit scores for rival
+      shields deny points
+      tanks never destroyed
+    Terrain
+      bedrock never carved
+      collapse conserves mass
+      dirty rect and version tracking
+    Liveness
+      every weapon resolves its turn
+      flight timeout
+      CPU soak, no NaN, no stall
+    Gravity Well
+      absorption, no crater
+      slingshot once per body
+      CPU work budget
+</pre>
+<figcaption>The properties that make refactoring safe. If you change physics or rules, these are the tests that will tell you; the
+<b>aim guide equals the real path</b> tests are the most sensitive to integrator changes.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  S["same MatchConfig + seed"] --> F1["update at 30 fps"]
+  S --> F2["update at 60 fps"]
+  S --> F3["update at 144 fps"]
+  F1 --> ACC["accumulator splits dt into MAX_SUBSTEP = 1/240 s steps"]
+  F2 --> ACC
+  F3 --> ACC
+  ACC --> L["identical projectile landing point"]
+  L --> T{"assert equal"}
+</pre>
+<figcaption>How the "fixed timestep" tests work: the same shot is simulated with different frame <code>dt</code>s. Because flight
+physics only ever advances in exact substeps, the landing point must not depend on the frame rate. Note the documented exception in
+<code>ARCHITECTURE.md</code> §16: collapse, tilt damping and phase timers advance by frame <code>dt</code>.</figcaption>
+</figure>
+
+<h4 id="quality-run-tests">Running tests</h4>
+
+<table class="data">
+<thead><tr><th>Goal</th><th>Command</th></tr></thead>
+<tbody>
+<tr><td>Whole suite (~20 s)</td><td><code>npm test</code></td></tr>
+<tr><td>One file</td><td><code>node --experimental-strip-types --no-warnings --test tests/gravity.test.ts</code></td></tr>
+<tr><td>One test by name</td><td><code>node --experimental-strip-types --no-warnings --test --test-name-pattern="slingshot" tests/gravity.test.ts</code></td></tr>
+<tr><td>Node-only soak / stall / plan scripts</td><td><code>node --experimental-strip-types sandbox/sim/soak.ts</code> (also <code>smoke.ts</code>, <code>stall.ts</code>, <code>plan.ts</code>, <code>sandbox/sim-bench.ts</code>)</td></tr>
+</tbody>
+</table>
+
+<h3 id="quality-harnesses">Headless-Chrome harnesses</h3>
+
+<p>The harnesses in <code>scripts/</code> are plain Node ESM files that use Playwright's <code>chromium.launch({ channel: 'chrome', headless: true })</code>,
+so they use the <b>installed Google Chrome</b>, not a downloaded browser. They need <code>npm run dev</code> running on
+<code>http://127.0.0.1:5180</code> (override with <code>--base</code>). They print JSON summaries, write PNGs under <code>shots/</code>, and exit with
+code <b>2</b> on any console error, uncaught page error or failed check.</p>
+
+<table class="data">
+<thead><tr><th>Script</th><th>Usage</th><th>What it proves</th></tr></thead>
+<tbody>
+<tr><td><code>scripts/shot.mjs</code><br><span class="badge">general</span></td>
+<td><code>node scripts/shot.mjs &lt;url|/path&gt; [--out shots/x.png] [--size 1600x900] [--dpr 1] [--wait 1200] [--eval &lt;js&gt;]... [--then 300] [--steps &lt;file|json&gt;] [--fps &lt;ms&gt;] [--quiet]</code></td>
+<td>Screenshot any page (game or sandbox) after optional JS and scripted input; <code>--fps</code> prints the measured rAF rate. <code>--help</code> prints the header.</td></tr>
+<tr><td><code>scripts/playtest.mjs</code></td>
+<td><code>node scripts/playtest.mjs [--weapons &lt;ids|all&gt;] [--biome verdant] [--seed 7] [--size 1600x900] [--frames 0.35,0.9,1.6,2.6,4] [--out shots/play] [--base &lt;url&gt;]</code></td>
+<td>Each weapon fires once in a fresh duel, aimed by an in-page sweep over <code>game.aimGuide()</code>; frame sequence <code>&lt;weapon&gt;-1..5.png</code>; scores before and after.</td></tr>
+<tr><td><code>scripts/score-game.mjs</code></td>
+<td><code>node scripts/score-game.mjs [--mode classic|gravity] [--biome verdant] [--seed 11] [--speed 4] [--out shots/score] [--size 1600x900] [--base &lt;url&gt;]</code></td>
+<td>A complete game vs the CPU checked against the score rules: HUD cards, picker USED marks, <code>TURN x / 34</code>, FINAL SHOT banner, results screen, and score = damage + skill bonus points (each <code>skillShot</code> right after its rival <code>damage</code>, matching <code>stats.skillPoints</code>). Gravity (interspace): no floor, asteroids at least 150 px apart in height, 3-5 bodies, at most one black hole, no falls, no crates, the Comet arsenal, HUD badge, a deliberate shot absorbed by a body; freeze-frames of slingshots, body impacts, the first skill callout and SO CLOSE.</td></tr>
+<tr><td><code>scripts/attract-check.mjs</code></td>
+<td><code>node scripts/attract-check.mjs [--games 2] [--speed 10] [--out shots/attract] [--size 1600x900] [--base &lt;url&gt;] [--query &lt;extra&gt;]</code></td>
+<td>Attract games chain and alternate Classic / Gravity Well; every finished game spent all ammo; scores equal damage dealt plus skill bonus points; gravity games are interspace (no floor, height gap, 3-5 bodies, no crates, no falls).</td></tr>
+<tr><td><code>scripts/gravity-shots.mjs</code></td>
+<td><code>node scripts/gravity-shots.mjs [--out shots/gw] [--size 1600x900] [--only start,aim,impact,hole,menus] [--base &lt;url&gt;]</code></td>
+<td>Gravity Well visual tour: finds seeds with the wanted body kinds, then captures start, bent aim, impacts per kind, black-hole lens with and without post FX, menus.</td></tr>
+<tr><td><code>scripts/qa-interspace-shots.mjs</code></td>
+<td><code>node scripts/qa-interspace-shots.mjs [--out shots/interspace] [--size 1920x1080] [--biome galaxy] [--seed 7]</code></td>
+<td>Interspace tour: setup with crates disabled, aiming with flow lines (heavy and light weapon), a Comet frozen right after a slingshot and its impact, a Classic regression frame.</td></tr>
+</tbody>
+</table>
+
+<h4 id="quality-playtest-seq">A scripted playtest, step by step</h4>
+
+<p><code>playtest.mjs</code> is the clearest example of the pattern every harness uses: drive the game <em>only</em> through URL parameters and the
+<code>window.__cc</code> QA hooks, so the harness exercises exactly the code a player does.</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant N as Node harness (playtest.mjs)
+  participant PW as Playwright + Chrome
+  participant P as Page (Vite dev server)
+  participant CC as window.__cc
+  participant G as Game (src/sim)
+  N->>PW: chromium.launch(channel chrome, headless)
+  loop for each weapon id
+    N->>PW: newPage(viewport 1600x900)
+    PW->>P: goto /?play=duel&amp;biome&amp;seed&amp;weapon=id&amp;mute=1
+    P->>CC: main.ts boots, assigns window.__cc
+    CC->>G: startMatch(qaConfig duel), roundStart gives 9 ammo of id
+    N->>P: waitForFunction(__cc.game.canControl())
+    N->>P: evaluate(AIM_SEARCH)
+    P->>G: sweep setAngle/setPower, aimGuide(8000)
+    G-->>N: best angle and power (closest predicted end point)
+    N->>CC: fire(angle, power, weapon)
+    CC->>G: game.fire(), phase aiming to flight
+    loop frames 0.35, 0.9, 1.6, 2.6, 4 s
+      N->>PW: waitForTimeout then screenshot weapon-i.png
+    end
+    N->>P: read scores and phase
+    P-->>N: JSON summary line, console errors collected
+  end
+  N->>N: exit 2 if any weapon had errors
+</pre>
+<figcaption>The harness never reaches into private state to <em>cause</em> behaviour; it only reads state and calls public hooks. Notice that
+aiming reuses the game's own trajectory predictor (<code>aimGuide</code>), which the unit tests prove equals the real flight.</figcaption>
+</figure>
+
+<h4 id="quality-score-game">score-game.mjs: a rules oracle in the page</h4>
+
+<p><code>score-game.mjs</code> goes further. It injects a <code>window.__qa</code> helper that dynamically imports <code>/src/sim/ai.ts</code> and
+<code>/src/core/rng.ts</code> straight from the Vite dev server, subscribes to <code>game.events</code>, and keeps an independent ledger
+(damage per scorer, <code>lastShot</code> count, <code>turnSkip</code>s, body impacts, a FNV-1a hash of <code>terrain.px</code>). The harness
+then compares the ledger with the DOM (<code>.cc-top__txt</code>, <code>.cc-score__num</code>) and with <code>GameState</code>.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  subgraph Page["Page context"]
+    EV["game.events.on(listener)"] --> LEDGER["__qa.log: events, dmg[scorer], lastShot, skips, impacts"]
+    AI["import('/src/sim/ai.ts') planShot, hard, one weapon only"] --> AIM["__qa.aim(weapon)"]
+    BODY["__qa.aimAtBody / fireIntoBody (gravity)"] --> HASH["terrainHash() before / after"]
+    FRZ["freeze(name, ms): setTimeScale(0) after ms"]
+  end
+  subgraph Node["Harness"]
+    LOOP["until matchOver: human turn uses __qa.aim, CPU plays its own"]
+    CHK["check(ok, msg): HUD text vs state vs ledger"]
+    SHOT["waitQA services freeze requests, screenshots, resumes"]
+  end
+  AIM --> LOOP
+  LEDGER --> CHK
+  HASH --> CHK
+  FRZ --> SHOT
+  LOOP --> SHOT
+  CHK --> RES{"fails or console errors?"}
+  RES -- yes --> X2["exit code 2"]
+  RES -- no --> X0["exit code 0"]
+</pre>
+<figcaption>The page-side ledger is an independent oracle: the HUD must agree with the state, and the state must agree with the sum of
+<code>damage</code> events. The freeze mechanism lets the harness capture fast moments (the first slingshots, the first impact per body kind)
+by setting the time scale to 0 and resuming at the run speed (<code>--speed</code>, default 4) after the screenshot.</figcaption>
+</figure>
+
+<h4 id="quality-shot-steps">shot.mjs step language</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  ARGS["argv: url, --size, --dpr, --wait"] --> GOTO["page.goto(url), load"]
+  GOTO --> WAIT["wait --wait ms (default 1200)"]
+  WAIT --> EVALS["each --eval js in order, result printed as JSON"]
+  EVALS --> MODE{"--steps given?"}
+  MODE -- yes --> STEP["for each step object"]
+  STEP --> K1["eval: run js"]
+  STEP --> K7["text: log a label"]
+  STEP --> K4["key: press, or hold ms"]
+  STEP --> K5["click: x, y"]
+  STEP --> K6["drag: x1 y1 x2 y2 over ms"]
+  STEP --> K2["wait: ms"]
+  STEP --> K3["shot: file.png"]
+  MODE -- no --> FPS{"--fps ms?"}
+  K3 --> FPS
+  FPS -- yes --> MEAS["print fps and worstFrameMs"]
+  FPS -- no --> FIN{"no steps, or --out given?"}
+  MEAS --> FIN
+  FIN -- yes --> THEN["wait --then ms (default 300), screenshot --out or shots/shot.png"]
+</pre>
+<figcaption>The general harness. Inside one step object the keys run in a fixed order: <code>eval</code>, <code>text</code>, <code>key</code>,
+<code>click</code>, <code>drag</code>, <code>wait</code>, <code>shot</code>. Step files live next to the sandboxes (<code>sandbox/hud/steps-*.json</code>,
+<code>sandbox/menus/steps-*.json</code>, <code>sandbox/fx/steps-*.json</code>, <code>sandbox/postfx/lossSteps.json</code>), so a sandbox plus a step
+file is a repeatable visual test. <code>shot.mjs</code> is the strictest harness: it also counts HTTP responses &ge; 400 and failed requests as errors.</figcaption>
+</figure>
+
+<pre><code class="language-sh"># Game at a fixed seed, mid-match, with an fps sample
+node scripts/shot.mjs "/?play=cpu&amp;mute=1&amp;seed=7" --out shots/check.png --fps 3000
+
+# Fire a shot through the QA hook, fast-forward 2 s, then capture
+node scripts/shot.mjs "/?play=duel&amp;mute=1&amp;seed=3" --eval "__cc.fire(60, 72, 'thunderhead')" --eval "__cc.skip(2)" --out shots/after.png
+
+# Replay a HUD step file against the HUD sandbox on a phone-sized viewport
+node scripts/shot.mjs /sandbox/hud.html --size 844x390 --steps sandbox/hud/steps-phone.json</code></pre>
+<p>The step file in the last example drives the HUD sandbox's own hook (<code>__hud.picker(true)</code>, <code>__hud.turn(1, 9.2)</code>, ...) and
+writes <code>shots/hud-phone*.png</code>.</p>
+
+<h4 id="quality-error-capture">How a harness decides pass or fail</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  C["page.on('console') type error"] --> F1{"starts with 'Failed to load resource'?"}
+  F1 -- no --> E["errors[]"]
+  F1 -- yes --> IGN["ignored"]
+  PE["page.on('pageerror')"] --> E
+  H["harness exception"] --> E
+  CK["check(false, msg)"] --> FL["fails[]"]
+  E --> D{"any?"}
+  FL --> D
+  D -- yes --> X2["process.exit(2)"]
+  D -- no --> OK["exit 0"]
+</pre>
+<figcaption>All harnesses share this policy. Chrome is launched with <code>--ignore-gpu-blocklist</code> (and, for most harnesses,
+<code>--enable-unsafe-swiftshader</code>) so WebGL2 post FX runs headless, and <code>--autoplay-policy=no-user-gesture-required</code> so the
+AudioContext can start; the game URL still passes <code>mute=1</code>.</figcaption>
+</figure>
+
+<h4 id="quality-attract-check">attract-check.mjs: chaining games without matchOver</h4>
+
+<p>Attract mode never emits <code>matchOver</code>, so the harness defines "a game finished" as "the next <code>roundStart</code> arrived".
+It opens <code>/?play=attract&amp;mute=1&amp;seed=5</code>, sets <code>__cc.setTimeScale(10)</code> and keeps a per-game record in
+<code>window.__att.games</code>.</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Recording: hook game.events, push game record
+  Recording --> Recording: damage adds dmg[scorer], skillShot adds points, turnStart counts turns
+  Recording --> Snapshot: turns reach 7
+  Snapshot --> Recording: timeScale 1, wait 700 ms, screenshot attract-n-mode.png, restore speed
+  Recording --> Closed: next roundStart (previous game had turns)
+  Closed --> Recording: push a new record for the new game
+  Closed --> Verify: finished games reach --games
+  Verify --> [*]: dmg plus skill equals scores, ammo all 0, modes alternate, bodies 3-5 only in gravity
+</pre>
+<figcaption>The checks are cross-cutting: <b>scores equal the sum of damage events</b> (no hidden scoring path), <b>all ammo spent</b>
+(the CPU uses the whole arsenal), <b>modes alternate</b> Classic and Gravity Well, and a classic game never emits <code>bodyImpact</code> or
+<code>slingshot</code>. A 540 s wall-clock timeout counts as a failed check.</figcaption>
+</figure>
+
+<h3 id="quality-sandboxes">Sandboxes per module</h3>
+
+<p>Every presentation module has a dev-only page at <code>http://127.0.0.1:5180/sandbox/&lt;name&gt;.html</code> that mounts the real module
+with stubbed or fake neighbours. Sandboxes are excluded from the Docker build context and are not Vite build inputs, so they never ship.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph SIM["src/sim + src/core"]
+    G["Game"]
+  end
+  subgraph PRES["presentation modules"]
+    BG["Background"]
+    TK["TankRenderer"]
+    EN["EntityRenderer"]
+    FX["Fx"]
+    BO["bodies"]
+    PF["PostFx"]
+    RC["RendererCore"]
+    AU["AudioEngine"]
+    HU["Hud"]
+    ME["Menus"]
+    FL["flowLines"]
+  end
+  subgraph SBX["sandbox/*.html"]
+    S1["background.html"]
+    S2["tanks.html"]
+    S3["entities.html"]
+    S4["fx.html, fx-space.html"]
+    S5["bodies.html"]
+    S6["postfx.html"]
+    S7["render.html (render/stubs.ts)"]
+    S8["audio.html, audio/gallery.html"]
+    S9["hud.html (hud/fake.ts)"]
+    S10["menus.html (menus/fakeScene.ts)"]
+    S11["sim.html, terrain.html"]
+    S12["flowlines.html"]
+  end
+  BG --- S1
+  TK --- S2
+  EN --- S3
+  FX --- S4
+  BO --- S5
+  PF --- S6
+  RC --- S7
+  AU --- S8
+  HU --- S9
+  ME --- S10
+  G --- S11
+  FL --- S12
+</pre>
+<figcaption>One sandbox per module. The fake neighbours (<code>sandbox/render/stubs.ts</code>, <code>sandbox/hud/fake.ts</code>,
+<code>sandbox/menus/fakeScene.ts</code>) let a module be developed and screenshotted before, or independently of, the rest of the game.
+<code>flowlines.html</code> belongs to the Gravity Well flow lines feature, which is still being built.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Page</th><th>Useful parameters and hooks</th></tr></thead>
+<tbody>
+<tr><td><code>sim.html</code></td><td><code>biome</code>, <code>seed</code>, <code>mode=attract|cpu|duel</code>, <code>game=classic|gravity</code>, <code>weapon</code>, <code>manual</code></td></tr>
+<tr><td><code>terrain.html</code></td><td>generated terrain for every biome with craters and collapse</td></tr>
+<tr><td><code>render.html</code></td><td><code>biome</code>, <code>seed</code>, <code>scene=idle|crater|high|killcam|cpu</code>, <code>nopost</code>, <code>real=1</code></td></tr>
+<tr><td><code>background.html</code></td><td><code>biome</code>, <code>seed</code>, <code>wind</code>, <code>zoom</code>, <code>quality</code>, <code>thumbs</code>, <code>decor</code>, <code>bodies</code></td></tr>
+<tr><td><code>bodies.html</code></td><td><code>biome=nebula|galaxy</code>, <code>seed</code>, <code>set=gen|all|gallery|hole|rings</code>, <code>nopost</code>, <code>fire=a,p</code></td></tr>
+<tr><td><code>tanks.html</code></td><td><code>scene=grid|zoom|wear|crop|macro|anim</code>, <code>debug=1</code></td></tr>
+<tr><td><code>entities.html</code></td><td><code>freeze</code>, <code>view</code>, <code>only</code>, <code>quality</code>, <code>bg=dark|light|split</code></td></tr>
+<tr><td><code>fx.html</code> / <code>fx-space.html</code></td><td><code>scene</code>, <code>biome</code>, <code>quality</code>, <code>rm</code>, <code>stress</code>; <code>__fx.seek(t)</code> / <code>__sp.seek</code></td></tr>
+<tr><td><code>postfx.html</code></td><td><code>view=split|grid|full</code>, <code>grade=&lt;biome&gt;|neutral</code>; context-loss steps in <code>postfx/lossSteps.json</code></td></tr>
+<tr><td><code>audio.html</code></td><td><code>window.__audio</code>, <code>window.__runAll()</code></td></tr>
+<tr><td><code>hud.html</code></td><td><code>mode=gravity</code>, <code>scene=mid|cpu|shield|tie|final</code>; <code>__hud.*</code></td></tr>
+<tr><td><code>menus.html</code></td><td><code>screen=main|setup|pause|settings|help|matchOver</code>, <code>winner</code>, <code>rm</code></td></tr>
+</tbody>
+</table>
+<p>Four sandboxes carry their own <code>tsconfig.json</code> (<code>sandbox/sim</code>, <code>sandbox/audio</code>, <code>sandbox/background</code>,
+<code>sandbox/postfx</code>); type-check one with <code>npx tsc -p sandbox/sim</code>.</p>
+
+<h3 id="quality-probes">QA probes: the <code>qa-*</code> scripts</h3>
+
+<p>Besides the five maintained harnesses, <code>scripts/</code> holds 60 one-off probes written during QA reviews (57 <code>qa-*.mjs</code> plus three
+<code>qa-perf-*.js</code>). They are evidence, not a maintained suite: arguments are ad hoc and documented only in each file's header. They are
+grouped by the review lens that produced them.</p>
+
+<figure>
+<pre class="mermaid">
+mindmap
+  root((scripts/qa-*))
+    perf 18
+      qa-perf-run.mjs runner
+      qa-perf-sc-* scenarios
+      idle, soak, spikes, collapse
+      ctxloss, blur, resize, toggle
+    gameplay 10
+      aimfall, stuck, teeter
+      jitter, flow, sim
+    gravity 9
+      guide, cpu, perf
+      clear, stats, weapon
+    ux 9
+      focus, touch, wheel
+      settings, help, docklag
+    weapons 6
+      balance, cases, rico
+      trap, sheet, cap
+    visual 4
+      tour, hit, probe, final
+    feel 3
+      cap, js, seq
+    code 1
+      finalshot
+</pre>
+<figcaption>Probe counts per lens at the time of writing. The largest group is performance: <code>qa-perf-run.mjs</code> loads a scenario module
+(<code>export default async function(ctx)</code> with <code>ctx = { page, measure(ms, label), shot(name), log, sleep }</code>) and reports
+average fps, p50/p95/p99 frame time, worst frame and the number of frames over 33 ms and 50 ms. About 13 probes import <code>src/</code> modules directly.</figcaption>
+</figure>
+
+<pre><code class="language-sh"># Soak the attract battle for frame-time percentiles at 1920x1080
+node scripts/qa-perf-run.mjs "/?play=attract&amp;mute=1" --scenario scripts/qa-perf-sc-soak.mjs --size 1920x1080 --out shots/qa-perf</code></pre>
+
+<h3 id="quality-ladder">The verification ladder for a change</h3>
+
+<figure>
+<pre class="mermaid">
+flowchart TB
+  A["1 npm run typecheck (src only), npx tsc -p sandbox/name if touched"] --> B["2 npm test, or one file while iterating"]
+  B --> C["3 npm run dev, open the module sandbox and /?play=cpu&amp;seed=n"]
+  C --> D["4 node scripts/shot.mjs ... --fps 3000, look at the PNG"]
+  D --> E["5 rules regression: score-game classic, score-game gravity, attract-check"]
+  E --> F["6 performance: __cc.renderer.stats(), &amp;fps=1, &amp;quality=low, &amp;nopost=1"]
+  F --> G["7 npm run build and npm run preview, or docker compose up --build"]
+  B -. "red" .-> FIX["fix in the owning module"]
+  E -. "exit 2" .-> FIX
+  FIX --> A
+</pre>
+<figcaption>The ladder from <code>ARCHITECTURE.md</code> §13.4. Steps 1-2 are seconds, steps 3-5 are minutes. Run all of steps 5-7 before merging a
+change to rules, physics or rendering; a sim-only refactor that keeps the unit suite green rarely breaks them.</figcaption>
+</figure>
+
+<h3 id="quality-multi-agent">How this project was built and verified</h3>
+
+<p>Crater Clash was built with parallel AI coding-agent workflows, and the architecture reflects that. <code>DESIGN.md</code> §3 assigns every
+area to an owner with an interface in <code>src/contracts.ts</code>. <code>src/core/*</code> is read-only for module agents, and a needed contract
+change is reported back, not made locally. Because each module has its own sandbox, agents could build and screenshot their modules at the
+same time, without waiting for each other.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph P0["1 Contracts first"]
+    C1["DESIGN.md brief"] --> C2["src/contracts.ts interfaces"]
+    C2 --> C3["src/core/* shared data, terrain"]
+  end
+  subgraph P1["2 Parallel module build"]
+    M1["sim: GameApi"]
+    M2["render core, bodies, background, tanks, entities, fx, postfx"]
+    M3["audio: AudioApi"]
+    M4["HUD + input, menus"]
+  end
+  subgraph P2["3 Integration"]
+    I1["src/main.ts wiring, frame loop, QA hooks"]
+  end
+  subgraph P3["4 Multi-lens QA"]
+    Q1["lenses: code, feel, gameplay, gravity, perf, ux, visual, weapons"]
+    Q2["triage and dedupe findings"]
+    Q3["independent verification of each finding"]
+    Q4["per-module fixers"]
+    Q1 --> Q2 --> Q3 --> Q4
+  end
+  subgraph P4["5 Regression"]
+    R1["npm test, typecheck, build"]
+    R2["score-game, attract-check, playtest, screenshots"]
+  end
+  C3 --> M1
+  C3 --> M2
+  C3 --> M3
+  C3 --> M4
+  M1 --> I1
+  M2 --> I1
+  M3 --> I1
+  M4 --> I1
+  I1 --> Q1
+  Q4 --> R1 --> R2
+  R2 -. "new findings" .-> Q2
+</pre>
+<figcaption>The build pipeline. The point to notice: <b>contracts were frozen before modules were built</b>, so each module could be built in
+parallel and checked in its sandbox. QA findings were only fixed after an independent verification confirmed them, and each fix was made in
+the module that owns the code. The <code>qa-*</code> probes in <code>scripts/</code> are what the QA lenses left behind.</figcaption>
+</figure>
+
+<div class="callout tip"><b>Takeaway for your own changes:</b> follow the same order on a small scale. Agree on the contract change
+(<code>src/contracts.ts</code>, <code>src/core/*</code>), implement it in the owning module, prove it in that module's sandbox, then run the
+regression ladder above.</div>
+</section>

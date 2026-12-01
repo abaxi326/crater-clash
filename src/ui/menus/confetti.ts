@@ -30,17 +30,26 @@ export class Confetti {
   private active = false;
   /** Piece size relative to a 1080p screen, so phones get proportionate confetti. */
   private scale = 1;
+  /** Set when the canvas box changes size (rotate / window resize); handled on the next update. */
+  private boxChanged = false;
 
   constructor() {
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'mn-confetti';
     this.canvas.setAttribute('aria-hidden', 'true');
     this.ctx = this.canvas.getContext('2d');
+    // Observing (rather than measuring every frame) keeps update() free of layout reads.
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => { this.boxChanged = true; }).observe(this.canvas);
+  }
+
+  private dprNow(): number {
+    return Math.min(1.5, window.devicePixelRatio || 1);
   }
 
   private resize(): void {
     const r = this.canvas.getBoundingClientRect();
-    this.dpr = Math.min(1.5, window.devicePixelRatio || 1);
+    this.boxChanged = false;
+    this.dpr = this.dprNow();
     this.w = Math.max(1, r.width);
     this.hgt = Math.max(1, r.height);
     this.scale = Math.min(1.2, Math.max(0.55, this.hgt / 1000));
@@ -102,8 +111,34 @@ export class Confetti {
     this.col[i] = (Math.random() * this.colors.length) | 0;
   }
 
+  /**
+   * Re-fits the bitmap to a resized box (e.g. a phone rotated on the results screen) and carries
+   * live pieces over proportionally, so nothing renders stretched and the ash keeps falling evenly.
+   */
+  private refit(): void {
+    const ow = this.w;
+    const oh = this.hgt;
+    const os = this.scale;
+    const box = this.canvas.getBoundingClientRect();
+    // A collapsed box (screen hiding) carries no information; keep the old frame of reference.
+    if (box.width < 1 || box.height < 1) return;
+    this.resize();
+    if (!ow || !oh || (ow === this.w && oh === this.hgt)) return;
+    const fx = this.w / ow;
+    const fy = this.hgt / oh;
+    const fs = this.scale / os;
+    for (let i = 0; i < this.count; i++) {
+      this.x[i] *= fx;
+      this.y[i] *= fy;
+      this.vx[i] *= fx;
+      this.vy[i] *= fy;
+      this.size[i] *= fs;
+    }
+  }
+
   update(dt: number): void {
     if (!this.active || !this.ctx) return;
+    if (this.boxChanged || this.dpr !== this.dprNow()) this.refit();
     if (dt > 0.05) dt = 0.05;
     const hh = this.hgt;
     if (this.rain > 0) {

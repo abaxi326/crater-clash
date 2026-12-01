@@ -4,7 +4,7 @@
  */
 import type { BiomeDef } from '../../core/biomes.ts';
 import { mixHex, rgba } from '../../core/color.ts';
-import { PERIOD, ctx2d, makeCanvas } from './util.ts';
+import { PERIOD, ctx2d, makeCanvas, samplePixel } from './util.ts';
 import { decorate, profileFor } from './shapes.ts';
 
 export interface Layer {
@@ -78,7 +78,8 @@ function buildLayer(b: BiomeDef, index: number, res: number, seed: number): Laye
   const h = Math.ceil(hl * res);
   const canvas = makeCanvas(w, h);
   const g = ctx2d(canvas);
-  const color = b.palette.far[index];
+  // In space there is no aerial perspective: keep every silhouette dark and close to the sky.
+  const color = b.space ? mixHex(b.palette.far[index], b.palette.sky[0], [0.42, 0.3, 0.16][index]) : b.palette.far[index];
   const haze = b.palette.haze;
 
   // Silhouette body with a gentle vertical tone (slightly lighter crests).
@@ -105,7 +106,7 @@ function buildLayer(b: BiomeDef, index: number, res: number, seed: number): Laye
   // Rim light along the crest (sun-facing feel), drawn on top of details.
   g.save();
   g.globalCompositeOperation = 'source-atop';
-  g.strokeStyle = rgba(mixHex(b.palette.haze, b.palette.celestialGlow, 0.5), 0.16 + index * 0.04);
+  g.strokeStyle = rgba(mixHex(b.palette.haze, b.palette.celestialGlow, 0.5), (0.16 + index * 0.04) * (b.space ? 0.6 : 1));
   g.lineWidth = Math.max(1, 2.2 * res);
   g.beginPath();
   for (let i = 0; i <= w; i += 2) {
@@ -125,8 +126,7 @@ function buildLayer(b: BiomeDef, index: number, res: number, seed: number): Laye
   g.restore();
 
   // Continue exactly the colour of the canvas' last row below it (no seam).
-  const px = g.getImageData(0, h - 1, 1, 1).data;
-  const fill = `rgb(${px[0]},${px[1]},${px[2]})`;
+  const fill = samplePixel(canvas, 0, h - 1);
   return { canvas, glow: lc.glow ? lc.glow.canvas : null, y0, h: hl, depth: DEPTHS[index], fill, crest, marks: lc.marks };
 }
 
@@ -136,6 +136,8 @@ function hazeStrength(b: BiomeDef): number {
     case 'cinder': return 0.22;
     case 'dunes': return 0.7;
     case 'frost': return 0.72;
+    case 'nebula': return 0.14;
+    case 'galaxy': return 0.15;
     default: return 0.42;
   }
 }

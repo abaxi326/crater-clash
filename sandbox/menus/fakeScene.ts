@@ -74,6 +74,50 @@ export function fakeThumbnail(biome: BiomeId, w: number, h: number): HTMLCanvasE
   c.width = w; c.height = h;
   const ctx = c.getContext('2d')!;
   const p = BIOMES[biome].palette;
+  if (BIOMES[biome].space) {
+    // Deep space: nebula wash, stars, a ringed planet, a moon (and a black hole in the galaxy), asteroid ground.
+    const g0 = ctx.createLinearGradient(0, 0, 0, h);
+    g0.addColorStop(0, p.sky[0]); g0.addColorStop(0.6, p.sky[1]); g0.addColorStop(1, p.sky[2]);
+    ctx.fillStyle = g0; ctx.fillRect(0, 0, w, h);
+    const neb = ctx.createRadialGradient(w * 0.3, h * 0.3, 0, w * 0.3, h * 0.3, w * 0.5);
+    neb.addColorStop(0, p.haze + '88'); neb.addColorStop(1, p.haze + '00');
+    ctx.fillStyle = neb; ctx.fillRect(0, 0, w, h);
+    let sd = 7;
+    const r = (): number => ((sd = (sd * 16807) % 2147483647) / 2147483647);
+    ctx.fillStyle = '#fff';
+    for (let i = 0; i < 90; i++) { ctx.globalAlpha = 0.3 + r() * 0.7; ctx.fillRect(r() * w, r() * h * 0.8, 1.2, 1.2); }
+    ctx.globalAlpha = 1;
+    const planet = (x: number, y: number, rad: number, c0: string, c1: string, ring: boolean): void => {
+      const gl = ctx.createRadialGradient(x, y, rad, x, y, rad * 1.6);
+      gl.addColorStop(0, c0 + '66'); gl.addColorStop(1, c0 + '00');
+      ctx.fillStyle = gl; ctx.beginPath(); ctx.arc(x, y, rad * 1.6, 0, 7); ctx.fill();
+      const pg = ctx.createRadialGradient(x - rad * 0.4, y - rad * 0.4, 0, x, y, rad * 1.1);
+      pg.addColorStop(0, c0); pg.addColorStop(0.6, c1); pg.addColorStop(1, '#0a0614');
+      ctx.fillStyle = pg; ctx.beginPath(); ctx.arc(x, y, rad, 0, 7); ctx.fill();
+      if (ring) {
+        ctx.strokeStyle = '#ffe6c4cc'; ctx.lineWidth = rad * 0.16;
+        ctx.beginPath(); ctx.ellipse(x, y, rad * 1.9, rad * 0.45, -0.25, 0, Math.PI); ctx.stroke();
+      }
+    };
+    if (biome === 'galaxy') {
+      planet(w * 0.3, h * 0.36, h * 0.13, '#ffcf8a', '#c4572e', true);
+      const bx = w * 0.68, by = h * 0.3;
+      const halo = ctx.createRadialGradient(bx, by, 0, bx, by, h * 0.2);
+      halo.addColorStop(0, '#ffb35caa'); halo.addColorStop(1, '#ff6a3d00');
+      ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(bx, by, h * 0.2, 0, 7); ctx.fill();
+      ctx.strokeStyle = '#ffd27a'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.ellipse(bx, by, h * 0.15, h * 0.04, -0.25, 0, 7); ctx.stroke();
+      ctx.fillStyle = '#030206'; ctx.beginPath(); ctx.arc(bx, by, h * 0.05, 0, 7); ctx.fill();
+    } else {
+      planet(w * 0.42, h * 0.34, h * 0.12, '#7fd8ff', '#3a5bd1', true);
+      planet(w * 0.76, h * 0.22, h * 0.05, '#d8d2ec', '#6f6c8a', false);
+    }
+    ctx.fillStyle = p.surface; ctx.beginPath(); ctx.moveTo(0, h);
+    for (let x = 0; x <= w; x += 4) ctx.lineTo(x, h * 0.8 + Math.sin(x / 26) * h * 0.025 + Math.sin(x / 9) * h * 0.01);
+    ctx.lineTo(w, h); ctx.fill();
+    ctx.fillStyle = p.strata[1]; ctx.fillRect(0, h * 0.88, w, h);
+    return c;
+  }
   const g = ctx.createLinearGradient(0, 0, 0, h);
   g.addColorStop(0, p.sky[0]); g.addColorStop(0.55, p.sky[1]); g.addColorStop(0.8, p.sky[2]);
   ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);

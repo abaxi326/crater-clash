@@ -6,6 +6,9 @@ import { WEAPONS, type ExplosionKind, type WeaponId } from '../../src/core/weapo
 import type { Vec2 } from '../../src/core/math.ts';
 import type { Terrain } from '../../src/sim/terrain.ts';
 import { makeDirtPainter } from '../../src/sim/terrainGen.ts';
+import { WEAR_FULL_DAMAGE } from '../../src/core/constants.ts';
+import type { DamageSource } from '../../src/core/events.ts';
+import type { PlayerIndex } from '../../src/core/types.ts';
 
 export interface SceneApi {
   readonly state: GameState;
@@ -26,6 +29,21 @@ export interface SceneApi {
 export interface Scene { length: number; run(api: SceneApi): void }
 
 const W = 1920;
+
+/** Applies a score-mode damage instance to the mock state and emits it (points go to the target's opponent). */
+function hit(a: SceneApi, target: PlayerIndex, amount: number, absorbed: number, weapon: DamageSource, direct: boolean, by: PlayerIndex | null): void {
+  const scorer = (1 - target) as PlayerIndex;
+  const t = a.state.tanks[target];
+  t.damageTaken += amount;
+  a.state.tanks[scorer].score += amount;
+  const c = a.center(target);
+  a.emit({ type: 'damage', target, amount, absorbed, x: c.x, y: c.y, weapon, direct, by, scorer, scoreAfter: a.state.tanks[scorer].score });
+}
+
+/** Sets cosmetic wear (0..1) through damageTaken. */
+function wear(a: SceneApi, i: PlayerIndex, w: number): void {
+  a.state.tanks[i].damageTaken = w * WEAR_FULL_DAMAGE;
+}
 
 export const SCENES: Record<string, Scene> = {
   intro: {
@@ -56,9 +74,7 @@ export const SCENES: Record<string, Scene> = {
       a.at(0.1, () => {
         const x = a.state.tanks[1].x - 70;
         a.blast(x, a.ground(x), 'heavy', 'thunderhead', 78);
-        const c = a.center(1);
-        a.state.tanks[1].hp = 55;
-        a.emit({ type: 'damage', target: 1, amount: 45, absorbed: 0, x: c.x, y: c.y, weapon: 'thunderhead', direct: false, hpAfter: 55, by: 0 });
+        hit(a, 1, 45, 0, 'thunderhead', false, 0);
       });
     },
   },
@@ -91,7 +107,7 @@ export const SCENES: Record<string, Scene> = {
             const gx = x + (Math.random() - 0.5) * 260;
             a.emit({ type: 'lightning', x1: x, y1: y - 4, x2: gx, y2: a.ground(gx), target: null });
           }
-          a.emit({ type: 'damage', target: 1, amount: 9, absorbed: 0, x: c.x, y: c.y, weapon: 'tesla', direct: false, hpAfter: 40, by: 0 });
+          hit(a, 1, 9, 0, 'tesla', false, 0);
         });
       }
     },
@@ -224,9 +240,8 @@ export const SCENES: Record<string, Scene> = {
     length: 6.4,
     run(a) {
       const t0 = a.state.tanks[0];
-      a.at(0.1, () => { const c = a.center(0); a.emit({ type: 'utility', player: 0, weapon: 'repair', x: c.x, y: c.y, amount: 30 }); a.emit({ type: 'heal', target: 0, amount: 30, x: c.x, y: c.y }); });
-      a.at(0.9, () => { t0.shield = 45; a.emit({ type: 'shieldUp', target: 0, amount: 45 }); });
-      a.at(1.6, () => { const c = a.center(0); a.emit({ type: 'damage', target: 0, amount: 6, absorbed: 24, x: c.x, y: c.y, weapon: 'ember', direct: true, hpAfter: 94, by: 1 }); });
+      a.at(0.1, () => { const c = a.center(0); t0.shield = 45; a.emit({ type: 'utility', player: 0, weapon: 'aegis', x: c.x, y: c.y, amount: 45 }); a.emit({ type: 'shieldUp', target: 0, amount: 45 }); });
+      a.at(1.6, () => hit(a, 0, 6, 24, 'ember', true, 1));
       a.at(2.1, () => { const c = a.center(0); t0.shield = 0; a.emit({ type: 'shieldBreak', target: 0, x: c.x, y: c.y }); });
       a.at(2.4, () => { const m = a.muzzle(1); a.emit({ type: 'lockOn', x: m.x - 300, y: m.y - 200, target: 0 }); });
       for (let i = 0; i < 3; i++) {
@@ -247,35 +262,63 @@ export const SCENES: Record<string, Scene> = {
     },
   },
   damage: {
-    length: 2.4,
+    length: 2.6,
     run(a) {
-      a.at(0.1, () => { const c = a.center(1); a.emit({ type: 'damage', target: 1, amount: 50, absorbed: 0, x: c.x, y: c.y, weapon: 'thunderhead', direct: true, hpAfter: 35, by: 0 }); });
-      a.at(0.4, () => { const c = a.center(0); a.emit({ type: 'damage', target: 0, amount: 12, absorbed: 0, x: c.x, y: c.y, weapon: 'starfall', direct: false, hpAfter: 70, by: 1 }); });
-      a.at(0.55, () => { const c = a.center(0); a.emit({ type: 'damage', target: 0, amount: 8, absorbed: 0, x: c.x, y: c.y, weapon: 'fall', direct: false, hpAfter: 62, by: null }); });
+      a.at(0.1, () => hit(a, 1, 50, 0, 'thunderhead', true, 0));
+      a.at(0.4, () => hit(a, 0, 12, 0, 'starfall', false, 1));
+      a.at(0.6, () => hit(a, 0, 8, 0, 'fall', false, null));
+      a.at(1.0, () => hit(a, 0, 22, 0, 'ember', false, 0));
+      a.at(1.4, () => { a.state.tanks[1].shield = 40; hit(a, 1, 0, 30, 'trident', false, 0); });
     },
   },
+  /** Score popup: a direct hit scored by player 0 (Azure) on player 1. */
+  score: {
+    length: 2.2,
+    run(a) { a.at(0.1, () => hit(a, 1, 46, 0, 'thunderhead', true, 0)); },
+  },
+  /** Friendly fire: player 0 hits itself, so the points go to player 1 (Blaze). */
+  friendly: {
+    length: 2.2,
+    run(a) { a.at(0.1, () => hit(a, 0, 24, 0, 'ember', false, 0)); },
+  },
+  /** Shield-absorbed hit: BLOCKED only, plus a partially blocked hit on the other tank. */
+  blocked: {
+    length: 2.2,
+    run(a) {
+      a.at(0.1, () => { a.state.tanks[1].shield = 40; hit(a, 1, 0, 32, 'ember', true, 0); });
+      a.at(0.1, () => { a.state.tanks[0].shield = 20; hit(a, 0, 14, 20, 'trident', false, 1); });
+    },
+  },
+  /** Battle wear 0.7 (driving) and 0.9: heavier smoke, sparks, small flames. */
   ambient: {
     length: 3,
     run(a) {
       a.at(0, () => {
-        const [t0, t1] = a.state.tanks;
-        t0.hp = 40; t0.moveDir = 1;
-        t1.hp = 18;
+        const [t0] = a.state.tanks;
+        wear(a, 0, 0.7); wear(a, 1, 0.9);
+        t0.moveDir = 1;
         a.tick((dt) => { t0.x += 30 * dt; t0.treadPhase += 30 * dt; return true; });
       });
       a.at(2.9, () => { a.state.tanks[0].moveDir = 0; });
     },
   },
-  destroy: {
-    length: 4.2,
+  /** Battle wear 0 (pristine) and 0.4 (light smoke). */
+  wearlow: {
+    length: 3,
+    run(a) { a.at(0, () => { wear(a, 0, 0); wear(a, 1, 0.4); }); },
+  },
+  /** Final-shot cinematic: lastShot arms it, the next primary explosion triggers slow-mo + focus + flash. */
+  final: {
+    length: 3.4,
     run(a) {
       a.at(0.1, () => {
-        const t = a.state.tanks[1];
-        const c = a.center(1);
-        a.emit({ type: 'damage', target: 1, amount: 18, absorbed: 0, x: c.x, y: c.y, weapon: 'ember', direct: true, hpAfter: 0, by: 0 });
-        t.hp = 0; t.alive = false;
-        a.emit({ type: 'tankDestroyed', target: 1, x: t.x, y: t.y - 12, by: 0 });
+        const m = a.muzzle(0); const t = a.state.tanks[0]; t.recoil = 1;
+        a.emit({ type: 'fire', player: 0, weapon: 'thunderhead', x: m.x, y: m.y, angle: t.angle, power: 70 });
+        a.emit({ type: 'lastShot', player: 0, weapon: 'thunderhead' });
       });
+      a.at(0.4, () => a.blast(a.state.tanks[1].x - 40, a.ground(a.state.tanks[1].x - 40), 'heavy', 'thunderhead', 72));
+      a.at(0.4, () => hit(a, 1, 38, 0, 'thunderhead', false, 0));
+      a.at(2.6, () => a.emit({ type: 'matchOver', winner: 0, scores: [a.state.tanks[0].score, a.state.tanks[1].score] }));
     },
   },
 };

@@ -1,0 +1,24 @@
+// QA helper: debug touch hold on a HUD repeat button.
+import { chromium } from 'playwright';
+const [size = '844x390', label = 'Angle left (←)', mobile = '1'] = process.argv.slice(2);
+const [w, h] = size.split('x').map(Number);
+const b = await chromium.launch({ channel: 'chrome', headless: true, args: ['--ignore-gpu-blocklist', '--enable-unsafe-swiftshader'] });
+const ctx = await b.newContext({ viewport: { width: w, height: h }, hasTouch: true, isMobile: mobile === '1' });
+const p = await ctx.newPage();
+await p.goto('http://127.0.0.1:5180/?play=cpu&biome=frost&seed=3&mute=1');
+await p.waitForFunction(() => window.__cc?.game?.canControl(), null, { timeout: 30000 });
+const dly = Number(process.env.DLY || 0); await p.waitForTimeout(dly);
+console.log("cover", await p.evaluate(l => { const e = document.querySelector(`[aria-label="${l}"]`); const q = e.getBoundingClientRect(); const t = document.elementFromPoint(q.x + q.width / 2, q.y + q.height / 2); return [t.className.baseVal ?? t.className, getComputedStyle(e).pointerEvents, getComputedStyle(e.closest(".cc-dock")).pointerEvents]; }, label));
+await p.evaluate(l => { window.__log = []; const e = document.querySelector(`[aria-label="${l}"]`); for (const t of ['pointerdown', 'pointerup', 'pointercancel', 'lostpointercapture', 'gotpointercapture', 'click', 'touchstart', 'touchend', 'touchcancel']) e.addEventListener(t, ev => window.__log.push(`${t}:${ev.pointerType ?? ''}:${ev.button ?? ''}:${Math.round(performance.now())}`), true); }, label);
+const r = await p.evaluate(l => { const e = document.querySelector(`[aria-label="${l}"]`); const q = e.getBoundingClientRect(); return [q.x + q.width / 2, q.y + q.height / 2]; }, label);
+const cdp = await ctx.newCDPSession(p);
+await p.touchscreen.tap(r[0], r[1]); await p.waitForTimeout(300); console.log("after tap", await p.evaluate(() => __cc.game.state.tanks[0].angle), JSON.stringify(await p.evaluate(() => window.__log)));
+const a0 = await p.evaluate(() => __cc.game.state.tanks[0].angle);
+await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: r[0], y: r[1], id: 1 }] });
+await p.waitForTimeout(1000);
+const mid = await p.evaluate(() => __cc.game.state.tanks[0].angle);
+await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+await p.waitForTimeout(200);
+console.log('angle', a0, '-> during hold', mid, '-> after', await p.evaluate(() => __cc.game.state.tanks[0].angle));
+console.log((await p.evaluate(() => window.__log)).join('\n'));
+await b.close();

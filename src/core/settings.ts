@@ -1,5 +1,6 @@
 /** Player-facing settings, persisted in localStorage. */
 
+import type { WindSetting } from './types.ts';
 export type Quality = 'low' | 'medium' | 'high';
 export type AimGuide = 'off' | 'short' | 'full';
 
@@ -17,6 +18,8 @@ export interface Settings {
   reducedMotion: boolean;
   /** Trajectory preview length while aiming. */
   aimGuide: AimGuide;
+  /** Classic-mode wind: 'off' (default), 'on' or 'strong'. Gravity Well never has wind. */
+  wind: WindSetting;
   showFps: boolean;
   /** Name shown for player 1 in solo games. */
   playerName: string;
@@ -31,6 +34,7 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = {
   screenShake: 1,
   reducedMotion: false,
   aimGuide: 'short',
+  wind: 'off',
   showFps: false,
   playerName: 'You',
 };
@@ -54,6 +58,7 @@ export function sanitizeSettings(raw: Partial<Record<keyof Settings, unknown>>):
     screenShake: unit(raw.screenShake, d.screenShake),
     reducedMotion: typeof raw.reducedMotion === 'boolean' ? raw.reducedMotion : d.reducedMotion,
     aimGuide: aim === 'off' || aim === 'short' || aim === 'full' ? aim : d.aimGuide,
+    wind: raw.wind === 'off' || raw.wind === 'on' || raw.wind === 'strong' ? raw.wind : d.wind,
     showFps: typeof raw.showFps === 'boolean' ? raw.showFps : d.showFps,
     playerName: name || d.playerName,
   };

@@ -31,6 +31,6 @@
   {"eval": "[__menus.current(), document.getElementById('log').textContent]"},
   {"eval": "__menus.show('main'); 1"}, {"wait": 500},
   {"eval": "__menus.back()"},
-  {"eval": "__menus.show('roundOver', __state); 1"}, {"wait": 5600},
-  {"eval": "[__menus.current(), document.getElementById('log').textContent.split('\n').slice(-2)]"}
+  {"eval": "__menus.show('matchOver', __state); 1"}, {"wait": 2600},
+  {"eval": "[__menus.current(), [...document.querySelectorAll('.mn-face__num')].map(e => e.textContent), document.activeElement.textContent]"}
 ]

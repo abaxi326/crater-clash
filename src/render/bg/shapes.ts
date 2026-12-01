@@ -3,7 +3,7 @@ import type { BiomeDef } from '../../core/biomes.ts';
 import { mixHex, rgba, shadeHex } from '../../core/color.ts';
 import { TAU, clamp, smoothstep } from '../../core/math.ts';
 import type { LayerCtx } from './layers.ts';
-import { PERIOD, mulberry, pfbm, pnoise, pridge } from './util.ts';
+import { PERIOD, mulberry, pfbm, pnoise, pridge, ribbonPath } from './util.ts';
 
 /** Volcano centre (layer space, far layer). */
 export const VOLCANO_X = 760;
@@ -78,6 +78,39 @@ export function profileFor(b: BiomeDef, index: number, seed: number): (x: number
         return y;
       };
     }
+    case 'nebula':
+    case 'galaxy':
+    default: {
+      // Asteroid horizon: low rubble with craters and a scatter of tall, slightly asymmetric rock spires.
+      const base = [636, 676, 716][index], cells = [6, 9, 14][index];
+      const tall = (b.id === 'galaxy' ? [230, 160, 96] : [200, 140, 84])[index];
+      const rnd = mulberry(s + 404);
+      const sp: number[] = [];
+      const n = [8, 10, 12][index];
+      for (let i = 0; i < n; i++) {
+        const hw = 16 + rnd() * [44, 34, 26][index];
+        sp.push(rnd() * PERIOD, hw, tall * (0.3 + rnd() * rnd() * 0.7 + (i === 0 ? 0.3 : 0)), 0.55 + rnd() * 0.9);
+      }
+      const cr: number[] = [];
+      for (let i = 0; i < 5; i++) cr.push(rnd() * PERIOD, 60 + rnd() * 110, 6 + rnd() * 14);
+      return (x) => {
+        let y = base + 34 * pfbm(s + 7, x, 3, 2) + 16 * pfbm(s, x, cells, 4) - 26 * pridge(s + 3, x, cells * 2, 3, 0.5) ** 2;
+        for (let i = 0; i < cr.length; i += 3) {
+          const dx = pdx(x, cr[i]);
+          if (Math.abs(dx) < cr[i + 1] * 2.2) y += crater(dx, cr[i + 1], cr[i + 2]);
+        }
+        for (let i = 0; i < sp.length; i += 4) {
+          const dx = pdx(x, sp[i]);
+          const hw = sp[i + 1] * (dx < 0 ? 1 : sp[i + 3]);
+          const a = Math.abs(dx) / hw;
+          if (a >= 1) continue;
+          const k = (1 - a) ** 1.7;
+          const crag = 1 + 0.12 * pnoise(s + i, x / 9, 99991);
+          y = Math.min(y, base + 6 - sp[i + 2] * k * crag);
+        }
+        return y;
+      };
+    }
   }
 }
 
@@ -104,6 +137,8 @@ export function decorate(lc: LayerCtx): void {
     case 'frost': return frostDetails(lc);
     case 'cinder': return cinderDetails(lc);
     case 'lunar': return lunarDetails(lc);
+    case 'nebula':
+    case 'galaxy': return spaceDetails(lc);
   }
 }
 
@@ -446,56 +481,109 @@ function cinderDetails(lc: LayerCtx): void {
     rg.addColorStop(1, rgba(p.accent, 0));
     gl.fillStyle = rg;
     gl.fillRect(cx - cr * 2.5, cy - cr * 2.5, cr * 5, cr * 5);
-    // Lava streams running down the visible flank.
-    for (let s = 0; s < 6; s++) {
-      let x = cx + (rnd() * 2 - 1) * cr * 0.7;
-      const dir = rnd() < 0.5 ? -1 : 1;
-      const drift = (0.15 + rnd() * 0.45) * dir;
-      let y = cy + cr * 0.15;
-      const bottom = (630 + rnd() * 40 - y0) * res;
-      const pts: number[] = [x, y];
-      let wob = 0;
-      while (y < bottom) {
-        y += 6 * res;
-        wob += (rnd() - 0.5) * 0.9;
-        wob *= 0.85;
-        x += (drift + wob + Math.sin(y * 0.05 / res + s) * 0.35) * 6 * res;
-        const surf = topAt(lc, x);
-        if (y < surf + 2 * res) y = surf + 2 * res;
-        pts.push(x, y);
+    // Lava streams: 2-3 tapered ribbons leaving the crater lip at different points and meandering gently
+    // down the flank. Each has a cooled crust channel (base layer), a bright core broken by crust plates and
+    // a wide dim halo (glow layer), and cools into dark rock before it reaches the foot.
+    const xs = new Float32Array(200), ys = new Float32Array(200), hw = new Float32Array(200);
+    const rock = mixHex(color, '#0d0503', 0.45);
+    const streams = rnd() < 0.6 ? 3 : 2;
+    for (let s = 0; s < streams; s++) {
+      const side = streams === 2 ? s * 2 - 1 : s - 1;
+      const x0 = cx + (side * (0.42 + rnd() * 0.28) + (rnd() - 0.5) * 0.15) * cr;
+      const top = Math.max(cy + cr * 0.1, topAt(lc, x0) + 2 * res);
+      const bottom = Math.min(top + (side === 0 ? 250 : 190 + rnd() * 120) * res, (650 - y0) * res);
+      const drift = side * (0.32 + rnd() * 0.25) + (rnd() - 0.5) * 0.14;
+      const a1 = (12 + rnd() * 12) * res, f1 = (0.009 + rnd() * 0.007) / res, p1 = rnd() * TAU;
+      const a2 = (2 + rnd() * 3) * res, f2 = (0.028 + rnd() * 0.02) / res, p2 = rnd() * TAU;
+      let n = 0;
+      for (let y = top; y < bottom && n < 200; y += 4 * res) {
+        const d = y - top;
+        // Sway eases in from the vent so every stream leaves the lip cleanly, then meanders about its drift.
+        const ease = Math.min(1, d / (50 * res));
+        const x = x0 + drift * d + ease * (a1 * Math.sin(d * f1 + p1) + a2 * Math.sin(d * f2 + p2));
+        xs[n] = x;
+        ys[n] = Math.max(y, topAt(lc, x) + 2 * res);
+        n++;
       }
-      for (const [ctx, col, wdt] of [[g, shadeHex(p.accent, 0.55), 2.6], [gl, p.accent, 3.2], [gl, '#ffcc66', 1.2]] as const) {
-        ctx.strokeStyle = col;
-        ctx.lineJoin = 'round';
-        ctx.lineCap = 'round';
-        for (let i = 2; i < pts.length; i += 2) {
-          const t = i / pts.length;
-          ctx.globalAlpha = 1 - t * 0.85;
-          ctx.lineWidth = wdt * res * (1.4 - t);
-          ctx.beginPath();
-          ctx.moveTo(pts[i - 2], pts[i - 1]);
-          ctx.lineTo(pts[i], pts[i + 1]);
-          ctx.stroke();
+      if (n < 4) continue;
+      const y1 = ys[n - 1];
+      const taper = (t: number, w0: number, w1: number) => res * (w0 + (w1 - w0) * t) * Math.min(1, (1 - t) * 7);
+      // Crust channel: warm at the vent, cooled dark rock along the rest.
+      for (let j = 0; j < n; j++) hw[j] = taper(j / (n - 1), 7, 3.2);
+      const crust = g.createLinearGradient(0, top, 0, y1);
+      crust.addColorStop(0, rgba(shadeHex(p.accent, 0.5), 0.95));
+      crust.addColorStop(0.45, rgba(rock, 0.92));
+      crust.addColorStop(1, rgba(rock, 0.25));
+      g.fillStyle = crust;
+      ribbonPath(g, xs, ys, hw, n);
+      g.fill();
+      // Bright core, fading out well before the foot.
+      for (let j = 0; j < n; j++) hw[j] = taper(j / (n - 1), 3.6, 1.1) * (0.85 + 0.15 * Math.sin(j * 0.6 + s * 2));
+      const core = gl.createLinearGradient(0, top, 0, y1);
+      core.addColorStop(0, rgba('#ffe4a8', 0.95));
+      core.addColorStop(0.3, rgba('#ffc45e', 0.85));
+      core.addColorStop(0.62, rgba(p.accent, 0.5));
+      core.addColorStop(0.85, rgba(p.accent, 0));
+      gl.fillStyle = core;
+      ribbonPath(gl, xs, ys, hw, n);
+      gl.fill();
+      // Crust plates floating on the flow: irregular, partly translucent gaps in the glow over dark plates
+      // on the base layer, drifting off-centre so they read as cooling skin rather than a dashed line.
+      for (let k = 0, m = 3 + Math.floor(rnd() * 3); k < m; k++) {
+        const j = Math.floor((0.25 + 0.6 * (k + 0.2 + rnd() * 0.6) / m) * (n - 1));
+        const t = j / (n - 1), a = Math.atan2(ys[j + 1] - ys[j], xs[j + 1] - xs[j]);
+        const cw = taper(t, 3.6, 1.1), off = (rnd() - 0.5) * cw * 0.9;
+        const px = xs[j] - Math.sin(a) * off, py = ys[j] + Math.cos(a) * off;
+        for (let q = 0, qn = 1 + Math.floor(rnd() * 2); q < qn; q++) {
+          const pl = (2 + rnd() * 4.5) * res, pw = cw * (0.5 + rnd() * 0.5), dq = (q - (qn - 1) / 2) * pl * 1.6;
+          const ex = px + Math.cos(a) * dq, ey = py + Math.sin(a) * dq, ea = a + (rnd() - 0.5) * 0.7;
+          for (const [ctx, op, col] of [[gl, 'destination-out', 'rgba(0,0,0,0.75)'], [g, 'source-over', rgba(rock, 0.7)]] as const) {
+            ctx.globalCompositeOperation = op;
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.ellipse(ex, ey, pl, pw, ea, 0, TAU);
+            ctx.fill();
+          }
         }
-        ctx.globalAlpha = 1;
       }
+      // Halo behind everything already on the glow layer, so plate gaps still glow faintly.
+      gl.globalCompositeOperation = 'destination-over';
+      for (let j = 0; j < n; j++) hw[j] = taper(j / (n - 1), 15, 6);
+      const halo = gl.createLinearGradient(0, top, 0, y1);
+      halo.addColorStop(0, rgba(p.accent, 0.3));
+      halo.addColorStop(0.5, rgba(p.accent, 0.12));
+      halo.addColorStop(0.9, rgba(p.accent, 0));
+      gl.fillStyle = halo;
+      ribbonPath(gl, xs, ys, hw, n);
+      gl.fill();
+      gl.globalCompositeOperation = 'source-over';
     }
   }
-  // Glowing fissures just under the crests.
+  // Glowing fissures just under the crests: short, gently curved cracks with a dark rim.
   const count = [4, 9, 12][index];
+  const fx = new Float32Array(6), fy = new Float32Array(6), fw = new Float32Array(6);
+  const rim = rgba(mixHex(color, '#0d0503', 0.6), 0.55);
   for (let k = 0; k < count; k++) {
     let x = rnd() * w;
-    let y = topAt(lc, x) + (6 + rnd() * 30) * res;
-    gl.strokeStyle = rgba(p.accent, 0.7);
-    gl.lineWidth = (1 + rnd() * 1.4) * res;
-    gl.beginPath();
-    gl.moveTo(x, y);
-    for (let j = 0; j < 6; j++) {
-      x += (rnd() - 0.5) * 22 * res;
-      y += (4 + rnd() * 12) * res;
-      gl.lineTo(x, y);
+    let y = topAt(lc, x) + (8 + rnd() * 26) * res;
+    let ang = Math.PI / 2 + (rnd() - 0.5) * 1.3;
+    const m = 4 + Math.floor(rnd() * 3), wd = (0.7 + rnd() * 0.6) * res;
+    for (let j = 0; j < m; j++) {
+      fx[j] = x; fy[j] = y;
+      fw[j] = wd * (0.3 + 0.7 * Math.sin((Math.PI * (j + 0.5)) / m));
+      ang += (rnd() - 0.5) * 0.6;
+      const step = (3.5 + rnd() * 2.5) * res;
+      x += Math.cos(ang) * step;
+      y += Math.sin(ang) * step;
     }
-    gl.stroke();
+    for (let j = 0; j < m; j++) fw[j] = fw[j] * 2.4 + 0.5 * res;
+    g.fillStyle = rim;
+    ribbonPath(g, fx, fy, fw, m);
+    g.fill();
+    for (let j = 0; j < m; j++) fw[j] = (fw[j] - 0.5 * res) / 2.4;
+    gl.fillStyle = rgba(p.accent, 0.4 + rnd() * 0.15);
+    ribbonPath(gl, fx, fy, fw, m);
+    gl.fill();
   }
   // Lava rivers glimmering along the horizon at the base of the near ridges.
   if (index === 2) {
@@ -551,4 +639,63 @@ function lunarDetails(lc: LayerCtx): void {
     g.fillRect(x + 22 * sc, base - 34 * sc, 1.4 * sc, 34 * sc);
     lc.marks.push({ kind: 'beacon', x: ((x + 22.7 * sc) / w) * PERIOD, y: lc.y0 + (base - 35 * sc) / res, p: rnd() * TAU });
   }
+}
+
+/** Asteroid spires: facet light from the sky glow, embedded crystal glints, a distant mining beacon. */
+function spaceDetails(lc: LayerCtx): void {
+  const { g, index, res, seed, color, w } = lc;
+  const p = lc.b.palette;
+  const lightDir = lc.b.id === 'galaxy' ? 1 : -1;
+  facetShade(lc, lightDir, p.celestialGlow, '#000000', [0.1, 0.12, 0.13][index], 0.3, 14, 220);
+  const rnd = mulberry(seed + 97);
+  // Pits and ledges on the rock faces.
+  g.save();
+  g.globalCompositeOperation = 'source-atop';
+  for (let i = 0; i < 60; i++) {
+    const x = rnd() * w;
+    const y = topAt(lc, x) + (8 + rnd() * 140) * res;
+    const r = (2 + rnd() * 8) * res;
+    g.fillStyle = rgba(shadeHex(color, 0.55), 0.45);
+    g.beginPath();
+    g.ellipse(x, y, r, r * 0.32, 0, 0, TAU);
+    g.fill();
+  }
+  g.restore();
+  if (index === 0) return;
+  // Crystal glints catching the light just below the crests (emissive, pulses gently at draw time).
+  const gl = lc.needGlow();
+  const glints = index === 1 ? 12 : 18;
+  for (let i = 0; i < glints; i++) {
+    const x = rnd() * w;
+    const y = topAt(lc, x) + (4 + rnd() * 40) * res;
+    const sz = (1.2 + rnd() * (index === 2 ? 2.6 : 1.8)) * res;
+    const rg = gl.createRadialGradient(x, y, 0, x, y, sz * 4);
+    rg.addColorStop(0, rgba(mixHex(p.accent, '#ffffff', 0.5), 0.55));
+    rg.addColorStop(0.3, rgba(p.accent, 0.22));
+    rg.addColorStop(1, rgba(p.accent, 0));
+    gl.fillStyle = rg;
+    gl.fillRect(x - sz * 4, y - sz * 4, sz * 8, sz * 8);
+    gl.fillStyle = rgba(mixHex(p.accent, '#ffffff', 0.6), 0.9);
+    gl.beginPath();
+    gl.moveTo(x, y - sz * 1.6);
+    gl.lineTo(x + sz * 0.6, y);
+    gl.lineTo(x, y + sz * 0.8);
+    gl.lineTo(x - sz * 0.6, y);
+    gl.closePath();
+    gl.fill();
+  }
+  if (index !== 2) return;
+  // One distant mining mast with a blinking beacon.
+  const x = (0.35 + rnd() * 0.3) * w;
+  const base = topAt(lc, x) + 2 * res;
+  const sc = 1.4 * res;
+  g.fillStyle = mixHex(color, p.rim, 0.12);
+  g.fillRect(x - 0.8 * sc, base - 40 * sc, 1.6 * sc, 40 * sc);
+  g.fillRect(x - 7 * sc, base - 26 * sc, 14 * sc, 1.2 * sc);
+  g.beginPath();
+  g.arc(x, base, 8 * sc, Math.PI, TAU);
+  g.fill();
+  gl.fillStyle = rgba('#ffd9a0', 0.85);
+  for (let k = 0; k < 3; k++) gl.fillRect(x - 5 * sc + k * 3.6 * sc, base - 3.5 * sc, 1.3 * sc, 1 * sc);
+  lc.marks.push({ kind: 'beacon', x: (x / w) * PERIOD, y: lc.y0 + (base - 41 * sc) / res, p: rnd() * TAU });
 }

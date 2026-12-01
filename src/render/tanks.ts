@@ -1,18 +1,25 @@
 /**
- * Tank renderer: chunky painted tanks built from cached 3x sprites (hull, dome, barrel, wheels,
+ * Tank renderer: chunky painted tanks built from cached supersampled sprites (hull, dome, barrel, wheels,
  * tread band) plus cheap procedural motion (tread links, rotating wheels, spring antenna, recoil,
- * suspension), state overlays (hit flash, shield bubble, damage glow) and the wreck.
+ * suspension), state overlays (hit flash, shield bubble, torn-panel glow) and cosmetic battle wear from tankWear()
+ * (tanks are never destroyed in score mode).
  *
  * Geometry matches the sim: ground contact at (x, y), hull rotated by tilt about it, barrel pivoting
- * at turretPivot() at the world-absolute angle, muzzle tip exactly at muzzlePoint().
+ * at turretPivot() at the world-absolute angle, muzzle tip exactly at muzzlePoint(). All art is in
+ * base hull units drawn under ctx.scale(TANK_SCALE), so the sim's scaled dimensions line up.
  */
 import type { TankDrawInfo, TankRendererApi } from '../contracts.ts';
+import { BASE_BARREL_LENGTH, TANK_SCALE } from '../core/constants.ts';
+import { WEAPONS, type WeaponId } from '../core/weapons.ts';
 import { DEG, TAU } from '../core/math.ts';
+import { tankWear } from '../core/rules.ts';
 import type { TankState } from '../core/types.ts';
+import type { Terrain } from '../sim/terrain.ts';
+import { drawAnchor, unsupported } from './tanks/anchor.ts';
 import { TankAnim } from './tanks/anim.ts';
 import { type Sprite, drawSprite, shadowSprite } from './tanks/bake.ts';
-import { TORN_X, TORN_Y } from './tanks/hull.ts';
-import { type TankPalette, charPalette, tankPalette } from './tanks/palette.ts';
+import { TORN_X, TORN_Y, wearTier } from './tanks/hull.ts';
+import { type TankPalette, tankPalette } from './tanks/palette.ts';
 import {
   ANTENNA_BASE_X, ANTENNA_BASE_Y, ANTENNA_LEN, BARREL_ROOT_W, HEADLIGHT_X, HEADLIGHT_Y, LINK_PITCH, PIVOT_Y, RECOIL_SLIDE,
   ROAD_WHEELS, ROAD_WHEEL_R, ROAD_WHEEL_Y, SPROCKET_R, TREAD_CX, TREAD_CY, TREAD_R, domeExit,
@@ -30,32 +37,39 @@ const RUN_LEN = TREAD_CX * 2;
 
 const posMod = (v: number, m: number): number => ((v % m) + m) % m;
 
+/** '#rrggbb' at an alpha, as an rgba() string. */
+function hexAlpha(hex: string, a: number): string {
+  const n = parseInt(hex.slice(1, 7), 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
 export class TankRenderer implements TankRendererApi {
   private anims: TankAnim[] = [];
-  /** Wreck ember layout (hull space), fixed so embers don't jump around. */
-  private readonly embers: Float32Array;
+  /** Palette + sprite sets per tank index, re-resolved only when the team or biome changes. */
+  private looks: { team: TankDrawInfo['team']; biome: string; pal: TankPalette; sp: TankSprites }[] = [];
+  /** Interspace terrain (no floor) for the anchor glow; null on classic battlefields. */
+  private floatTerrain: Terrain | null = null;
+  private reducedMotion = false;
+  /** Per-tank anchor glow 0..1 (eased). */
+  private anchorK: number[] = [];
+  /** Loaded-round muzzle glow per tank: last weapon, eased visibility and a switch pop (0..1). */
+  private loaded: { weapon: WeaponId | null; k: number; pop: number }[] = [];
+  private readonly muzzleSprites = new Map<string, HTMLCanvasElement>();
 
-  constructor() {
-    const n = 14;
-    this.embers = new Float32Array(n * 4);
-    let s = 1234567;
-    const rnd = (): number => ((s = (s * 16807) % 2147483647) / 2147483647);
-    for (let i = 0; i < n; i++) {
-      this.embers[i * 4] = -22 + rnd() * 44;
-      this.embers[i * 4 + 1] = -20 + rnd() * 9;
-      this.embers[i * 4 + 2] = rnd() * TAU;
-      this.embers[i * 4 + 3] = 0.6 + rnd() * 1.6;
-    }
+  /**
+   * Optional extra (called by the renderer core every frame): the battlefield's terrain, so an
+   * interspace tank whose rock was carved away shows its anchor glow.
+   */
+  setTerrain(terrain: Terrain | null, reducedMotion = false): void {
+    this.floatTerrain = terrain && !terrain.floor ? terrain : null;
+    this.reducedMotion = reducedMotion;
   }
 
-  /** Palette + sprite sets per tank index, re-resolved only when the team or biome changes. */
-  private looks: { team: TankDrawInfo['team'] | null; biome: string; pal: TankPalette; sp: TankSprites; char: TankSprites | null }[] = [];
-
-  private look(index: number, info: TankDrawInfo | null): { pal: TankPalette; sp: TankSprites; char: TankSprites | null } {
+  private look(index: number, info: TankDrawInfo): { pal: TankPalette; sp: TankSprites } {
     let l = this.looks[index];
-    if (info && (!l || l.team !== info.team || l.biome !== info.biome)) {
+    if (!l || l.team !== info.team || l.biome !== info.biome) {
       const pal = tankPalette(info.team, info.biome);
-      l = this.looks[index] = { team: info.team, biome: info.biome, pal, sp: tankSprites(pal), char: null };
+      l = this.looks[index] = { team: info.team, biome: info.biome, pal, sp: tankSprites(pal) };
     }
     return l;
   }
@@ -71,7 +85,6 @@ export class TankRenderer implements TankRendererApi {
   warm(info: Pick<TankDrawInfo, 'team' | 'biome'>): void {
     const pal = tankPalette(info.team, info.biome);
     tankSprites(pal);
-    tankSprites(charPalette(pal));
   }
 
   draw(ctx: CanvasRenderingContext2D, tank: TankState, info: TankDrawInfo): void {
@@ -81,20 +94,35 @@ export class TankRenderer implements TankRendererApi {
     const pal = look.pal;
     const sp = look.sp;
     const time = info.time;
-    const alive = tank.alive;
 
     ctx.save();
     ctx.translate(tank.x, tank.y);
     ctx.rotate(tank.tilt);
+    // Everything below is in base hull units (see TANK_SCALE).
+    ctx.scale(TANK_SCALE, TANK_SCALE);
 
-    // Contact shadow grounds the tank (fades out while airborne).
-    const shadowA = 1 - st.air;
+    // Interspace anchor: no rock under the treads but held in place by the sim.
+    let anchor = this.anchorK[tank.index] ?? 0;
+    const want = this.floatTerrain && !tank.airborne && unsupported(this.floatTerrain, tank.x, tank.y) >= 0.6 ? 1 : 0;
+    anchor += (want - anchor) * Math.min(1, info.dt > 0 ? info.dt * 4 : 0.1);
+    this.anchorK[tank.index] = anchor;
+    if (anchor > 0.01) {
+      ctx.restore();
+      drawAnchor(ctx, tank.x, tank.y, anchor, info.team, time, this.reducedMotion);
+      ctx.save();
+      ctx.translate(tank.x, tank.y);
+      ctx.rotate(tank.tilt);
+      ctx.scale(TANK_SCALE, TANK_SCALE);
+    }
+
+    // Contact shadow grounds the tank (fades out while airborne or anchored over the void).
+    const shadowA = (1 - st.air) * (1 - anchor);
     if (shadowA > 0.02) {
       ctx.globalAlpha = shadowA * (pal.night ? 0.9 : 0.7);
       ctx.drawImage(shadowSprite(), -36, -4.5, 72, 9);
       ctx.globalAlpha = 1;
     }
-    if (alive && info.active) this.drawActiveRing(ctx, sp, pal, time, info.aiming, false);
+    if (info.active) this.drawActiveRing(ctx, sp, pal, time, info.aiming, false);
 
     // Airborne wobble pivots about the turret pivot so the barrel stays exact.
     const wob = st.air * Math.sin(time * 9 + tank.index * 2.1) * 0.06;
@@ -104,13 +132,7 @@ export class TankRenderer implements TankRendererApi {
       ctx.translate(0, -PIVOT_Y);
     }
 
-    if (!alive) {
-      this.drawWreck(ctx, tank, st, pal, time);
-      ctx.restore();
-      return;
-    }
-
-    const tier = tank.hp < 35 ? 2 : tank.hp < 60 ? 1 : 0;
+    const tier = wearTier(tankWear(tank));
     // The bubble takes the hit when shielded, so the hull only glints.
     const flash = tank.hitFlash * (tank.shield > 0 ? 0.3 : 1);
     // Turning around: the chassis swaps instantly while the sprung body squashes through a
@@ -120,7 +142,7 @@ export class TankRenderer implements TankRendererApi {
     const flip = fsign * (1 - turn * 0.5);
     const gearFlip = fsign;
     // Tread phase in the (possibly mirrored) hull frame.
-    const phase = tank.treadPhase * fsign;
+    const phase = (tank.treadPhase / TANK_SCALE) * fsign;
     const moving = Math.min(1, Math.abs(st.speed) / 40);
 
     // Sprung-mass offset: idle breathing, drive judder, spring state, hit shake.
@@ -133,7 +155,7 @@ export class TankRenderer implements TankRendererApi {
     // --- Running gear (unsprung) -----------------------------------------------------
     ctx.save();
     ctx.scale(gearFlip, 1);
-    this.drawRunningGear(ctx, sp, pal, phase, moving, false);
+    this.drawRunningGear(ctx, sp, pal, phase, moving);
     ctx.restore();
 
     if (info.active) this.drawActiveRing(ctx, sp, pal, time, info.aiming, true);
@@ -148,7 +170,7 @@ export class TankRenderer implements TankRendererApi {
       ctx.translate(0, 10);
     }
     drawSprite(ctx, sp.hull[tier]);
-    if (tier >= 2) this.drawTornGlow(ctx, sp, time);
+    if (tier >= 3) this.drawTornGlow(ctx, sp, time);
     this.drawHeadlight(ctx, sp, pal, time);
     ctx.restore();
 
@@ -167,6 +189,7 @@ export class TankRenderer implements TankRendererApi {
       drawSprite(ctx, sp.barrelFlash);
       ctx.globalAlpha = 1;
     }
+    this.drawLoadedRound(ctx, tank, info, time);
     ctx.restore();
 
     // --- Dome, antenna (sprung) --------------------------------------------------------
@@ -195,12 +218,60 @@ export class TankRenderer implements TankRendererApi {
     ctx.restore();
   }
 
+  /**
+   * While aiming, the muzzle glows softly in the selected weapon's glow colour (barrel frame), with
+   * a small pop on every weapon switch, so the loaded round reads at a glance.
+   */
+  private drawLoadedRound(ctx: CanvasRenderingContext2D, tank: TankState, info: TankDrawInfo, time: number): void {
+    let st = this.loaded[tank.index];
+    if (!st) st = this.loaded[tank.index] = { weapon: null, k: 0, pop: 0 };
+    const dt = Math.min(0.1, Math.max(0, info.dt));
+    if (st.weapon !== tank.weapon) {
+      if (st.weapon !== null && info.aiming) st.pop = 1;
+      st.weapon = tank.weapon;
+    }
+    st.k += ((info.aiming ? 1 : 0) - st.k) * Math.min(1, dt * (info.aiming ? 5 : 9));
+    st.pop = Math.max(0, st.pop - dt * 3.2);
+    if (st.k < 0.02) return;
+    const w = WEAPONS[tank.weapon];
+    if (!w) return;
+    const sprite = this.muzzleSprite(w.glow, w.color);
+    const breathe = this.reducedMotion ? 1 : 0.85 + 0.15 * Math.sin(time * 4.2 + tank.index * 1.7);
+    const r = (5.5 + 5 * st.pop) * breathe;
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = Math.min(1, st.k * (0.7 + 0.5 * st.pop));
+    ctx.drawImage(sprite, BASE_BARREL_LENGTH + 0.5 - r, -r, r * 2, r * 2);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  private muzzleSprite(glow: string, color: string): HTMLCanvasElement {
+    const key = glow + color;
+    let c = this.muzzleSprites.get(key);
+    if (c) return c;
+    c = document.createElement('canvas');
+    c.width = c.height = 48;
+    const g = c.getContext('2d');
+    if (g) {
+      const gr = g.createRadialGradient(24, 24, 0, 24, 24, 24);
+      gr.addColorStop(0, 'rgba(255,255,255,0.95)');
+      gr.addColorStop(0.16, color);
+      gr.addColorStop(0.42, hexAlpha(glow, 0.45));
+      gr.addColorStop(1, hexAlpha(glow, 0));
+      g.fillStyle = gr;
+      g.fillRect(0, 0, 48, 48);
+    }
+    if (this.muzzleSprites.size > 48) this.muzzleSprites.clear();
+    this.muzzleSprites.set(key, c);
+    return c;
+  }
+
   // ===================================================================================
   // Running gear
   // ===================================================================================
 
   /** Tread band, scrolling links and rotating wheels (hull frame, facing right). */
-  private drawRunningGear(ctx: CanvasRenderingContext2D, sp: TankSprites, pal: TankPalette, phase: number, moving: number, wreck: boolean): void {
+  private drawRunningGear(ctx: CanvasRenderingContext2D, sp: TankSprites, pal: TankPalette, phase: number, moving: number): void {
     drawSprite(ctx, sp.band);
     // Links: one path for the plates, one for their lit outer faces.
     ctx.fillStyle = pal.link;
@@ -213,10 +284,9 @@ export class TankRenderer implements TankRendererApi {
     ctx.fill();
 
     // Wheels.
-    const jig = wreck ? 0 : moving;
     for (let i = 0; i < ROAD_WHEELS.length; i++) {
       const wx = ROAD_WHEELS[i];
-      const wy = ROAD_WHEEL_Y + jig * Math.sin(phase * 0.9 + i * 1.9) * 0.28;
+      const wy = ROAD_WHEEL_Y + moving * Math.sin(phase * 0.9 + i * 1.9) * 0.28;
       this.drawWheel(ctx, sp.road, sp.roadShade, wx, wy, phase / ROAD_WHEEL_R);
     }
     this.drawWheel(ctx, sp.sprocket, sp.sprocketShade, TREAD_CX, TREAD_CY, phase / SPROCKET_R);
@@ -284,7 +354,7 @@ export class TankRenderer implements TankRendererApi {
     ctx.globalCompositeOperation = 'source-over';
   }
 
-  /** Pulsing heat inside the torn panel (hp < 35). */
+  /** Pulsing heat inside the torn panel (wear tier 3). */
   private drawTornGlow(ctx: CanvasRenderingContext2D, sp: TankSprites, time: number): void {
     const p = 0.55 + Math.sin(time * 5.3) * 0.22 + Math.sin(time * 17.1) * 0.08;
     ctx.globalCompositeOperation = 'lighter';
@@ -474,88 +544,6 @@ export class TankRenderer implements TankRendererApi {
       ctx.arc(0, 0, SHIELD_R * (0.12 + p * 0.65), 0, TAU);
       ctx.stroke();
     }
-    ctx.restore();
-  }
-
-  // ===================================================================================
-  // Wreck
-  // ===================================================================================
-
-  private drawWreck(ctx: CanvasRenderingContext2D, tank: TankState, st: TankAnim, pal: TankPalette, time: number): void {
-    const cp = charPalette(pal);
-    const l = this.look(tank.index, null);
-    // Wreck sprites are baked lazily: most tanks never need them.
-    const sp = l.char ?? (l.char = tankSprites(cp));
-    const flip = st.flip < 0 ? -1 : 1;
-    ctx.save();
-    ctx.scale(flip, 1);
-    this.drawRunningGear(ctx, sp, cp, tank.treadPhase * flip, 0, true);
-    // Slumped hull.
-    ctx.translate(0, 0.6);
-    drawSprite(ctx, sp.hull[3]);
-    drawSprite(ctx, sp.wreckRing);
-    ctx.restore();
-
-    // Bent barrel stub from the pivot, drooping toward the ground.
-    const phi = -tank.angle * DEG - tank.tilt;
-    const left = tank.angle > 90;
-    ctx.save();
-    ctx.translate(0, PIVOT_Y + 1.2);
-    ctx.rotate(phi);
-    if (left) ctx.scale(1, -1);
-    ctx.fillStyle = cp.outline;
-    ctx.fillRect(1, -2.6, 10.5, 5.2);
-    ctx.fillStyle = '#3a312d';
-    ctx.fillRect(1.5, -2.0, 10, 4.0);
-    ctx.fillStyle = '#5a4a42';
-    ctx.fillRect(1.5, -2.0, 10, 0.9);
-    ctx.translate(10.6, 0);
-    ctx.rotate(0.75);
-    ctx.fillStyle = cp.outline;
-    ctx.beginPath();
-    ctx.moveTo(-0.6, -2.5);
-    ctx.lineTo(7.4, -2.0);
-    ctx.lineTo(6.6, -0.6);
-    ctx.lineTo(8.1, 0.4);
-    ctx.lineTo(6.9, 2.4);
-    ctx.lineTo(-0.6, 2.5);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#2d2623';
-    ctx.beginPath();
-    ctx.moveTo(0, -1.9);
-    ctx.lineTo(6.8, -1.5);
-    ctx.lineTo(6.0, -0.4);
-    ctx.lineTo(7.3, 0.4);
-    ctx.lineTo(6.3, 1.8);
-    ctx.lineTo(0, 1.9);
-    ctx.closePath();
-    ctx.fill();
-    // Glowing torn tip.
-    ctx.globalCompositeOperation = 'lighter';
-    const heat = Math.max(0.3, 1 - st.deadT / 7);
-    ctx.globalAlpha = heat * (0.6 + 0.3 * Math.sin(time * 7));
-    ctx.drawImage(sp.heat, 3.5, -3.5, 7, 7);
-    ctx.restore();
-
-    // Embers flickering over the charred hull, cooling with time.
-    ctx.save();
-    ctx.scale(flip, 1);
-    ctx.globalCompositeOperation = 'lighter';
-    const ember = sp.ember;
-    const e = this.embers;
-    for (let i = 0; i < e.length; i += 4) {
-      const fl = 0.5 + 0.5 * Math.sin(time * e[i + 3] * 3.1 + e[i + 2]);
-      const a = heat * (0.25 + 0.75 * fl * fl);
-      if (a < 0.04) continue;
-      const s = 1.6 + fl * 1.8;
-      ctx.globalAlpha = a;
-      ctx.drawImage(ember, e[i] - s, e[i + 1] - s, s * 2, s * 2);
-    }
-    // Hot turret ring and torn panel.
-    ctx.globalAlpha = heat * (0.55 + 0.25 * Math.sin(time * 4.3));
-    ctx.drawImage(ember, -11, PIVOT_Y - 3.5, 22, 6);
-    ctx.drawImage(ember, TORN_X - 6, TORN_Y - 6, 12, 12);
     ctx.restore();
   }
 }

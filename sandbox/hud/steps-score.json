@@ -1,0 +1,18 @@
+[
+ {"wait": 1800},
+ {"eval": "__hud.auto(false); __hud.damage(1, 32)"},
+ {"wait": 260},
+ {"shot": "shots/hudsm/score-chip.png"},
+ {"eval": "__hud.picker(true)"},
+ {"wait": 900},
+ {"shot": "shots/hudsm/picker.png"},
+ {"eval": "__hud.picker(false); __hud.start()"},
+ {"wait": 800},
+ {"shot": "shots/hudsm/intro.png"},
+ {"eval": "__hud.turn(0, -7.6)"},
+ {"wait": 450},
+ {"shot": "shots/hudsm/turn.png"},
+ {"eval": "__hud.last(0); __hud.skip(1)"},
+ {"wait": 500},
+ {"shot": "shots/hudsm/final.png"}
+]

@@ -9,11 +9,12 @@ import { unpackRGBA } from '../core/color.ts';
 import type { GameEvent } from '../core/events.ts';
 import type { GameState, ProjectileState } from '../core/types.ts';
 import { CRATE_WEAPONS, WEAPONS, WEAPON_ORDER, type TrailStyle, type WeaponId } from '../core/weapons.ts';
-import { drawBody, fragmentHue, isPlanted, type BodyFrame } from './entities/bodies.ts';
+import { drawBody, fragmentHue, isMeteorRock, isPlanted, type BodyFrame } from './entities/bodies.ts';
+import { drawSeekerLaser, type LaserFrame } from './entities/laser.ts';
 import { canopySprite, crateSprite } from './entities/crateArt.ts';
 import { drawCollectGhost, drawCrate, type CrateFx } from './entities/crates.ts';
 import { blit, coreSprite, glowSprite, hueGlow, puffSprite, starSprite } from './entities/sprites.ts';
-import { Trail, TRAIL_SPEC } from './entities/trail.ts';
+import { Trail, TRAIL_SPEC, type Generation } from './entities/trail.ts';
 import { drawTrail, type TrailFrame } from './entities/trailDraw.ts';
 
 const MAX_SPLITS = 8;
@@ -23,7 +24,12 @@ const MAX_DRILLS = 4;
 const SPLIT_WINDOW = 0.3;
 const GHOST_LIFE = 0.65;
 
-interface SplitMark { x: number; y: number; t: number; weapon: WeaponId; live: boolean }
+/**
+ * A point where a projectile releases others (a 'split', a meteor spawn, an eruption burst).
+ * gold = goldT of the releasing shell (fragments of a slingshot shell stay gold), -1 = none;
+ * gen = generation of the releasing projectile (the released ones are gen + 1).
+ */
+interface SplitMark { x: number; y: number; t: number; weapon: WeaponId; live: boolean; gold: number; gen: Generation }
 interface Ghost { x: number; y: number; weapon: WeaponId; t0: number; live: boolean }
 interface DrillMark {
   x: number; y: number;
@@ -35,6 +41,13 @@ interface DrillMark {
   dirt: string;
   live: boolean;
 }
+
+const EXTRA_SPRITE_COLORS = [
+  '#ffb43a', '#ffe9a0', '#fff2c0', '#ff7a1f', '#ffcf6a', '#ffe27a', '#6dffb8', '#d8ff7a', '#ff2a3a', '#ff8a8a',
+  '#ff6a1a', '#ffd27a', '#ff7a2a', '#ff2a10', '#fff6b0', '#ffd400', '#fff0fa', '#c77dff', '#ff4fd8', '#4fe3ff',
+  '#7dff8a', '#ffd34f', '#ff4a12',
+];
+const EXTRA_PUFF_COLORS = ['#cfc8bb', '#9ed36a', '#c2baab', '#a8875f', '#4a4441'];
 
 const hash = (n: number): number => {
   const s = Math.sin(n * 91.345 + 47.853) * 43758.5453;
@@ -54,11 +67,12 @@ export class EntityRenderer implements EntityRendererApi {
   private readonly ghosts: Ghost[] = [];
   private readonly drills: DrillMark[] = [];
   private readonly crateFx = new Map<number, CrateFx>();
-  private readonly tf: TrailFrame = { now: 0, time: 0, wind: 0, quality: 'high' };
-  private readonly bf: BodyFrame = { time: 0, lowQuality: false };
+  private readonly tf: TrailFrame = { now: 0, time: 0, wind: 0, quality: 'high', reducedMotion: false };
+  private readonly bf: BodyFrame = { time: 0, lowQuality: false, reducedMotion: false, gen: 0, segment: 0 };
+  private readonly lf: LaserFrame = { time: 0, since: 0, lowQuality: false, reducedMotion: false };
 
   constructor() {
-    for (let i = 0; i < MAX_SPLITS; i++) this.splits.push({ x: 0, y: 0, t: 0, weapon: 'ember', live: false });
+    for (let i = 0; i < MAX_SPLITS; i++) this.splits.push({ x: 0, y: 0, t: 0, weapon: 'ember', live: false, gold: -1, gen: 0 });
     for (let i = 0; i < MAX_GHOSTS; i++) this.ghosts.push({ x: 0, y: 0, weapon: 'ember', t0: 0, live: false });
     for (let i = 0; i < MAX_DRILLS; i++) this.drills.push({ x: 0, y: 0, dx: 0, dy: 1, t0: 0, tEnd: 0, dirt: '#8a6a48', live: false });
     if (typeof document !== 'undefined') EntityRenderer.prewarm();
@@ -84,6 +98,13 @@ export class EntityRenderer implements EntityRendererApi {
       coreSprite(c);
       puffSprite(c);
     }
+    // Trail / body / laser accents of the newer weapons and the tracers.
+    for (const c of EXTRA_SPRITE_COLORS) {
+      glowSprite(c);
+      coreSprite(c);
+      starSprite(c);
+    }
+    for (const c of EXTRA_PUFF_COLORS) puffSprite(c);
     hueGlow(0);
     for (const id of CRATE_WEAPONS) { crateSprite(id); canopySprite(id); }
   }
@@ -115,6 +136,7 @@ export class EntityRenderer implements EntityRendererApi {
         else tr.pendingBreak = true;
       }
       const emit = !drilling && style !== 'none' && !isPlanted(p);
+      if (p.mode === 'homing' && tr.lockT < 0) tr.lockT = now;
       tr.follow(p.x, p.y, p.vx, p.vy, now, spacing, emit);
     }
 
@@ -127,7 +149,7 @@ export class EntityRenderer implements EntityRendererApi {
         // The projectile ended between frames: extend the ribbon to its last known spot.
         if (!tr.underground && tr.count > 0) tr.push(tr.hx, tr.hy, now);
       }
-      const life = TRAIL_SPEC[tr.style].life * (tr.fragment ? 0.75 : 1);
+      const life = tr.life;
       tr.expire(now, life);
       if (tr.done(now, life)) {
         this.byId.delete(tr.id);
@@ -162,23 +184,61 @@ export class EntityRenderer implements EntityRendererApi {
     } else if (p.fragment && p.weapon === 'starfall') {
       style = 'spark';
     }
+    // The release point this projectile came out of (fresh split / meteor spawn / eruption burst nearby).
+    let best: SplitMark | null = null;
+    let bestD = 90 * 90;
+    for (let i = 0; i < MAX_SPLITS; i++) {
+      const s = this.splits[i];
+      if (!s.live || s.weapon !== p.weapon) continue;
+      const d = (s.x - p.x) ** 2 + (s.y - p.y) ** 2;
+      if (d < bestD) { bestD = d; best = s; }
+    }
+    let gen: Generation = p.fragment ? 1 : 0;
+    if (best && (best.gen >= 1 ? 2 : 1) > gen) gen = best.gen >= 1 ? 2 : 1;
+    if (isMeteorRock(p)) gen = 1;
+    // Sim modes: Hydra mini-bomblets fly in mode 'mini', Caldera lava bombs in 'bomb'.
+    if (p.mode === 'mini') gen = 2;
+    else if (p.mode === 'bomb' && gen === 0) gen = 1;
+    const dg = p.data.gen;
+    if (dg === 1 || dg === 2) gen = dg;
+    // Meteors and lava bombs burn: fire-and-smoke trails instead of their parent's style.
+    if (gen > 0 && (p.weapon === 'meteor' || p.weapon === 'caldera')) style = 'fire';
     const tr = this.pool.pop() ?? new Trail();
-    tr.reset(p.id, p.weapon, style, p.fragment, hue, now);
+    tr.reset(p.id, p.weapon, style, p.fragment, hue, now, gen);
+    if (p.weapon === 'meteor' && gen > 0) tr.life = 1.15;
     this.trails.push(tr);
     this.byId.set(p.id, tr);
     // Fragments continue from the parent's split point so the streaks fan out of one spot.
-    if (p.fragment) {
-      let best: SplitMark | null = null;
-      let bestD = 90 * 90;
-      for (let i = 0; i < MAX_SPLITS; i++) {
-        const s = this.splits[i];
-        if (!s.live || s.weapon !== p.weapon) continue;
-        const d = (s.x - p.x) ** 2 + (s.y - p.y) ** 2;
-        if (d < bestD) { bestD = d; best = s; }
-      }
-      if (best) tr.seed(best.x, best.y, p.vx, p.vy, best.t);
+    if (best && p.fragment) {
+      tr.seed(best.x, best.y, p.vx, p.vy, best.t);
+      if (best.gold >= 0) tr.goldT = best.gold;
     }
     return tr;
+  }
+
+  /**
+   * Records a release point. With `inherit`, the releasing shell's trail (the nearest of that weapon)
+   * hands down its gold and generation.
+   */
+  private addMark(x: number, y: number, weapon: WeaponId, inherit: boolean): void {
+    let slot = this.splits[0];
+    for (let i = 0; i < MAX_SPLITS; i++) {
+      const s = this.splits[i];
+      if (!s.live) { slot = s; break; }
+      if (s.t < slot.t) slot = s;
+    }
+    slot.x = x; slot.y = y; slot.t = this.now; slot.weapon = weapon; slot.live = true;
+    slot.gold = -1;
+    slot.gen = 0;
+    if (!inherit) return;
+    let bestD = 70 * 70;
+    for (let i = 0; i < this.trails.length; i++) {
+      const tr = this.trails[i];
+      if (tr.weapon !== weapon) continue;
+      // Prefer the shell that just ended or is ending here (alive or dead this frame) over older debris.
+      const d = (tr.hx - x) ** 2 + (tr.hy - y) ** 2 + (tr.alive ? 0 : 30 * 30);
+      if (d < bestD) { bestD = d; slot.gold = tr.goldT; slot.gen = tr.gen; }
+    }
   }
 
   private markDrill(p: ProjectileState, state: GameState): void {
@@ -221,16 +281,15 @@ export class EntityRenderer implements EntityRendererApi {
       case 'matchStart':
         this.clear();
         break;
-      case 'split': {
-        let slot = this.splits[0];
-        for (let i = 0; i < MAX_SPLITS; i++) {
-          const s = this.splits[i];
-          if (!s.live) { slot = s; break; }
-          if (s.t < slot.t) slot = s;
-        }
-        slot.x = e.x; slot.y = e.y; slot.t = this.now; slot.weapon = e.weapon; slot.live = true;
+      case 'split':
+        this.addMark(e.x, e.y, e.weapon, true);
         break;
-      }
+      case 'meteor':
+        if (e.phase === 'spawn') this.addMark(e.x, e.y, 'meteor', false);
+        break;
+      case 'eruption':
+        if (e.phase === 'burst') this.addMark(e.x, e.y, 'caldera', false);
+        break;
       case 'bounce': {
         // Pin the exact contact point on the nearest live trail so the ribbon turns a crisp corner.
         let best: Trail | null = null;
@@ -261,6 +320,30 @@ export class EntityRenderer implements EntityRendererApi {
           }
         }
         break;
+      case 'slingshot': {
+        // Brighten the swinging projectile's trail for a moment, then keep it gold for the rest of the
+        // flight: it is now a trick shot.
+        // The projectile at the event point (exact sim position), else the nearest live trail head.
+        let best: Trail | null = null;
+        let bestD = 40 * 40;
+        for (let i = 0; i < state.projectiles.length; i++) {
+          const p = state.projectiles[i];
+          const d = (p.x - e.x) ** 2 + (p.y - e.y) ** 2;
+          if (d < bestD) { bestD = d; best = this.byId.get(p.id) ?? null; }
+        }
+        bestD = 90 * 90;
+        for (let i = 0; i < this.trails.length && !best; i++) {
+          const tr = this.trails[i];
+          if (!tr.alive) continue;
+          const d = (tr.hx - e.x) ** 2 + (tr.hy - e.y) ** 2;
+          if (d < bestD) { bestD = d; best = tr; }
+        }
+        if (best) {
+          best.boostT = this.now;
+          if (best.goldT < 0) best.goldT = this.now;
+        }
+        break;
+      }
       case 'teleport':
         // The beacon's trail simply fades; nothing to re-key.
         break;
@@ -318,6 +401,7 @@ export class EntityRenderer implements EntityRendererApi {
     tf.time = view.time;
     tf.wind = this.wind;
     tf.quality = view.quality;
+    tf.reducedMotion = view.reducedMotion;
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -326,11 +410,27 @@ export class EntityRenderer implements EntityRendererApi {
     const bf = this.bf;
     bf.time = view.time;
     bf.lowQuality = view.quality === 'low';
+    bf.reducedMotion = view.reducedMotion;
     const ps = state.projectiles;
+    // Seeker lock-on lasers go under every body.
+    const lf = this.lf;
+    lf.time = view.time;
+    lf.lowQuality = bf.lowQuality;
+    lf.reducedMotion = view.reducedMotion;
+    for (let i = 0; i < ps.length; i++) {
+      const p = ps[i];
+      if (p.weapon !== 'seeker' || p.mode !== 'homing') continue;
+      const tr = this.byId.get(p.id);
+      lf.since = tr && tr.lockT >= 0 ? this.now - tr.lockT : 1;
+      drawSeekerLaser(ctx, p, state, lf);
+    }
     const m = 120;
     for (let i = 0; i < ps.length; i++) {
       const p = ps[i];
       if (p.x < view.left - m || p.x > view.right + m || p.y < view.top - m || p.y > view.bottom + m) continue;
+      const tr = this.byId.get(p.id);
+      bf.gen = tr ? tr.gen : p.fragment ? 1 : 0;
+      bf.segment = tr ? tr.segment : 0;
       drawBody(ctx, p, bf);
     }
     ctx.restore();

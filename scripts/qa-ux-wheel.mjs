@@ -1,0 +1,30 @@
+// QA helper: wheel / keyboard controls check during the human's turn.
+import { chromium } from 'playwright';
+const b = await chromium.launch({ channel: 'chrome', headless: true, args: ['--ignore-gpu-blocklist', '--enable-unsafe-swiftshader'] });
+const p = await b.newPage({ viewport: { width: 1366, height: 768 } });
+p.on('pageerror', e => console.log('[pageerror]', e.message));
+await p.goto('http://127.0.0.1:5180/?play=cpu&biome=verdant&seed=3&mute=1'); await p.waitForTimeout(4500);
+const st = () => p.evaluate(() => { const g = __cc.game, t = g.state.tanks[g.state.activePlayer]; return { phase: g.state.phase, ctl: g.canControl(), w: t.weapon, a: t.angle, pw: t.power, x: Math.round(t.x) }; });
+console.log('start', await st());
+await p.mouse.move(683, 300);
+for (let i = 0; i < 3; i++) { await p.mouse.wheel(0, 100); await p.waitForTimeout(150); }
+console.log('wheel down x3', await st());
+await p.keyboard.down('Shift'); await p.mouse.wheel(0, 100); await p.keyboard.up('Shift'); await p.waitForTimeout(200);
+console.log('shift+wheel', await st());
+await p.keyboard.press('KeyE'); await p.waitForTimeout(100); console.log('E', await st());
+await p.keyboard.press('KeyQ'); await p.waitForTimeout(100); console.log('Q', await st());
+await p.keyboard.press('ArrowLeft'); await p.waitForTimeout(100); console.log('Left tap', await st());
+await p.keyboard.down('ArrowLeft'); await p.waitForTimeout(1000); await p.keyboard.up('ArrowLeft'); console.log('Left hold 1s', await st());
+await p.keyboard.down('Shift'); await p.keyboard.press('ArrowRight'); await p.keyboard.up('Shift'); console.log('Shift+Right', await st());
+await p.keyboard.press('ArrowUp'); console.log('Up', await st());
+await p.keyboard.down('KeyD'); await p.waitForTimeout(800); await p.keyboard.up('KeyD'); await p.waitForTimeout(300); console.log('D 0.8s', await st());
+await p.keyboard.press('KeyW'); await p.waitForTimeout(400); console.log('W picker open', await p.evaluate(() => __cc.hud.isWeaponPickerOpen?.() ?? document.querySelector('.cc-picker').classList.contains('is-open')), await p.evaluate(() => document.activeElement?.getAttribute('aria-label')));
+await p.keyboard.press('ArrowRight'); await p.keyboard.press('ArrowDown'); await p.waitForTimeout(100);
+console.log('focus after nav', await p.evaluate(() => document.activeElement?.getAttribute('aria-label')));
+await p.keyboard.press('Enter'); await p.waitForTimeout(300); console.log('picked', await st(), await p.evaluate(() => document.querySelector('.cc-picker').classList.contains('is-open')));
+await p.keyboard.press('Tab'); await p.waitForTimeout(400);
+await p.screenshot({ path: 'shots/qa-ux/picker-1366.png' });
+await p.keyboard.press('Escape'); await p.waitForTimeout(300);
+console.log('after Esc in picker: menu=', await p.evaluate(() => __cc.menus.current()), 'picker', await p.evaluate(() => document.querySelector('.cc-picker').classList.contains('is-open')));
+await p.keyboard.press('Space'); await p.waitForTimeout(300); console.log('Space', await st());
+await b.close();

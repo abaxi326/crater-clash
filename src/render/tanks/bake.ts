@@ -1,7 +1,7 @@
 /** Offscreen sprite helpers for the tank renderer (bake once, drawImage every frame). */
 
-/** Supersampling of baked sprites (device pixels per world unit). 3 keeps kill-cam zooms crisp. */
-export const SPRITE_SCALE = 3;
+/** Supersampling of baked sprites (pixels per base hull unit). 4 keeps the TANK_SCALE-enlarged tank crisp in camera zooms. */
+export const SPRITE_SCALE = 4;
 
 export interface Sprite {
   canvas: HTMLCanvasElement;
@@ -46,18 +46,37 @@ export function silhouette(src: Sprite, fill: string | ((ctx: CanvasRenderingCon
 }
 
 /**
- * Adds a uniform dark outline (`width` hull units) around a sprite's silhouette, so the whole tank
- * reads against any background without per-part strokes.
+ * Stamps `src` around a circle of radius `r` (hull units), building a dilated silhouette ring.
+ * `step` is the sample spacing in supersampled px: ~1 keeps a crisp outline free of scallops,
+ * a soft low-alpha halo gets away with coarser steps.
  */
-export function outlined(src: Sprite, color: string, width: number): Sprite {
-  const pad = width + 0.5;
+function stampRing(ctx: CanvasRenderingContext2D, src: Sprite, r: number, step = 1.2): void {
+  const n = Math.max(12, Math.ceil((Math.PI * 2 * r * SPRITE_SCALE) / step));
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    ctx.drawImage(src.canvas, src.x + Math.cos(a) * r, src.y + Math.sin(a) * r, src.w, src.h);
+  }
+}
+
+/**
+ * Adds a uniform dark outline (`width` hull units) around a sprite's silhouette, so the whole tank
+ * reads against any background without per-part strokes. An optional soft `halo` (extra hull units
+ * beyond the outline, feathered in two low-alpha steps) separates the silhouette from busy or
+ * same-hued scenery without reading as a heavier line.
+ */
+export function outlined(src: Sprite, color: string, width: number, halo = 0): Sprite {
+  const pad = width + halo + 0.5;
   const dark = silhouette(src, color);
+  const haloSteps: readonly (readonly [number, number])[] = halo > 0 ? [[width + halo, 0.16], [width + halo * 0.5, 0.2]] : [];
   return bake(src.x - pad, src.y - pad, src.w + pad * 2, src.h + pad * 2, (ctx) => {
-    const n = 12;
-    for (let i = 0; i < n; i++) {
-      const a = (i / n) * Math.PI * 2;
-      ctx.drawImage(dark.canvas, src.x + Math.cos(a) * width, src.y + Math.sin(a) * width, src.w, src.h);
+    for (const [r, alpha] of haloSteps) {
+      // Each ring is a union of opaque stamps, so it is built at full alpha and composited once.
+      const ring = bake(src.x - pad, src.y - pad, src.w + pad * 2, src.h + pad * 2, (rc) => stampRing(rc, dark, r, 3));
+      ctx.globalAlpha = alpha;
+      drawSprite(ctx, ring);
     }
+    ctx.globalAlpha = 1;
+    stampRing(ctx, dark, width);
     ctx.drawImage(src.canvas, src.x, src.y, src.w, src.h);
   });
 }

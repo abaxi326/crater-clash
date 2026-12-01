@@ -2,7 +2,7 @@ import { Game } from '../../src/sim/game.ts';
 for (let seed = 1; seed <= 10; seed++) {
   const g = new Game();
   const diffs = ['easy', 'normal', 'hard'] as const;
-  g.newMatch({ players: [{ name: 'a', kind: 'cpu', difficulty: diffs[seed % 3] }, { name: 'b', kind: 'cpu', difficulty: diffs[(seed + 1) % 3] }], biome: 'random', roundsToWin: 3, crates: true, seed: seed * 101, attract: true });
+  g.newMatch({ players: [{ name: 'a', kind: 'cpu', difficulty: diffs[seed % 3] }, { name: 'b', kind: 'cpu', difficulty: diffs[(seed + 1) % 3] }], biome: 'random', crates: true, seed: seed * 101, attract: true });
   for (let i = 0; i < 300 * 60; i++) {
     g.update(1 / 60);
     const st = g.state;

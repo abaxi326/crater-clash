@@ -17,6 +17,23 @@ export function ctx2d(c: HTMLCanvasElement): CanvasRenderingContext2D {
   return c.getContext('2d')!;
 }
 
+let sampler: CanvasRenderingContext2D | null = null;
+
+/**
+ * CSS rgb() of one pixel of `src`. Copies the pixel into a shared 1×1 read-optimised canvas so the
+ * (GPU-backed) source canvases are never read back (avoids Chrome's willReadFrequently warning).
+ */
+export function samplePixel(src: HTMLCanvasElement, x: number, y: number): string {
+  if (!sampler) {
+    const c = makeCanvas(1, 1);
+    sampler = c.getContext('2d', { willReadFrequently: true })!;
+  }
+  sampler.clearRect(0, 0, 1, 1);
+  sampler.drawImage(src, Math.round(x), Math.round(y), 1, 1, 0, 0, 1, 1);
+  const d = sampler.getImageData(0, 0, 1, 1).data;
+  return `rgb(${d[0]},${d[1]},${d[2]})`;
+}
+
 const smoother = (t: number): number => t * t * t * (t * (t * 6 - 15) + 10);
 
 /** Value noise in [-1, 1] whose lattice repeats every `cells` units (x measured in cells). */
@@ -130,4 +147,28 @@ export function mulberry(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/**
+ * Fills a ribbon along the polyline (xs[i], ys[i]) whose half-width at each point is hw[i]. Pass widths that
+ * fall to 0 at the ends for pointed, tapered strokes (cloud bands, lava streams) instead of round-capped lines.
+ * Builds the path only; the caller sets fillStyle and calls fill().
+ */
+export function ribbonPath(g: CanvasRenderingContext2D, xs: ArrayLike<number>, ys: ArrayLike<number>, hw: ArrayLike<number>, n = xs.length): void {
+  g.beginPath();
+  if (n < 2) return;
+  // Left edge forwards, right edge backwards; normals from the central-difference tangent.
+  for (let pass = 0; pass < 2; pass++) {
+    const side = pass ? -1 : 1;
+    for (let j = 0; j < n; j++) {
+      const i = pass ? n - 1 - j : j;
+      const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1);
+      let tx = xs[b] - xs[a], ty = ys[b] - ys[a];
+      const l = Math.hypot(tx, ty) || 1;
+      tx /= l; ty /= l;
+      const x = xs[i] - ty * hw[i] * side, y = ys[i] + tx * hw[i] * side;
+      if (j === 0 && pass === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    }
+  }
+  g.closePath();
 }

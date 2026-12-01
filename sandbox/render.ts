@@ -22,7 +22,7 @@ const scene = q.get('scene') ?? 'idle';
 
 function makeTank(index: PlayerIndex, x: number, y: number, angle: number): TankState {
   return {
-    index, x, y, vy: 0, airborne: false, fallStartY: y, tilt: 0, angle, power: 62, hp: 100, maxHp: 100, shield: 0,
+    index, x, y, vy: 0, airborne: false, fallStartY: y, tilt: 0, angle, power: 62, score: 0, damageTaken: 0, shield: 0, burn: 0,
     fuel: 240, alive: true, weapon: 'ember', ammo: startingAmmo(), moveDir: 0, treadPhase: 0, recoil: 0, hitFlash: 0,
     stats: { shots: 0, hits: 0, damageDealt: 0 },
   };
@@ -38,11 +38,11 @@ function makeState(b: BiomeId, s: number): GameState {
   return {
     config: {
       players: [{ name: 'You', kind: 'human', difficulty: 'normal' }, { name: 'Vortex', kind: 'cpu', difficulty: 'normal' }],
-      biome: b, roundsToWin: 2, crates: true, seed: s, attract: q.has('attract'),
+      mode: 'classic', biome: b, crates: true, seed: s, attract: q.has('attract'),
     },
-    phase: 'aiming', phaseTime: 0.8, paused: false, round: 1, turn: 1, activePlayer: 0, wins: [0, 0], biome: b, seed: s,
+    phase: 'aiming', phaseTime: 0.8, paused: false, round: 1, turn: 1, activePlayer: 0, biome: b, seed: s,
     wind: def.windScale * 4.5, gravity: GRAVITY * def.gravityScale, terrain, tanks,
-    projectiles: [], hazards: [], crates: [], roundWinner: null, matchWinner: null, cpuThinking: false, nextId: 1,
+    projectiles: [], hazards: [], crates: [], bodies: [], matchWinner: null, cpuThinking: false, nextId: 1,
   };
 }
 
@@ -194,10 +194,10 @@ function runScene(name: string): void {
       break;
     }
     case 'killcam':
+      // Final-shot style cinematic (score mode: tanks are never destroyed).
       explode(b.x, b.y - 6, 40);
-      b.alive = false;
-      emit({ type: 'tankDestroyed', target: 1, x: b.x, y: b.y - 12, by: 0 });
       renderer.hooks.slowMo(0.3, 1.4);
+      renderer.hooks.focus(b.x, b.y - 12, 1.35, 1.6);
       break;
     case 'cpu':
       state.activePlayer = 1;

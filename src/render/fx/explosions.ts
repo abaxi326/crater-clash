@@ -11,7 +11,9 @@ import { rand, rr, type Kit } from './kit.ts';
 
 const FIREWORK_COLORS = ['#ff4fd8', '#5ee7ff', '#ffe45c', '#7dff8a', '#ff7a45', '#b18cff'];
 
-export function explode(k: Kit, kind: ExplosionKind, x: number, y: number, R: number, primary: boolean, color: string, glow: string): void {
+/** `shake` scales the camera trauma (0 for chained secondaries whose source already shakes the camera). */
+export function explode(k: Kit, kind: ExplosionKind, x: number, y: number, R: number, primary: boolean, color: string, glow: string,
+  shake = 1): void {
   if (kind === 'none') return;
   const m = primary ? 1 : 0.55;
   // Colour-identity blasts keep a normal-blend body on their sparks/stars.
@@ -26,11 +28,14 @@ export function explode(k: Kit, kind: ExplosionKind, x: number, y: number, R: nu
     case 'beam': beamBlast(k, x, y, R, m); break;
     case 'dirt': dirt(k, x, y, R, m, color); break;
     case 'firework': firework(k, x, y, R, m, color); break;
+    // Weapon-specific kinds are drawn by fx/impacts.ts; these are generic stand-ins if ever reached.
+    case 'meteor': standard(k, x, y, R, m, glow); break;
+    case 'acid': small(k, x, y, R, m, glow); break;
   }
   k.p.bodyMode = false;
   // Camera response proportional to size.
   const trauma = clamp(R / 120, 0.12, 0.8) * (primary ? 1 : 0.45) * (kind === 'heavy' ? 1.35 : 1);
-  k.shake(trauma);
+  if (shake > 0) k.shake(trauma * shake);
   if (primary && R >= 34) k.shockwave(x, y, clamp(R / 90, 0.25, 1) * (kind === 'heavy' ? 1.2 : 1));
   if (primary && (kind === 'heavy' || kind === 'void' || kind === 'beam')) k.chroma(kind === 'heavy' ? 0.55 : 0.45);
   if (primary && R >= 70) k.flashScreen(kind === 'void' ? '#c9a6ff' : '#fff1d6', 0.28);

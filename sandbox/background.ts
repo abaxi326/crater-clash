@@ -1,7 +1,10 @@
 // Sandbox: Background in isolation with a real generated terrain composited on top.
-// URL params: biome, seed, wind, zoom, cx, cy, sim (pre-advance seconds), quality, thumbs=1, sweep=1 (animated camera).
+// URL params: biome, seed, wind, zoom, cx, cy, sim (pre-advance seconds), quality, thumbs=1, sweep=1 (animated camera),
+// decor=0 (hide decorations), bodies=1 (placeholder discs where generateBodies() puts the gravity bodies).
 import { Background } from '../src/render/background.ts';
-import { BIOMES, BIOME_IDS, type BiomeId } from '../src/core/biomes.ts';
+import { BIOMES, BIOME_IDS, SPACE_BIOME_IDS, type BiomeId } from '../src/core/biomes.ts';
+import { Decor } from '../src/render/decor.ts';
+import { generateBodies } from '../src/sim/bodies.ts';
 import { WORLD_H, WORLD_W } from '../src/core/constants.ts';
 import type { ViewInfo } from '../src/contracts.ts';
 import type { Quality } from '../src/core/settings.ts';
@@ -26,14 +29,34 @@ if (q.get('thumbs') === '1') {
   const box = document.getElementById('thumbs')!;
   box.style.display = 'flex';
   const t0 = performance.now();
-  for (const id of BIOME_IDS) box.appendChild(bg.thumbnail(id, 360, 220));
-  for (const id of BIOME_IDS) box.appendChild(bg.thumbnail(id, 180, 110));
+  const ids = [...BIOME_IDS, ...SPACE_BIOME_IDS];
+  for (const id of ids) box.appendChild(bg.thumbnail(id, 360, 220));
+  for (const id of ids) box.appendChild(bg.thumbnail(id, 180, 110));
+  // Non-16:9 cards: discs must stay round (canvas is shown in a box of another aspect).
+  for (const [w, h] of [[300, 300], [400, 160]]) {
+    for (const id of ['lunar', 'nebula'] as BiomeId[]) {
+      const c = bg.thumbnail(id, 384, 216);
+      const wrap = document.createElement('div');
+      wrap.style.cssText = `position:relative;width:${w}px;height:${h}px;overflow:hidden;border-radius:12px`;
+      const cc = c.cloneNode() as HTMLCanvasElement; // keeps the inline object-fit set by thumbnail()
+      cc.style.position = 'absolute';
+      cc.style.inset = '0';
+      cc.style.width = '100%';
+      cc.style.height = '100%';
+      cc.getContext('2d')!.drawImage(c, 0, 0);
+      wrap.appendChild(cc);
+      box.appendChild(wrap);
+    }
+  }
   hud.textContent = `thumbs ${(performance.now() - t0).toFixed(0)} ms`;
 } else {
   const t0 = performance.now();
   bg.setBiome(biome, seed);
   const buildMs = performance.now() - t0;
-  const { terrain } = generateTerrain(BIOMES[biome], seed);
+  const { terrain, spawns } = generateTerrain(BIOMES[biome], seed);
+  const decor = new Decor();
+  if (q.get('decor') !== '0') decor.build(BIOMES[biome], seed, terrain, spawns, quality === 'low');
+  const bodies = q.get('bodies') === '1' ? generateBodies(seed, terrain, spawns) : [];
   const img = new ImageData(WORLD_W, WORLD_H);
   terrain.writeRGBA({ x0: 0, y0: 0, x1: WORLD_W, y1: WORLD_H }, img.data);
   const ground = document.createElement('canvas');
@@ -72,6 +95,18 @@ if (q.get('thumbs') === '1') {
     bg.drawBack(ctx, view);
     ctx.setTransform(scale, 0, 0, scale, -view.left * scale, -view.top * scale);
     ctx.drawImage(ground, 0, 0);
+    decor.update(dt, time);
+    decor.draw(ctx, { a: scale, b: 0, c: 0, d: scale, e: -view.left * scale, f: -view.top * scale }, view, time, wind);
+    for (const b of bodies) {
+      // Placeholder only (the real bodies are drawn by the entity renderer).
+      const gr = ctx.createRadialGradient(b.x - b.radius * 0.35, b.y - b.radius * 0.35, 0, b.x, b.y, b.radius);
+      gr.addColorStop(0, b.kind === 'blackHole' ? '#000' : '#d8c8b8');
+      gr.addColorStop(1, b.kind === 'blackHole' ? '#000' : '#3a3040');
+      ctx.fillStyle = gr;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
     bg.drawFront(ctx, view);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     drawMs += performance.now() - t1;

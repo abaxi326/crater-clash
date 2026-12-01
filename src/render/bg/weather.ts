@@ -28,6 +28,8 @@ export class Weather {
   private main: HTMLCanvasElement = makeCanvas(1, 1);
   private alt: HTMLCanvasElement = makeCanvas(1, 1);
   private additive = false;
+  /** Deep space: slow, sparse, varied dust motes instead of lunar stardust. */
+  private space = false;
   private rnd = Math.random;
 
   setBiome(b: BiomeDef, _seed: number): void {
@@ -35,6 +37,7 @@ export class Weather {
     this.seeded = false;
     const p = b.palette;
     this.additive = false;
+    this.space = !!b.space;
     switch (this.kind) {
       case 'pollen':
         this.main = glowSprite(32, [[0, 'rgba(255,252,225,1)'], [0.3, rgba(p.accent, 0.75)], [1, rgba(p.accent, 0)]]);
@@ -57,6 +60,10 @@ export class Weather {
         this.additive = true;
         this.main = glowSprite(32, [[0, 'rgba(235,245,255,1)'], [0.25, rgba(p.accent, 0.6)], [1, rgba(p.accent, 0)]]);
         this.alt = glowSprite(32, [[0, 'rgba(255,255,255,1)'], [0.12, 'rgba(200,225,255,0.7)'], [1, 'rgba(150,190,255,0)']]);
+        if (this.space) {
+          this.main = glowSprite(32, [[0, rgba(p.rim, 0.9)], [0.35, rgba(p.accent, 0.35)], [1, rgba(p.accent, 0)]]);
+          this.alt = glowSprite(32, [[0, 'rgba(255,255,255,1)'], [0.1, rgba(p.rim, 0.8)], [0.4, rgba(p.haze, 0.18)], [1, rgba(p.haze, 0)]]);
+        }
         break;
     }
   }
@@ -96,6 +103,12 @@ export class Weather {
           }
           break;
         default:
+          if (this.space) {
+            // Weightless drift: slow lazy loops, nearer motes move a little faster (parallax feel).
+            vx = (Math.sin(t * 0.13 + this.ph[i]) * 3 + 2.2) * z;
+            vy = this.vy[i] * 0.6 * z + Math.cos(t * 0.17 + this.ph[i] * 1.3) * 2.2;
+            break;
+          }
           vx = (Math.sin(t * 0.2 + this.ph[i]) * 4 + 1.5) * z;
           vy = this.vy[i] * z + Math.cos(t * 0.27 + this.ph[i]) * 3;
       }
@@ -126,7 +139,7 @@ export class Weather {
 
   draw(ctx: CanvasRenderingContext2D, view: ViewInfo): void {
     if (!this.seeded) this.seed(view);
-    const count = COUNTS[view.quality] ?? 120;
+    const count = Math.round((COUNTS[view.quality] ?? 120) * (this.space ? 0.55 : 1));
     const m = 40;
     const L = view.left - m, T = view.top - m;
     const W = view.right - view.left + m * 2, H = view.bottom - view.top + m * 2;
@@ -197,6 +210,15 @@ export class Weather {
           }
           break;
         default:
+          if (this.space) {
+            // Most motes are faint specks; a few nearer ones are larger, softer and catch the light.
+            const near = z > 1.3;
+            s = (near ? 7 : 3.2) * z;
+            const tw = 0.6 + 0.4 * Math.sin(t * 0.6 + this.ph[i] * 3);
+            ctx.globalAlpha = (near ? 0.22 : 0.4) * tw;
+            ctx.drawImage(alt ? this.alt : this.main, x - s / 2, y - s / 2, s, s);
+            break;
+          }
           if (alt) {
             const tw = Math.max(0, Math.sin(t * 1.1 + this.ph[i] * 4));
             s = 10 * z * (0.5 + tw);

@@ -3,97 +3,123 @@
  * primitives; explosions are delegated to explosions.ts.
  */
 import type { GameEvent } from '../../core/events.ts';
-import type { GameState, TankState } from '../../core/types.ts';
+import type { GameState } from '../../core/types.ts';
 import { WEAPONS } from '../../core/weapons.ts';
 import { TEAMS } from '../../core/teams.ts';
 import { DEG, TAU, clamp } from '../../core/math.ts';
 import { tankCenter } from '../../core/geometry.ts';
-import { TANK_CENTER_HEIGHT } from '../../core/constants.ts';
+import { TANK_SCALE as S, WORLD_H, WORLD_W } from '../../core/constants.ts';
 import { LAYER_BACK, P_DUST, P_FIRE, P_GLOW, P_SHARD, P_SMOKE } from '../particles.ts';
 import { shardSprite } from '../sprites.ts';
-import { E_CHUNK, E_COLUMN, E_HEX, E_RETICLE, E_STROKE_RING, E_TEXT } from './effects.ts';
+import { E_COLUMN, E_HEX, E_RETICLE, E_STROKE_RING, E_TEXT, type Effect } from './effects.ts';
 import { bolt, explode, groundGlow } from './explosions.ts';
+import { weaponImpact } from './impacts.ts';
+import { muzzleFlash } from './muzzle.ts';
+import { aegisLattice, hydraSplit, resetWeaponFx, teleportBeam, weaponEvent } from './weaponEvents.ts';
+import { DECAL_ASH, DECAL_CHAR } from './shapes.ts';
 import { rand, rr, type Kit } from './kit.ts';
-import { part, renderText, type TextBitmap, type TextPart } from './text.ts';
+import type { ScorePopups } from './popups.ts';
+import { bodyImpact, slingshot } from './space.ts';
+import { part, renderText, type TextBitmap } from './text.ts';
+import { cometImpact, type CometTracker } from './comet.ts';
+import type { SkillCallouts } from './skill.ts';
 
 const CONFETTI = ['#ff4fd8', '#5ee7ff', '#ffe45c', '#7dff8a', '#ff7a45', '#b18cff', '#ffffff'];
 const SHIELD = '#6ee7ff';
-const HEAL = '#5dff9b';
-
-/** Per-target stacking so simultaneous numbers do not overlap. */
-const stackTime = new Float64Array(2);
-const stackIdx = new Int32Array(2);
-
-let plusGlyph: TextBitmap | null = null;
+/** Cluster weapons whose blasts are all fragments (primary=false) once they split. */
+const CLUSTER = new Set(['trident', 'starfall', 'meteor']);
 
 export interface EventCtx {
   k: Kit;
-  /** Real-ish clock for text stacking. */
+  /** Sim clock (Kit.now) at the event. */
   now: number;
-  /** Wreck start times per player (for smoulder intensity). */
-  destroyedAt: Float64Array;
+  /** Score popups (one live, merging popup per damaged tank). */
+  pops: ScorePopups;
+  /** Final-shot cinematic armed for this player's shot (-1 = disarmed); consumed by its first impact. */
+  finalShot: number;
+  /**
+   * The armed final shot (or one of its fragments) left the world, fizzled or was swallowed by a body.
+   * Resolved by updateFinalShot() once no projectile is left in flight.
+   */
+  finalMiss: { x: number; y: number; visible: boolean } | null;
+  /** Comet launch / impact speeds (its blast scales with the impact speed ratio). */
+  comet: CometTracker;
+  /** Skill-shot callouts and near-miss cues. */
+  skill: SkillCallouts;
+  /** Sim time the final-shot cinematic last played (a skill callout then skips its own slow-mo). */
+  cinematicAt: number;
 }
 
-function floatText(k: Kit, x: number, y: number, bmp: TextBitmap, scale: number, rise: number, life: number, delay = 0): void {
+function floatText(k: Kit, x: number, y: number, bmp: TextBitmap, scale: number, rise: number, life: number, delay = 0): Effect {
   const e = k.fx.add(E_TEXT, x, y, life);
   e.canvas = bmp.canvas; e.w = bmp.w; e.h = bmp.h;
   e.r = scale; e.r2 = rise; e.delay = delay; e.normal = true;
+  return e;
 }
 
-function stackOffset(ctx: EventCtx, target: number): number {
-  if (ctx.now - stackTime[target] > 0.7) stackIdx[target] = 0;
-  stackTime[target] = ctx.now;
-  return stackIdx[target]++ * 30;
+/** Arms the final-shot cinematic to play at (x, y) now (disarming it). */
+function consumeFinalShot(ctx: EventCtx, x: number, y: number, s: number): void {
+  ctx.finalShot = -1;
+  ctx.finalMiss = null;
+  ctx.cinematicAt = ctx.now;
+  finalShotCinematic(ctx.k, x, y, s);
 }
 
-const tankTop = (t: TankState): { x: number; y: number } => {
-  const c = tankCenter(t);
-  return { x: c.x, y: c.y - TANK_CENTER_HEIGHT - 30 };
-};
+/** Notes that the armed final shot ended without a blast at (x, y); resolved once nothing is in flight. */
+function finalShotMissed(ctx: EventCtx, x: number, y: number, visible: boolean): void {
+  if (ctx.finalShot < 0) return;
+  ctx.finalMiss = { x, y, visible };
+}
+
+/**
+ * Per frame: when the armed final shot ended without any blast (every projectile gone off-world,
+ * fizzled or swallowed), play a reduced cue at the last point so the game does not end silently.
+ */
+export function updateFinalShot(ctx: EventCtx, state: GameState): void {
+  const miss = ctx.finalMiss;
+  if (!miss || ctx.finalShot < 0) return;
+  for (const p of state.projectiles) if (p.data.dead !== 1) return;
+  ctx.finalShot = -1;
+  ctx.finalMiss = null;
+  ctx.cinematicAt = ctx.k.now;
+  if (miss.visible) finalShotCinematic(ctx.k, miss.x, miss.y, 0.6);
+  else finalShotEdge(ctx.k, miss.x, miss.y);
+}
 
 export function handleEvent(ctx: EventCtx, e: GameEvent, state: GameState): void {
   const k = ctx.k;
   switch (e.type) {
     case 'roundStart':
       k.clear();
+      resetWeaponFx();
       k.setBiome(e.biome);
-      ctx.destroyedAt[0] = ctx.destroyedAt[1] = -1;
+      ctx.pops.clear();
+      ctx.finalShot = -1;
+      ctx.finalMiss = null;
+      ctx.comet.clear();
+      ctx.skill.clear();
+      break;
+
+    case 'turnStart':
+      // Last turn's popups clear out before the new player's tag and chevron appear over a tank.
+      ctx.pops.fadeAll(k);
+      ctx.skill.fadeAll();
+      break;
+
+    case 'skillShot':
+      ctx.skill.skillShot(k, e, state, ctx.now - ctx.cinematicAt < 1.2);
+      break;
+
+    case 'nearMiss':
+      ctx.skill.nearMiss(k, e, state);
       break;
 
     case 'fire': {
       const w = WEAPONS[e.weapon];
-      const big = e.weapon === 'thunderhead';
-      const a = e.angle * DEG;
-      const dx = Math.cos(a), dy = -Math.sin(a);
-      const s = big ? 1.5 : 1;
-      // Directional muzzle blast: a cone of short-lived fire, a hot glow and forward sparks.
-      k.flash(e.x + dx * 6, e.y + dy * 6, 26 * s, k.glowWhite, 0.1);
-      k.flash(e.x + dx * 12, e.y + dy * 12, 60 * s, k.glowSpr(w.glow, 0.4), 0.16, 0.8);
-      const n = k.n(9 * s, 4);
-      for (let i = 0; i < n; i++) {
-        const sp = rr(140, 420) * s;
-        const da = rr(-0.28, 0.28);
-        const c = Math.cos(da), sn = Math.sin(da);
-        const vx = (dx * c - dy * sn) * sp, vy = (dx * sn + dy * c) * sp;
-        const j = k.p.spawn(P_FIRE, e.x, e.y, vx, vy, rr(0.1, 0.2), rr(14, 24) * s, 0);
-        if (j >= 0) { k.p.s1[j] = k.p.s0[j] * 1.6; k.p.drag[j] = 7; k.p.grav[j] = 0; }
-      }
-      // Side jets perpendicular to the barrel (muzzle brake).
-      for (let side = -1; side <= 1; side += 2) {
-        const j = k.p.spawn(P_FIRE, e.x, e.y, -dy * side * 160 * s, dx * side * 160 * s, 0.12, 9 * s, 0);
-        if (j >= 0) { k.p.drag[j] = 8; k.p.grav[j] = 0; }
-      }
-      k.sparks(e.x, e.y, 7 * s, 200, 520, k.sparkSpr(w.glow), 0.35, 2.4, Math.atan2(dy, dx), 0.35);
-      // Smoke drifting forward from the muzzle.
-      const sm = k.n(3 * s, 2);
-      for (let i = 0; i < sm; i++) {
-        const sp = rr(30, 90);
-        const j = k.p.spawn(P_SMOKE, e.x + dx * 10, e.y + dy * 10, dx * sp + rr(-10, 10), dy * sp - 10, rr(1.1, 1.8), rr(18, 28) * s, k.smokeLight[i & 3]);
-        if (j >= 0) { k.p.s1[j] = k.p.s0[j] * 2.6; k.p.alpha[j] = 0.6; }
-      }
-      k.light(e.x, e.y, 150 * s, '#ffc070', 1.3 * s, 0.14);
-      k.shake(big ? 0.32 : 0.15);
-      if (big) k.chroma(0.15);
+      if (e.weapon === 'comet') ctx.comet.onFire(e.player, e.power);
+      // Instant utilities are not cannon shots: their 'utility' / 'shieldUp' events carry the visuals.
+      if (w.instant) break;
+      muzzleFlash(k, e);
       break;
     }
 
@@ -105,8 +131,18 @@ export function handleEvent(ctx: EventCtx, e: GameEvent, state: GameState): void
       break;
     }
 
+    case 'bodyImpact':
+      bodyImpact(k, e, state);
+      if (e.owner === ctx.finalShot) finalShotMissed(ctx, e.x, e.y, true);
+      break;
+
+    case 'slingshot':
+      slingshot(k, e, state);
+      break;
+
     case 'split': {
       const w = WEAPONS[e.weapon];
+      if (e.weapon === 'hydra') { hydraSplit(k, e.x, e.y, e.count); break; }
       k.flash(e.x, e.y, 36, k.glowWhite, 0.14);
       k.flash(e.x, e.y, 70, k.glowSpr(w.glow, 0.5), 0.3, 0.9);
       k.ring(e.x, e.y, 6, 54, k.ringSpr(w.color), 0.35, 0.8);
@@ -159,13 +195,32 @@ export function handleEvent(ctx: EventCtx, e: GameEvent, state: GameState): void
 
     case 'explosion': {
       const w = WEAPONS[e.weapon];
-      explode(k, e.kind, e.x, e.y, e.radius, e.primary, w.color, w.glow);
-      if (e.kind !== 'dirt' && e.kind !== 'none') groundGlow(k, e.x, e.y, e.radius, e.kind === 'void' ? w.glow : '#ff9a40');
+      // Cluster weapons only ever blast as fragments once split: their first fragment takes the cinematic.
+      if (ctx.finalShot >= 0 && e.owner === ctx.finalShot && (e.primary || CLUSTER.has(e.weapon))) {
+        consumeFinalShot(ctx, e.x, e.y, clamp(e.radius / 60, 0.6, 1.4));
+      }
+      ctx.pops.noteBlast(e.x, e.y, e.radius, ctx.now);
+      // Faultline eruptions ride on the quake's own (gentle) shake rather than stacking blast trauma.
+      const shake = !e.primary && e.weapon === 'faultline' ? 0 : 1;
+      if (e.weapon === 'comet' && e.kind !== 'none') {
+        cometImpact(k, e, ctx.comet.ratio(e.owner, e.x, e.y, state));
+        groundGlow(k, e.x, e.y, e.radius, '#7fdcff');
+        break;
+      }
+      if (e.kind !== 'none' && weaponImpact(k, e)) break;
+      explode(k, e.kind, e.x, e.y, e.radius, e.primary, w.color, w.glow, shake);
+      if (e.kind !== 'dirt' && e.kind !== 'none') {
+        groundGlow(k, e.x, e.y, e.radius, e.kind === 'void' ? w.glow : '#ff9a40');
+        // Ember Shell, Fireworks, Singularity…: a scorch ring (ash for the void, lighter for small blasts).
+        k.decal(e.x, e.y, e.radius, e.kind === 'void' ? DECAL_ASH : DECAL_CHAR, 9, e.primary ? 1 : 0.6);
+      }
       break;
     }
 
     case 'mound': {
       if (e.radius <= 4) break;
+      // Earthmaker as the final shot: no blast, so the mound itself gets the cinematic.
+      if (ctx.finalShot >= 0) consumeFinalShot(ctx, e.x, e.y, 0.8);
       const n = k.n(e.radius / 4);
       for (let i = 0; i < n; i++) {
         const gx = e.x + rr(-1, 1) * e.radius;
@@ -183,48 +238,61 @@ function handleEvent2(ctx: EventCtx, e: GameEvent, state: GameState): void {
   const k = ctx.k;
   switch (e.type) {
     case 'damage': {
-      const t = state.tanks[e.target];
-      const top = tankTop(t);
-      const team = TEAMS[e.target];
-      const off = stackOffset(ctx, e.target);
-      const lines: TextPart[][] = [];
-      if (e.direct) lines.push([part('DIRECT HIT!', 15, '#ffd84a', 900)]);
-      const main: TextPart[] = [];
-      if (e.amount > 0) main.push(part(`-${e.amount}`, e.amount >= 30 ? 40 : 32, team.primary, 900));
-      if (e.absorbed > 0) main.push(part(`${e.absorbed}`, 22, SHIELD, 800, true));
-      if (!main.length) break;
-      lines.push(main);
-      const size = 1 + clamp(e.amount / 60, 0, 0.45);
-      floatText(k, top.x, top.y - off, renderText(lines), size, 46, 1.6);
-      // Hit sparks at the tank.
-      const c = tankCenter(t);
-      k.sparks(c.x, c.y, e.direct ? 16 : 8, 160, 420, k.sparkSpr(e.direct ? '#fff1a8' : '#ffb54a'), 0.4, 2.6, -Math.PI / 2, 1.4);
+      const c = tankCenter(state.tanks[e.target]);
+      ctx.pops.damage(k, e, state, ctx.now);
+      // Hit sparks at the tank (a fire tick only spits a few embers: the flames themselves are drawn per frame).
+      if (e.burn) {
+        if (e.amount > 0) k.embers(c.x, c.y - 6 * S, 2, 70, k.emberOrange, 0.9, 3, 16 * S);
+      } else if (e.amount > 0) {
+        k.sparks(c.x, c.y, e.direct ? 16 : 8, 160, 420, k.sparkSpr(e.direct ? '#fff1a8' : '#ffb54a'), 0.4, 2.6, -Math.PI / 2, 1.4);
+      }
       if (e.direct) {
-        k.flash(c.x, c.y, 60, k.glowWhite, 0.14, 0.9);
+        k.flash(c.x, c.y, 60 * S, k.glowWhite, 0.14, 0.9);
         k.hitStop(0.06);
         k.shake(0.3);
       }
       if (e.absorbed > 0) {
         const r = k.fx.add(E_HEX, c.x, c.y, 0.5);
-        r.r = 44; r.r2 = 9; r.color = SHIELD; r.a = 0.9;
+        r.r = 44 * S; r.r2 = 9; r.color = SHIELD; r.a = 0.9;
       }
       break;
     }
 
-    case 'heal': {
-      const t = state.tanks[e.target];
-      const top = tankTop(t);
-      const c = tankCenter(t);
-      floatText(k, top.x, top.y - stackOffset(ctx, e.target), renderText([[part(`+${e.amount}`, 36, HEAL, 900)]]), 1.1, 46, 1.6);
-      k.flash(c.x, c.y, 90, k.glowSpr('#22ff7a', 0.4), 0.5, 0.6);
-      k.stars(c.x, c.y, 18, 120, k.starSpr(HEAL), 1.1, 12);
-      // Rising plus glyphs around the hull.
-      if (!plusGlyph) plusGlyph = renderText([[part('+', 22, HEAL, 900)]], '#0b2a18');
-      const n = k.n(8, 4);
-      for (let i = 0; i < n; i++) {
-        floatText(k, c.x + rr(-34, 34), c.y + rr(-6, 14), plusGlyph, rr(0.55, 1), rr(40, 70), rr(0.9, 1.4), i * 0.07);
+    case 'lastShot': {
+      // Final-shot cinematic: instant utilities play it at once; projectiles arm it for their first primary blast.
+      if (WEAPONS[e.weapon].instant) {
+        const c = tankCenter(state.tanks[e.player]);
+        finalShotCinematic(k, c.x, c.y, 0.6);
+      } else {
+        ctx.finalShot = e.player;
+        ctx.finalMiss = null;
       }
-      k.light(c.x, c.y, 120, '#5dff9b', 0.8, 0.8);
+      break;
+    }
+
+    case 'matchOver': {
+      // A miss still pending here (never resolved by updateFinalShot) has nothing left to show.
+      ctx.finalShot = -1;
+      ctx.finalMiss = null;
+      if (e.winner === null) break;
+      // Victory: team-coloured confetti and stars over the winning tank.
+      const c = tankCenter(state.tanks[e.winner]);
+      const team = TEAMS[e.winner];
+      const cols = [team.primary, team.light, team.glow, '#ffffff', '#ffe45c'];
+      for (let b = 0; b < 3; b++) {
+        k.later(b * 0.28, () => {
+          const y = c.y - 40 * S;
+          const n = k.n(30, 10);
+          for (let i = 0; i < n; i++) {
+            const a = -Math.PI / 2 + rr(-1, 1), sp = rr(220, 480);
+            const j = k.p.spawn(P_SHARD, c.x, y, Math.cos(a) * sp, Math.sin(a) * sp, rr(1.4, 2.2), rr(7, 11), shardSprite(cols[i % cols.length], i & 3));
+            if (j >= 0) { k.p.grav[j] = 0.35; k.p.drag[j] = 2.4; }
+          }
+          k.stars(c.x, y, 10, 200, k.starSpr(team.light), 1, 12);
+          k.flash(c.x, y, 90, k.glowSpr(team.glow, 0.5), 0.35, 0.8);
+        });
+      }
+      k.light(c.x, c.y, 200, team.glow, 1, 1.2);
       break;
     }
 
@@ -232,8 +300,9 @@ function handleEvent2(ctx: EventCtx, e: GameEvent, state: GameState): void {
       const t = state.tanks[e.target];
       const c = tankCenter(t);
       const r = k.fx.add(E_HEX, c.x, c.y, 0.75);
-      r.r = 46; r.r2 = 9; r.color = SHIELD; r.a = 1;
-      k.ring(c.x, c.y, 8, 64, k.ringSpr(SHIELD), 0.45, 0.8);
+      r.r = 46 * S; r.r2 = 9; r.color = SHIELD; r.a = 0.6;
+      aegisLattice(k, c.x, c.y, 50 * S);
+      k.ring(c.x, c.y, 8, 64 * S, k.ringSpr(SHIELD), 0.45, 0.8);
       k.flash(c.x, c.y, 100, k.glowSpr('#3dd8ff', 0.4), 0.45, 0.6);
       k.stars(c.x, c.y, 10, 90, k.starSpr(SHIELD), 0.8, 10);
       k.light(c.x, c.y, 140, SHIELD, 0.9, 0.6);
@@ -251,50 +320,12 @@ function handleEvent2(ctx: EventCtx, e: GameEvent, state: GameState): void {
       break;
     }
 
-    case 'tankDestroyed': {
-      const t = state.tanks[e.target];
-      const team = TEAMS[e.target];
-      const x = e.x, y = e.y;
-      ctx.destroyedAt[e.target] = k.now;
-      // Stage 1: a heavy blast centred on the hull.
-      explode(k, 'heavy', x, y, 64, true, '#ff5a36', '#ff8a2a');
-      groundGlow(k, x, y, 64, '#ff7a30');
-      // The turret is blown off, spinning, trailing smoke.
-      const chunk = k.fx.add(E_CHUNK, x, y - 18, 2.6);
-      const dir = t.angle > 90 ? 1 : -1;
-      chunk.vx = dir * rr(90, 170); chunk.vy = rr(-560, -460);
-      chunk.vrot = dir * rr(9, 13); chunk.color = team.primary;
-      chunk.lightR = 70; chunk.lightI = 0.7; chunk.lightColor = '#ff8a30';
-      // Stage 2: secondary cook-off pops around the wreck.
-      for (let i = 0; i < 3; i++) {
-        k.later(0.22 + i * 0.16, () => {
-          const px = x + rr(-26, 26), py = y - rr(4, 24);
-          explode(k, 'small', px, py, rr(18, 26), false, '#ffb347', '#ff7a1a');
-        });
-      }
-      // Stage 3: a burning hulk.
-      k.later(0.5, () => {
-        k.fire(x, y - 10, 18, 20, 40, 1, 80);
-        k.embers(x, y - 12, 26, 220, k.emberOrange, 2.2, 5, 16);
-        k.smoke(x, y - 30, 5, 22, 70, 3.4, 40);
-      });
-      k.sparks(x, y, 30, 300, 900, k.sparkGold, 0.8, 3.6, -Math.PI / 2, 1.3);
-      k.light(x, y, 420, '#ff7a30', 2.4, 0.9);
-      if (!k.reducedMotion) {
-        k.hooks.slowMo(0.3, 1.4);
-        k.hooks.focus(x, y, 1.35, 1.6);
-        k.hooks.flash('#fff2dc', 0.55);
-        k.hooks.shake(0.9);
-      }
-      break;
-    }
-
     case 'tankLanded': {
       const fall = e.intro ? 120 : e.fallDistance;
       const s = clamp(fall / 120, 0.3, 1.6);
       if (fall < 8 && !e.intro) break;
-      k.dustPuff(e.x - 20, e.y, 4 * s, 10, 26 * s, 1.2, -50 * s, -14, true);
-      k.dustPuff(e.x + 20, e.y, 4 * s, 10, 26 * s, 1.2, 50 * s, -14, true);
+      k.dustPuff(e.x - 20 * S, e.y, 4 * s, 10, 26 * s, 1.2, -50 * s, -14, true);
+      k.dustPuff(e.x + 20 * S, e.y, 4 * s, 10, 26 * s, 1.2, 50 * s, -14, true);
       if (e.intro || fall > 40) {
         k.dustRing(e.x, e.y, 40 * s, 12 * s, 28 * s);
         const r = k.fx.add(E_STROKE_RING, e.x, e.y - 2, 0.45);
@@ -344,6 +375,7 @@ function handleEvent2(ctx: EventCtx, e: GameEvent, state: GameState): void {
         r.r = 6; r.r2 = 60; r.color = '#ffe14a'; r.w = 3;
         k.flash(e.x, e.y, 40, k.glowSpr('#ffd400', 0.6), 0.3);
       } else if (e.phase === 'fire') {
+        if (ctx.finalShot >= 0) consumeFinalShot(ctx, e.x, e.y, 1.2);
         k.flash(e.x, e.y, 160, k.glowSpr('#fffbe6', 0.9), 0.35);
         k.ring(e.x, e.y, 20, 200, k.ringSpr('#ffe88a'), 0.6, 0.9);
         k.dustRing(e.x, e.y, 90, 18, 40);
@@ -377,17 +409,19 @@ function handleEvent2(ctx: EventCtx, e: GameEvent, state: GameState): void {
       k.debris(e.x, e.y, 14, 14, 420, 5.5);
       k.dustPuff(e.x, e.y, 6, 14, 40, 1.6, 0, -60);
       k.sparks(e.x, e.y, 5, 140, 340, k.sparkSpr('#ffa26b'), 0.4, 2.4, -Math.PI / 2, 0.6);
-      k.shake(0.14);
+      // Eight steps land in about half a second: keep each one light so the rumble never saturates.
+      k.shake(0.05);
       break;
     }
 
     case 'teleport': {
+      if (ctx.finalShot === e.player) consumeFinalShot(ctx, e.toX, e.toY - 12, 0.7);
       const col = '#a0ffef';
       teleportColumn(k, e.fromX, e.fromY, col);
       // Dissolve: hull-shaped cloud of glowing motes rising and fading.
       const n = k.n(44, 12);
       for (let i = 0; i < n; i++) {
-        const j = k.p.spawn(i & 1 ? P_GLOW : P_SHARD, e.fromX + rr(-28, 28), e.fromY - rr(0, 26), rr(-20, 20), rr(-120, -30), rr(0.5, 1.1), rr(4, 9),
+        const j = k.p.spawn(i & 1 ? P_GLOW : P_SHARD, e.fromX + rr(-28, 28) * S, e.fromY - rr(0, 26) * S, rr(-20, 20), rr(-120, -30), rr(0.5, 1.1), rr(4, 9),
           i & 1 ? k.glowSpr(col, 0.6) : shardSprite(col, i & 3));
         if (j >= 0) { k.p.grav[j] = -0.1; k.p.s1[j] = 1; }
       }
@@ -410,6 +444,7 @@ function handleEvent2(ctx: EventCtx, e: GameEvent, state: GameState): void {
     }
 
     case 'fizzle': {
+      finalShotMissed(ctx, e.x, e.y, inWorld(e.x, e.y));
       k.smoke(e.x, e.y, 2, 6, 18, 1.2, 20, false, 0.4);
       k.sparks(e.x, e.y, 4, 60, 160, k.sparkSpr(WEAPONS[e.weapon].glow), 0.3, 2);
       break;
@@ -438,6 +473,10 @@ function handleEvent2(ctx: EventCtx, e: GameEvent, state: GameState): void {
       break;
     }
 
+    case 'outOfBounds':
+      finalShotMissed(ctx, e.x, e.y, false);
+      break;
+
     case 'dirtFall': {
       const span = Math.max(1, e.x1 - e.x0);
       const n = k.n(clamp(e.amount / 60, 1, 8) * clamp(span / 60, 0.6, 2.5));
@@ -451,13 +490,58 @@ function handleEvent2(ctx: EventCtx, e: GameEvent, state: GameState): void {
     }
 
     default:
+      weaponEvent(k, e, state, (x, y, sc) => { if (ctx.finalShot >= 0) consumeFinalShot(ctx, x, y, sc); });
       break;
   }
 }
 
 function teleportColumn(k: Kit, x: number, y: number, color: string): void {
+  teleportBeam(k, x, y, color);
   const c = k.fx.add(E_COLUMN, x, y, 0.5);
   c.r = 34; c.r2 = 180; c.spr = k.glowSpr(color, 0.7); c.a = 0.9;
   k.light(x, y - 20, 150, color, 1, 0.5);
 }
 
+const inWorld = (x: number, y: number): boolean => x >= 0 && x <= WORLD_W && y >= 0 && y <= WORLD_H;
+
+/**
+ * The game's final shot lands: slow motion with the camera pushed in on the impact, a quick flash and a
+ * big ring. The flash and light are short and modest (slow motion stretches them ~3x) so the impact and
+ * the target stay readable. Camera/time hooks are skipped under reduced motion (the world-space accents
+ * still play).
+ */
+function finalShotCinematic(k: Kit, x: number, y: number, s: number): void {
+  k.flash(x, y, 120 * s, k.glowSpr('#fff4dc', 0.7), 0.16, 0.75);
+  k.ring(x, y, 20, 260 * s, k.ringSpr('#ffe7b0'), 0.6, 0.75);
+  const r = k.fx.add(E_STROKE_RING, x, y, 0.75);
+  r.r = 16; r.r2 = 220 * s; r.color = '#ffffff'; r.w = 4; r.a = 0.85;
+  k.stars(x, y - 10, k.n(18, 8), 260, k.starSpr('#ffe9a8'), 1.4, 14);
+  k.light(x, y, 420 * s, '#fff0d0', 1.2, 0.6);
+  k.shockwave(x, y, 1);
+  k.chroma(0.35);
+  if (!k.reducedMotion) {
+    k.hooks.slowMo(0.3, 1.4);
+    k.hooks.focus(x, y, 1.35, 1.6);
+    k.hooks.flash('#fff2dc', 0.4);
+    k.hooks.shake(0.5);
+  }
+}
+
+/**
+ * The final shot left the world without landing anything: a reduced cue at the nearest edge point
+ * (a soft flash and a ring where it vanished) so the last shot still gets its moment. No camera push.
+ */
+function finalShotEdge(k: Kit, x: number, y: number): void {
+  const m = 36;
+  const cx = clamp(x, m, WORLD_W - m), cy = clamp(y, m, WORLD_H - m);
+  k.flash(cx, cy, 80, k.glowSpr('#fff4dc', 0.6), 0.25, 0.7);
+  const r = k.fx.add(E_STROKE_RING, cx, cy, 0.6);
+  r.r = 8; r.r2 = 110; r.color = '#ffe7b0'; r.w = 3; r.a = 0.85;
+  k.stars(cx, cy, k.n(10, 5), 180, k.starSpr('#ffe9a8'), 1, 11);
+  k.light(cx, cy, 220, '#fff0d0', 0.8, 0.4);
+  k.chroma(0.2);
+  if (!k.reducedMotion) {
+    k.hooks.slowMo(0.5, 0.5);
+    k.hooks.flash('#fff2dc', 0.22);
+  }
+}

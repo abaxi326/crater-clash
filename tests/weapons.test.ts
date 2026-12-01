@@ -4,9 +4,9 @@ import type { Game } from '../src/sim/game.ts';
 import { flatScenario, runUntil } from '../src/sim/scenario.ts';
 import type { GameEvent } from '../src/core/events.ts';
 import { tankCenter } from '../src/core/geometry.ts';
-import { MAX_HP } from '../src/core/constants.ts';
 import { WEAPONS, type WeaponId } from '../src/core/weapons.ts';
 import type { PlayerIndex } from '../src/core/types.ts';
+import { BURN_DAMAGE, TANK_HALF_WIDTH, TANK_HULL_HEIGHT } from '../src/core/constants.ts';
 
 type Ev = GameEvent;
 const record = (g: Game): Ev[] => {
@@ -103,6 +103,8 @@ test('skipstone skips 3 times with small pops, then a full blast', () => {
 
 test('ricochet reflects about the surface normal without a blast', () => {
   const g = flatScenario();
+  // Move the enemy aside so the shell's 4th arc is not caught by its (scaled) hit circle.
+  g.state.tanks[1].x = 1860;
   const evs = record(g);
   const p = launch(g, 'ricochet', 900, 640, 300, 300);
   runUntil(g, () => of(evs, 'bounce').length > 0, 3);
@@ -153,10 +155,11 @@ test('seeker locks on at the apex and steers toward the enemy', () => {
   const ex = of(evs, 'explosion')[0];
   const c = tankCenter(g.state.tanks[1]);
   assert.ok(Math.hypot(ex.x - c.x, ex.y - c.y) < 40, `seeker landed at ${ex.x},${ex.y}`);
-  assert.ok(g.state.tanks[1].hp < MAX_HP);
+  assert.ok(g.state.tanks[1].damageTaken > 0);
+  assert.equal(g.state.tanks[0].score, g.state.tanks[1].damageTaken);
 });
 
-test('magma: fire blast plus lava droplets that slide, burn and cool', () => {
+test('magma: fire blast plus lava droplets that slide, set the tank on fire and cool', () => {
   const g = flatScenario();
   const evs = record(g);
   const t = g.state.tanks[1];
@@ -165,9 +168,12 @@ test('magma: fire blast plus lava droplets that slide, burn and cool', () => {
   assert.equal(of(evs, 'explosion')[0].kind, 'fire');
   assert.equal(of(evs, 'lava').filter(e => e.phase === 'spawn').length, 16);
   assert.equal(g.state.hazards.filter(h => h.kind === 'lava').length, 16);
-  runUntil(g, flightDone(g), 10);
-  const lavaDmg = of(evs, 'damage').filter(e => e.weapon === 'magma' && e.amount === 3);
-  assert.ok(lavaDmg.length > 0, 'droplets burned the tank');
+  // The shot lasts until the fire on the tank is out.
+  runUntil(g, () => g.state.phase !== 'flight', 15);
+  const fire = of(evs, 'damage').filter(e => e.burn);
+  assert.ok(fire.length > 0, 'the tank caught fire');
+  assert.ok(fire.every(e => e.weapon === 'magma' && e.target === 1 && e.amount + e.absorbed === BURN_DAMAGE));
+  assert.equal(t.burn, 0);
   assert.equal(of(evs, 'lava').filter(e => e.phase === 'cool').length > 0, true);
   assert.ok(of(evs, 'mound').some(e => e.radius === 3));
 });
@@ -251,7 +257,58 @@ test('faultline: impact blast plus 4 eruptions each side', () => {
   const ex = of(evs, 'explosion');
   assert.equal(ex.length, 9);
   assert.equal(ex.filter(e => !e.primary).length, 8);
-  assert.ok(q.some(e => Math.abs(e.x - (900 + 240)) < 2));
+  // Eruptions sit mid-way along each spacing: the first pair flanks the impact.
+  const sp = WEAPONS.faultline.params.spacing;
+  assert.ok(q.some(e => Math.abs(e.x - (900 + 3.5 * sp)) < 2));
+  assert.ok(q.some(e => Math.abs(e.x - (900 - 0.5 * sp)) < 2));
+});
+
+test('faultline: a direct hit is shaken by the first eruptions too', () => {
+  const g = flatScenario();
+  const t = g.state.tanks[1];
+  const c = tankCenter(t);
+  launch(g, 'faultline', c.x, c.y - 60, 0, 200);
+  runUntil(g, flightDone(g), 4);
+  assert.ok(g.state.tanks[0].score > WEAPONS.faultline.damage + 8, `scored ${g.state.tanks[0].score}`);
+});
+
+test('singularity: a rival next to the impact sinks into the void and takes the full collapse', () => {
+  for (const off of [0, 40, 80]) {
+    const g = flatScenario();
+    const evs = record(g);
+    const t = g.state.tanks[1];
+    launch(g, 'singularity', t.x - off, 600, 0, 200);
+    runUntil(g, flightDone(g), 6);
+    const d = of(evs, 'damage').filter(e => e.weapon === 'singularity');
+    assert.equal(d.length, 1, `offset ${off}`);
+    assert.equal(d[0].amount, WEAPONS.singularity.damage, `offset ${off}`);
+  }
+});
+
+test('sunbeam: the hull bridges its trench (no plunge, no fall damage) and takes the full beam', () => {
+  const g = flatScenario();
+  const evs = record(g);
+  const t = g.state.tanks[1];
+  const y0 = t.y;
+  launch(g, 'sunbeam', t.x, 600, 0, 200, 0, 'beacon');
+  runUntil(g, flightDone(g), 6);
+  runUntil(g, () => g.state.phase === 'turnEnd', 6);
+  const dmg = of(evs, 'damage');
+  assert.deepEqual(dmg.map(d => [d.weapon, d.amount]), [['sunbeam', WEAPONS.sunbeam.damage]]);
+  assert.equal(t.airborne, false);
+  assert.equal(t.y, y0);
+});
+
+test('earthmaker on a rival buries it: dirt over the hull, the hull itself kept clear', () => {
+  const g = flatScenario();
+  const t = g.state.tanks[1];
+  launch(g, 'earthmaker', t.x, 600, 0, 200);
+  runUntil(g, flightDone(g), 3);
+  const ter = g.state.terrain;
+  assert.equal(ter.isSolid(t.x, t.y - 10), false, 'hull clear');
+  // No hull-wide shaft up to the sky: the mound closes over the tank.
+  assert.equal(ter.isSolid(t.x, t.y - TANK_HULL_HEIGHT - 12), true, 'covered');
+  assert.equal(ter.isSolid(t.x - TANK_HALF_WIDTH + 4, t.y - TANK_HULL_HEIGHT - 12), true, 'covered at the hull end');
 });
 
 test('fireworks: blast plus 7 hued stars that pop after their fuse', () => {
@@ -270,25 +327,24 @@ test('fireworks: blast plus 7 hued stars that pop after their fuse', () => {
   assert.equal(ex.filter(e => e.kind === 'firework' && !e.primary).length, 7);
 });
 
-test('repair heals (capped), aegis shields (capped at 60), both use the turn', () => {
+test('aegis shields (capped at 60), uses the turn and is spent', () => {
   const g = flatScenario();
   const evs = record(g);
   const t = g.state.tanks[0];
-  t.hp = 50;
-  g.selectWeapon('repair');
+  t.shield = 30;
+  g.selectWeapon('aegis');
   assert.equal(g.fire(), true);
-  assert.equal(t.hp, 80);
-  assert.equal(of(evs, 'heal')[0].amount, 30);
-  assert.equal(of(evs, 'utility')[0].weapon, 'repair');
+  assert.equal(t.shield, 60);
+  assert.equal(of(evs, 'utility')[0].weapon, 'aegis');
+  assert.equal(of(evs, 'shieldUp')[0].amount, 60);
   assert.equal(g.state.phase, 'settle');
-  assert.equal(t.ammo.repair, 0);
+  assert.equal(t.ammo.aegis, 0);
   runUntil(g, () => g.state.phase === 'aiming' && g.state.activePlayer === 1, 5);
   const t1 = g.state.tanks[1];
-  t1.shield = 30;
   g.selectWeapon('aegis');
   g.fire();
-  assert.equal(t1.shield, 60);
-  assert.equal(of(evs, 'shieldUp')[0].amount, 60);
+  assert.equal(t1.shield, 45);
+  assert.equal(of(evs, 'shieldUp')[1].amount, 45);
 });
 
 test('blink teleports the firing tank to the landing point; off-world fizzles', () => {
@@ -339,8 +395,35 @@ test('every weapon fired normally resolves the turn', () => {
     g.setAngle(55);
     g.setPower(72);
     assert.equal(g.fire(), true, id);
-    runUntil(g, () => g.state.phase === 'aiming' || g.state.phase === 'roundOver', 25);
-    assert.ok(g.state.phase === 'aiming' || g.state.phase === 'roundOver', `${id} stuck in ${g.state.phase}`);
+    runUntil(g, () => g.state.phase === 'aiming', 25);
+    assert.ok(g.state.phase === 'aiming', `${id} stuck in ${g.state.phase}`);
     assert.equal(g.state.projectiles.length + g.state.hazards.length, 0, id);
   }
+});
+
+test('gravity well: trident fragments and starlets feel the pull and are absorbed by a planet', () => {
+  const planet = { id: 1, kind: 'planet' as const, x: 960, y: 420, radius: 50, mu: 85 * 50 ** 3, seed: 1, ring: false, tilt: 0 };
+  for (const weapon of ['trident', 'starfall'] as WeaponId[]) {
+    const g = flatScenario({ mode: 'gravity', ground: 760, bodies: [planet] });
+    const evs = record(g);
+    // Rising just past the apex right above the planet: the split happens over it.
+    launch(g, weapon, planet.x, planet.y - 170, 0, -40);
+    runUntil(g, flightDone(g), 10);
+    assert.equal(of(evs, 'split').length, 1, weapon);
+    const n = of(evs, 'split')[0].count;
+    const hits = of(evs, 'bodyImpact');
+    // Trident spikes all fall in; starfall starlets spread wide and kick upwards, so some fly past.
+    assert.ok(hits.length >= (weapon === 'trident' ? n - 1 : 3), `${weapon}: ${hits.length}/${n} fragments absorbed`);
+    assert.ok(hits.every(h => h.weapon === weapon && h.bodyId === 1));
+  }
+});
+
+test('gravity well: a homing seeker still feels the pull', () => {
+  const bh = { id: 1, kind: 'blackHole' as const, x: 960, y: 520, radius: 16, mu: 2.4e7, seed: 1, ring: false, tilt: 0 };
+  const g = flatScenario({ mode: 'gravity', ground: 760, bodies: [bh] });
+  const evs = record(g);
+  const p = launch(g, 'seeker', bh.x - 60, bh.y - 10, 0, 0, 0, 'homing');
+  p.data.homeT = 0;
+  runUntil(g, flightDone(g), 10);
+  assert.equal(of(evs, 'bodyImpact').length, 1);
 });

@@ -1,0 +1,2055 @@
+<section id="rendering" data-title="Rendering LLD">
+<h2 id="rnd-title">Rendering: low-level design</h2>
+
+<p class="lead">The renderer turns one <code>GameState</code> into pixels 60+ times a second without allocating in the hot path. It is a
+<b>Canvas2D scene compositor</b> (<code>RendererCore</code>) that owns the camera, terrain, decorations and overlay and drives five injectable
+modules (background, tanks, entities, FX, post-FX). A <b>WebGL2 post pass</b> then adds bloom, refraction, lensing and grading. Everything
+expensive is baked into sprites or offscreen canvases ahead of time, so a steady-state frame is mostly <code>drawImage</code> calls.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>56</b><span>TypeScript files in <code>src/render/</code></span></div>
+  <div class="kpi"><b>~17.5k</b><span>lines of render code</span></div>
+  <div class="kpi"><b>13</b><span>ordered draw layers per frame</span></div>
+  <div class="kpi"><b>4</b><span>GLSL programs (bright, down, up, composite)</span></div>
+  <div class="kpi"><b>3</b><span>quality tiers + <code>auto</code></span></div>
+  <div class="kpi"><b>~2 ms</b><span>median renderer CPU time per frame (measured, see below)</span></div>
+</div>
+
+<div class="callout note"><b>Gravity Well interspace.</b> In Gravity Well the renderer draws gravity <b>flow lines</b>
+(<code>src/render/flowLines.ts</code>, layer 2, behind the bodies), floating asteroids with depth shading and an accent rim light and no
+mirrored edges or bedrock (<code>TerrainLayer</code> floating mode), an open-void background (no horizon silhouettes), a team-coloured
+<b>anchor glow</b> under tanks whose rock was carved away, the <b>Comet</b> projectile (<code>ProjectileStyle</code> <code>'comet'</code>,
+trail <code>'comet'</code>), gold trails after a slingshot, and skill-shot callouts and "SO CLOSE" labels in <code>Fx</code>. See
+<a href="#rnd-field">Flow lines</a> and <a href="#rnd-skill">Skill shots and the Comet</a>.</div>
+
+<h3 id="rnd-structure">Module structure</h3>
+
+<p><code>src/render/renderer.ts</code> is 28 lines. It declares <code>class Renderer extends RendererCore</code> and binds
+<code>DEFAULT_RENDER_MODULES</code>. All the logic lives in <code>src/render/core/rendererCore.ts</code> (707 lines). The core <b>owns</b> six
+collaborators directly: <code>Camera</code>, <code>TerrainLayer</code>, <code>Decor</code>, <code>Overlay</code>, <code>SafeArea</code> and
+<code>BodyRenderer</code>, plus the <code>AutoQuality</code> governor. It <b>receives</b> five more through factories (<code>RenderModules</code>),
+so sandboxes can swap any of them for a stub.</p>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class RendererApi {
+    &lt;&lt;interface&gt;&gt;
+    +hooks FxHooks
+    +quality Quality
+    +render(state, game, frame)
+    +handleEvent(e, state)
+    +onRoundStart(state)
+    +resize()
+    +screenToWorld(cx, cy) Vec2
+    +worldToScreen(x, y) Vec2
+    +applySettings(settings)
+    +stats() RenderStats
+    +thumbnail(biome, w, h) HTMLCanvasElement
+  }
+  class RendererCore {
+    -scene HTMLCanvasElement
+    -ctx CanvasRenderingContext2D
+    -view ViewInfo
+    -mat Mat
+    -lightBuf LightSource[]
+    -shocks ShockState[8]
+    -postFrame PostFxFrame
+    -effective Quality
+    -postActive boolean
+    +render(state, game, frame)
+    -updateCanvasMode()
+    -renderPost(frame, bodies)
+    -drawFallbackGrade(ctx)
+    -trackPerformance(rawDt)
+    -fail(where, e)
+  }
+  class Renderer {
+    +constructor(stage, time, options)
+  }
+  class RenderModules {
+    &lt;&lt;interface&gt;&gt;
+    +background() BackgroundApi
+    +tanks() TankRendererApi
+    +entities() EntityRendererApi
+    +fx(hooks) FxApi
+    +postfx() PostFxApi or null
+  }
+  class Camera
+  class TerrainLayer
+  class Decor
+  class Overlay
+  class SafeArea
+  class BodyRenderer
+  class AutoQuality
+  class Background
+  class TankRenderer
+  class EntityRenderer
+  class Fx
+  class PostFx
+  RendererApi &lt;|.. RendererCore
+  RendererCore &lt;|-- Renderer
+  RendererCore *-- Camera
+  RendererCore *-- TerrainLayer
+  RendererCore *-- Decor
+  RendererCore *-- Overlay
+  RendererCore *-- SafeArea
+  RendererCore *-- BodyRenderer
+  RendererCore *-- AutoQuality
+  RendererCore o-- Background : factory
+  RendererCore o-- TankRenderer : factory
+  RendererCore o-- EntityRenderer : factory
+  RendererCore o-- Fx : factory
+  RendererCore o-- PostFx : factory, lazy
+  Renderer ..&gt; RenderModules : DEFAULT_RENDER_MODULES
+</pre>
+<figcaption>Composition at the top level. Filled diamonds are owned directly by <code>RendererCore</code>. Hollow diamonds are built through
+<code>RenderModules</code> factories. <code>PostFx</code> is created lazily, and only once (<code>postTried</code>), the first time post-processing is wanted.</figcaption>
+</figure>
+
+<p>Each module owns a subtree of helpers. The deeper class map below shows the most important ones. Names are exact; private helpers are
+left out.</p>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction TB
+  class Fx {
+    -k Kit
+    -ev EventCtx
+    +handleEvent(e, state)
+    +update(dt, state)
+    +drawBack(ctx, view, state)
+    +drawFront(ctx, view, state)
+    +lights() LightSource[]
+    +setQuality(q, reducedMotion)
+  }
+  class Kit {
+    +p Particles
+    +fx EffectPool
+    +hooks FxHooks
+    +scale number
+    +later(delay, fn)
+    +shake(t)
+    +shockwave(x, y, s)
+  }
+  class Particles {
+    +capacity number
+    +count number
+    +spawn(kind, x, y, vx, vy, life, size, spr) int
+    +attract(i, cx, cy, r, accel)
+    +update(dt, gravity, wind, terrain)
+    +draw(ctx, layer, minX, minY, maxX, maxY)
+  }
+  class EffectPool {
+    +active Effect[]
+    +add(type, x, y, life) Effect
+    +update(dt, onTick)
+  }
+  class ScorePopups
+  class EntityRenderer {
+    -trails Trail[]
+    -byId Map
+    -pool Trail[]
+    +prewarm()
+  }
+  class Trail {
+    +xs Float32Array
+    +ys Float32Array
+    +ts Float64Array
+    +follow(x, y, vx, vy, t, spacing, emit)
+  }
+  class TankRenderer {
+    -anims TankAnim[]
+    +warm(info)
+    +draw(ctx, tank, info)
+  }
+  class TankAnim
+  class TankSprites {
+    &lt;&lt;interface&gt;&gt;
+  }
+  class Background {
+    -cache Map
+    -thumbs Map
+    -ambient Ambient
+    -weather Weather
+    -spaceSky SpaceSky
+  }
+  class BodyRenderer {
+    -entries Entry[]
+    +sync(bodies, quality)
+    +bakeNext(budgetMs)
+    +draw(ctx, view, lensFallback)
+    +visualTop() number
+    +visualBottom() number
+  }
+  class SphereSprite
+  class BlackHoleSprites
+  class FlowLines {
+    +setScene(bodies, terrain, biome)
+    +draw(ctx, view, time, intensity)
+  }
+  Fx *-- Kit
+  Fx *-- ScorePopups
+  Kit *-- Particles
+  Kit *-- EffectPool
+  EntityRenderer *-- Trail
+  TankRenderer *-- TankAnim
+  TankRenderer ..&gt; TankSprites
+  BodyRenderer *-- SphereSprite
+  BodyRenderer *-- BlackHoleSprites
+  Background *-- Ambient
+  Background *-- Weather
+  Background *-- SpaceSky
+</pre>
+<figcaption>The second level. <code>Kit</code> is the shared spawning toolkit that explosions, events and hazards all use. <code>FlowLines</code>
+is owned by <code>RendererCore</code> directly and drawn at layer 2 in Gravity Well games.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>File</th><th>Class / export</th><th>Lines</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>core/rendererCore.ts</code></td><td><code>RendererCore</code></td><td>707</td><td>Canvases, DPR, frame order, feedback hooks, post hand-off, fault isolation</td></tr>
+<tr><td><code>core/autoQuality.ts</code></td><td><code>AutoQuality</code></td><td>138</td><td>The <code>auto</code> quality governor (2 s windows, hysteresis)</td></tr>
+<tr><td><code>core/safeArea.ts</code></td><td><code>SafeArea</code></td><td>101</td><td>Measures the HUD's top band and bottom dock so the camera can keep things out from under them</td></tr>
+<tr><td><code>camera.ts</code></td><td><code>Camera</code></td><td>377</td><td>Fit, lift, auto zoom, attract drift, focus, kick, trauma shake, matrices</td></tr>
+<tr><td><code>terrainLayer.ts</code></td><td><code>TerrainLayer</code></td><td>462</td><td>Dirty-rect upload, lit composite, crater glow, emissive lights, letterbox</td></tr>
+<tr><td><code>decor.ts</code></td><td><code>Decor</code></td><td>1274</td><td>Biome decoration sprites, placement, destruction, decoration lights</td></tr>
+<tr><td><code>overlay.ts</code></td><td><code>Overlay</code></td><td>323</td><td>Aim guide, last-shot ghost, chevron and name tag, CPU dots, off-screen arrows</td></tr>
+<tr><td><code>background.ts</code> + <code>bg/*</code></td><td><code>Background</code></td><td>312 + 2941</td><td>Sky, parallax, clouds, space, ambient life, weather, thumbnails</td></tr>
+<tr><td><code>tanks.ts</code> + <code>tanks/*</code></td><td><code>TankRenderer</code></td><td>460 + 1282</td><td>Baked tank sprites, springs, wear, shield</td></tr>
+<tr><td><code>entities.ts</code> + <code>entities/*</code></td><td><code>EntityRenderer</code></td><td>406 + 2234</td><td>Projectiles, trails, crates</td></tr>
+<tr><td><code>fx.ts</code>, <code>particles.ts</code>, <code>sprites.ts</code>, <code>fx/*</code></td><td><code>Fx</code></td><td>277 + 367 + 322 + 2672</td><td>Particles, effects, explosions, events, hazards, popups, lights</td></tr>
+<tr><td><code>bodies.ts</code> + <code>bodies/*</code></td><td><code>BodyRenderer</code></td><td>365 + 1028</td><td>Planets, moons, rings, black hole, 2D lens fallback, framing extents</td></tr>
+<tr><td><code>flowLines.ts</code> + <code>flowLines/*</code></td><td><code>FlowLines</code></td><td>271 + 431</td><td>Gravity flow lines (Gravity Well only)</td></tr>
+<tr><td><code>postfx.ts</code> + <code>postfx/shaders.ts</code></td><td><code>createPostFx()</code></td><td>473 + 263</td><td>WebGL2 bloom and composite</td></tr>
+</tbody>
+</table>
+
+<h4 id="rnd-contracts">Contracts between the core and its modules</h4>
+
+<p>Every injectable module implements one interface from <code>src/contracts.ts</code>. The interfaces fix two things. First, the
+<b>coordinate space</b> each draw call expects: <code>drawBack</code> on the background is device space and fills the whole canvas, while every
+other draw is world space. Second, the <b>FxHooks back-channel</b>, through which effects may move the camera, the clock and the post pass.</p>
+
+<figure>
+<pre class="mermaid">
+classDiagram
+  direction LR
+  class BackgroundApi {
+    &lt;&lt;interface&gt;&gt;
+    +setBiome(biome, seed)
+    +update(dt, wind, time)
+    +drawBack(ctx, view) device space
+    +drawFront(ctx, view) world space
+    +thumbnail(biome, w, h)
+  }
+  class TankRendererApi {
+    &lt;&lt;interface&gt;&gt;
+    +draw(ctx, tank, info)
+  }
+  class EntityRendererApi {
+    &lt;&lt;interface&gt;&gt;
+    +update(dt, state)
+    +handleEvent(e, state)
+    +drawCrates(ctx, state, view)
+    +drawProjectiles(ctx, state, view)
+    +clear()
+  }
+  class FxApi {
+    &lt;&lt;interface&gt;&gt;
+    +handleEvent(e, state)
+    +update(dt, state)
+    +drawBack(ctx, view, state)
+    +drawFront(ctx, view, state)
+    +lights() LightSource[]
+    +particleCount() number
+    +setQuality(q, reducedMotion)
+    +clear()
+  }
+  class PostFxApi {
+    &lt;&lt;interface&gt;&gt;
+    +canvas HTMLCanvasElement
+    +resize(w, h)
+    +render(source, frame)
+    +dispose()
+  }
+  class FxHooks {
+    &lt;&lt;interface&gt;&gt;
+    +shake(trauma)
+    +shockwave(x, y, strength)
+    +chroma(amount)
+    +flash(color, intensity)
+    +hitStop(seconds)
+    +slowMo(scale, seconds)
+    +focus(x, y, zoom, seconds)
+  }
+  class ViewInfo {
+    +left top right bottom
+    +scale cw ch dpr
+    +time dt
+    +quality reducedMotion
+  }
+  FxApi ..&gt; FxHooks : calls
+  FxApi ..&gt; ViewInfo
+  BackgroundApi ..&gt; ViewInfo
+  EntityRendererApi ..&gt; ViewInfo
+</pre>
+<figcaption>Render contracts. <code>ViewInfo</code> is a single object that <code>RendererCore</code> refills every frame and hands to every draw call.
+Note the two clocks in it: <code>time</code> is real seconds for ambient animation, and <code>dt</code> is sim seconds, which is 0 during hit-stop
+and scaled down during slow-mo.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph FX["Fx (effects)"]
+    EXP["explode()"]
+    FS["finalShotCinematic()"]
+    DMG["damage handler"]
+  end
+  subgraph HOOKS["RendererCore.hooks : FxHooks"]
+    H1["shake"]
+    H2["shockwave"]
+    H3["chroma"]
+    H4["flash"]
+    H5["hitStop"]
+    H6["slowMo"]
+    H7["focus"]
+  end
+  EXP --> H1 & H2 & H3 & H4 & H5
+  FS --> H1 & H2 & H3 & H4 & H6 & H7
+  DMG --> H1 & H5
+  H1 --> CAM["Camera.addTrauma"]
+  H7 --> CAMF["Camera.focus"]
+  H2 --> SH["shocks[8] ring slots"]
+  H3 --> CH["chromaAmount"]
+  H4 --> FL["flashR/G/B + flashAmount"]
+  H5 --> TC["TimeControl.hitStop"]
+  H6 --> TS["TimeControl.slowMo"]
+  SH --> POST["renderPost / drawShockRings"]
+  CH --> POST
+  FL --> POST
+</pre>
+<figcaption>The hooks back-channel. Effects never touch the camera, clock or GPU directly. Reduced motion is enforced twice: once by
+<code>Kit</code>'s wrappers (<code>shake</code>, <code>shockwave</code>, <code>chroma</code>, <code>flashScreen</code>, <code>hitStop</code>)
+and again inside <code>RendererCore</code> (<code>chroma</code>, <code>hitStop</code> and <code>slowMo</code> are dropped; shockwave and flash are scaled to 0.35 and 0.3).</figcaption>
+</figure>
+
+<div class="callout tip"><b>Fault isolation.</b> Every module call in <code>render()</code> and <code>handleEvent()</code> is wrapped in
+<code>try/catch</code> and routed to <code>fail(where, e)</code>. That function logs each failure site once (<code>failed: Set&lt;string&gt;</code>)
+and lets the frame continue. If <code>background.drawBack</code> throws, <code>fallbackSky()</code> fills the canvas from the biome palette, so a
+bad layer never leaves the screen black. If <code>postfx.render</code> throws, post-processing is switched off for the session.</div>
+
+<h3 id="rnd-frame">The frame: advance, then draw</h3>
+
+<p>The app loop in <code>src/main.ts</code> calls <code>tick(realDt, simDt, true)</code> from <code>requestAnimationFrame</code>. That steps the
+simulation and then calls <code>renderer.render(state, game, frameInfo)</code> once. <code>frameInfo</code> is a reused <code>RenderFrame</code>
+with three clocks: <code>time</code> (presentation clock, frozen while paused), <code>realDt</code> (wall delta, 0 while paused) and
+<code>dt</code> (sim delta after hit-stop and slow-mo). <code>render()</code> runs two phases. The <b>advance</b> phase only updates state. The
+<b>draw</b> phase only issues canvas and GL commands.</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant RAF as requestAnimationFrame
+  participant Main as main.ts tick()
+  participant Game as Game
+  participant R as RendererCore
+  participant M as Modules
+  participant GL as PostFx (WebGL2)
+  RAF->>Main: loop(now)
+  Main->>Main: realDt = clamp(now - last, 0, 0.1)
+  Main->>Game: update(simDt)
+  Game-->>Main: GameEvents (sync, via onEvent)
+  Main->>R: handleEvent(e, state) for each event
+  Main->>R: render(state, game, frameInfo)
+  R->>R: trackPerformance, round check, checkDpr
+  R->>R: camera inputs, camera.update(realDt)
+  R->>M: background.update, entities.update, fx.update
+  R->>M: terrainLayer.update and sync, decor.update, bodies.update
+  R->>R: decay flash, chroma, shocks, fill ViewInfo, camera.matrix(mat)
+  R->>M: draw layers 1 to 12 into the scene canvas
+  alt postActive
+    R->>GL: render(scene, postFrame)
+  else 2D fallback
+    R->>R: drawFallbackGrade(ctx)
+  end
+  R->>R: frameMsAvg EMA, auto.addWork(ms)
+</pre>
+<figcaption>One frame, from <code>requestAnimationFrame</code> to pixels. Events are delivered synchronously while the game updates, before
+<code>render()</code>, so the FX for an impact already exist when that frame draws.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A["trackPerformance(frame.realDt)"] --> B{"state.terrain !== terrainLayer.current"}
+  B -- yes --> B1["onRoundStart(state)"] --> C
+  B -- no --> C["checkDpr()"]
+  C --> D{"postActive and not postLive()"}
+  D -- yes --> D1["updateCanvasMode()"] --> E
+  D -- no --> E["Scan projectiles: highY, minX, maxX"]
+  E --> F["camera.setAttract / setHighPoint"]
+  F --> G{"bodies.length &gt; 0"}
+  G -- yes --> G1["camera.setSpan(minX, maxX)"]
+  G -- no --> G2["camera.setSpan(Infinity, -Infinity)"]
+  G1 --> H
+  G2 --> H["safeArea.update ; camera.setInsets ; setLowPoint"]
+  H --> I["bodies.sync ; camera.setHeadroom(bodies.visualTop())"]
+  I --> J["camera.update(realDt)"]
+  J --> K["background.update(realDt, wind, time)"]
+  K --> L["entities.update(dt) ; fx.update(dt)"]
+  L --> M["terrainLayer.update(dt) ; terrainLayer.sync(realDt)"]
+  M --> N["decor.update(dt, time) ; bodies.update(realDt)"]
+  N --> O["fieldAlpha: +1.6/s while a human aims in Gravity Well, else -2.5/s"]
+  O --> P["flash -3.2/s ; chroma -2.4/s ; shocks age, SHOCK_LIFE 0.7 s"]
+  P --> Q["Fill ViewInfo ; camera.matrix(mat)"]
+</pre>
+<figcaption>The advance phase in source order. Note which clock each module gets. Camera, background, terrain sync and bodies run on real
+time, so they keep moving during hit-stop. Entities, FX, crater glow and decorations run on sim time, so they freeze during hit-stop and slow
+down in slow-mo.</figcaption>
+</figure>
+<h4 id="rnd-layer-stack">The layer stack</h4>
+
+<p>The draw phase paints 13 layers, in a fixed order, into the single scene canvas. Before each module, <code>resetDevice</code> (identity
+transform) or <code>resetWorld</code> (camera matrix) restores the transform, sets <code>globalAlpha = 1</code> and selects <code>source-over</code>.
+A module therefore can never leak state into the next one, and no <code>save</code>/<code>restore</code> pairs are needed at this level.</p>
+
+<figure>
+<svg viewBox="0 0 860 640" role="img" aria-labelledby="rnd-stack-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-stack-t">Per-frame layer stack of RendererCore.render, bottom (first drawn) to top (last drawn)</title>
+  <defs>
+    <linearGradient id="rnd-stk-dev" x1="0" x2="1"><stop offset="0" stop-color="#1e3a5f"/><stop offset="1" stop-color="#15263d"/></linearGradient>
+    <linearGradient id="rnd-stk-wld" x1="0" x2="1"><stop offset="0" stop-color="#3b2a1a"/><stop offset="1" stop-color="#271c12"/></linearGradient>
+    <linearGradient id="rnd-stk-post" x1="0" x2="1"><stop offset="0" stop-color="#3f1d4f"/><stop offset="1" stop-color="#2a1436"/></linearGradient>
+    <marker id="rnd-stk-arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8aa0b6"/></marker>
+  </defs>
+  <rect x="0" y="0" width="860" height="640" fill="#0b0f18" rx="10"/>
+  <text x="70" y="28" fill="#9fb3c8" font-size="13">drawn last (top of the image)</text>
+  <text x="70" y="628" fill="#9fb3c8" font-size="13">drawn first (bottom of the image)</text>
+  <g font-size="14">
+    <rect x="70" y="40" width="560" height="38" rx="6" fill="url(#rnd-stk-post)" stroke="#b07cd6"/>
+    <text x="84" y="64" fill="#f1e4ff"><tspan font-weight="700">13</tspan>  renderPost() or drawFallbackGrade()</text>
+    <rect x="70" y="84" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="84" y="108" fill="#ffe6cc"><tspan font-weight="700">12</tspan>  overlay.draw: aim guide, ghost, chevron, tag, arrows</text>
+    <rect x="70" y="128" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b" stroke-dasharray="5 4"/>
+    <text x="84" y="152" fill="#ffe6cc"><tspan font-weight="700">11</tspan>  drawShockRings (only when post is off)</text>
+    <rect x="70" y="172" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="84" y="196" fill="#ffe6cc"><tspan font-weight="700">10</tspan>  background.drawFront: weather particles</text>
+    <rect x="70" y="216" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="84" y="240" fill="#ffe6cc"><tspan font-weight="700">9</tspan>  fx.drawFront: hazards, front particles, effects, score text</text>
+    <rect x="70" y="260" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="84" y="284" fill="#ffe6cc"><tspan font-weight="700">8</tspan>  entities.drawProjectiles: trails, drill spray, shells</text>
+    <rect x="70" y="304" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="84" y="328" fill="#ffe6cc"><tspan font-weight="700">7</tspan>  drawTanks: inactive tank, then active tank</text>
+    <rect x="70" y="348" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="84" y="372" fill="#ffe6cc"><tspan font-weight="700">6</tspan>  entities.drawCrates: parachute crates</text>
+    <rect x="70" y="392" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="84" y="416" fill="#ffe6cc"><tspan font-weight="700">5</tspan>  fx.drawBack: tread dust, back effects, ground glow</text>
+    <rect x="70" y="436" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="84" y="460" fill="#ffe6cc"><tspan font-weight="700">4</tspan>  decor.draw: halos, decoration sprites, beacons, puffs</text>
+    <rect x="70" y="480" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="84" y="504" fill="#ffe6cc"><tspan font-weight="700">3</tspan>  terrainLayer.draw: letterbox, lit terrain, emissive</text>
+    <rect x="70" y="524" width="560" height="38" rx="6" fill="url(#rnd-stk-wld)" stroke="#ffb46b" stroke-dasharray="5 4"/>
+    <text x="84" y="548" fill="#ffe6cc"><tspan font-weight="700">2</tspan>  flowLines.draw + bodies.draw (Gravity Well only)</text>
+    <rect x="70" y="568" width="560" height="38" rx="6" fill="url(#rnd-stk-dev)" stroke="#6cc4ff"/>
+    <text x="84" y="592" fill="#dbeeff"><tspan font-weight="700">1</tspan>  background.drawBack: sky, space, parallax, clouds, haze</text>
+  </g>
+  <path d="M40 600 L40 50" stroke="#8aa0b6" stroke-width="2" marker-end="url(#rnd-stk-arrow)"/>
+  <text x="30" y="330" fill="#9fb3c8" font-size="12" transform="rotate(-90 30 330)" text-anchor="middle">paint order (painter's algorithm)</text>
+  <g font-size="13">
+    <rect x="660" y="60" width="18" height="18" rx="3" fill="url(#rnd-stk-dev)" stroke="#6cc4ff"/>
+    <text x="686" y="74" fill="#dbeeff">device space</text>
+    <text x="686" y="92" fill="#8aa0b6" font-size="11">identity transform</text>
+    <rect x="660" y="112" width="18" height="18" rx="3" fill="url(#rnd-stk-wld)" stroke="#ffb46b"/>
+    <text x="686" y="126" fill="#ffe6cc">world space</text>
+    <text x="686" y="144" fill="#8aa0b6" font-size="11">resetWorld: camera matrix</text>
+    <rect x="660" y="164" width="18" height="18" rx="3" fill="url(#rnd-stk-post)" stroke="#b07cd6"/>
+    <text x="686" y="178" fill="#f1e4ff">device / GPU</text>
+    <text x="686" y="196" fill="#8aa0b6" font-size="11">post pass or 2D grade</text>
+    <rect x="660" y="216" width="18" height="18" rx="3" fill="none" stroke="#ffb46b" stroke-dasharray="5 4"/>
+    <text x="686" y="230" fill="#ffe6cc">conditional layer</text>
+    <text x="660" y="400" fill="#9fb3c8">fx.lights() +</text>
+    <text x="660" y="418" fill="#9fb3c8">decor.lights</text>
+    <text x="660" y="436" fill="#9fb3c8">feed layer 3</text>
+    <path d="M656 448 L636 492" stroke="#9fb3c8" stroke-width="1.5" marker-end="url(#rnd-stk-arrow)"/>
+  </g>
+</svg>
+<figcaption>The 13-layer stack painted by <code>RendererCore.render</code>. Only layers 1 and 13 work in device pixels; everything between
+is drawn through the camera matrix. Dashed layers are skipped in some configurations. Layer 13 either hands the finished scene canvas to WebGL
+or applies a cheap 2D vignette and flash in place.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  S(["draw phase"]) --> RD["resetDevice(ctx)"]
+  RD --> W0["0 bodies.warm(ctx) if bodies exist: 1x1 px draw of fresh sprites, covered by the sky"]
+  W0 --> L1["1 background.drawBack(ctx, v)"]
+  L1 -- throws --> FB["fallbackSky(ctx)"]
+  L1 --> Q2{"bodies.length"}
+  FB --> Q2
+  Q2 -- "&gt; 0" --> L2["2 resetWorld ; flowLines.draw(ctx, v, time, flowIntensity) ; resetWorld ; bodies.draw(ctx, v, !postActive)"]
+  Q2 -- "0" --> RW["resetWorld"]
+  L2 --> RW
+  RW --> LG["lightBuf = fx.lights() + decor.lights"]
+  LG --> L3["3 terrainLayer.draw(ctx, v, lights)"]
+  L3 --> L4["4 decor.draw(ctx, mat, v, time, wind)"]
+  L4 --> L5["5 fx.drawBack"]
+  L5 --> L6["6 entities.drawCrates"]
+  L6 --> L7["7 drawTanks: inactive first, then active"]
+  L7 --> L8["8 entities.drawProjectiles"]
+  L8 --> L9["9 fx.drawFront"]
+  L9 --> L10["10 background.drawFront"]
+  L10 --> Q11{"postActive"}
+  Q11 -- no --> L11["11 drawShockRings(ctx)"] --> L12
+  Q11 -- yes --> L12["12 overlay.draw(ctx, v, state, game, frame)"]
+  L12 --> RD2["resetDevice(ctx)"]
+  RD2 --> Q13{"postActive and postfx"}
+  Q13 -- yes --> P["13 renderPost(frame, bodies)"]
+  Q13 -- no --> G["13 drawFallbackGrade(ctx)"]
+</pre>
+<figcaption>The draw phase as control flow. Two branch points matter. <code>postActive</code> chooses between GPU shockwaves and lensing
+and their 2D stand-ins. <code>bodies.length</code> is non-zero only in Gravity Well.</figcaption>
+</figure>
+<h4 id="rnd-events">Event fan-out inside the renderer</h4>
+
+<p><code>RendererCore.handleEvent(e, state)</code> forwards every event to <code>fx</code>, then <code>entities</code>, then <code>bodies</code>.
+It then handles a few event types itself:</p>
+
+<table class="data">
+<thead><tr><th>Event</th><th>RendererCore's own reaction</th></tr></thead>
+<tbody>
+<tr><td><code>explosion</code></td><td><code>terrainLayer.addCraterGlow(x, y, radius, kind)</code>, then <code>decor.blast(x, y, radius)</code> unless the kind is <code>none</code></td></tr>
+<tr><td><code>fire</code></td><td>Recoil <code>camera.kick(-cos(a)&middot;k, sin(a)&middot;k)</code>, where <code>k = (5 + power/10) &times; KICK_WEIGHT[sound]</code> (heavy 1.3, boom 1.1, zap 0.85, pop 0.8, chime 0.7, otherwise 1)</td></tr>
+<tr><td><code>turnStart</code></td><td><code>camera.settle()</code>, which snaps an auto zoom above 0.97 straight back to 1</td></tr>
+<tr><td><code>roundStart</code></td><td><code>onRoundStart(state)</code>, if the terrain object changed</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  participant Main as main.ts onRoundStart
+  participant R as RendererCore
+  participant T as TerrainLayer
+  participant B as Background
+  participant D as Decor
+  participant BR as BodyRenderer
+  participant TK as TankRenderer
+  participant FX as Fx and EntityRenderer
+  participant C as Camera
+  Main->>R: onRoundStart(state)
+  R->>T: setBiome(biome), reset(state.terrain) full upload
+  R->>B: setBiome(biome, seed) LRU hit or bake
+  R->>D: build(biome, seed, terrain, spawnXs, low)
+  R->>BR: sync(bodies, effective)
+  R->>TK: warm({team, biome}) for both teams
+  R->>FX: fx.clear(), entities.clear()
+  R->>C: reset()
+  R->>R: flash = chroma = 0, every shock inactive
+</pre>
+<figcaption>Round start rebuilds every per-round cache before the round's first frame. <code>main.ts</code> calls it before it forwards the
+<code>roundStart</code> event, so the identity check in <code>handleEvent</code> already sees the new terrain and does not rebuild a second time.</figcaption>
+</figure>
+<h3 id="rnd-canvases">Canvases and device-pixel ratio</h3>
+
+<p>All drawing happens in <b>one 2D scene canvas</b> (<code>.cc-scene</code>, context options <code>{ alpha: false }</code>). Post-processing does not
+change that. It reads the finished scene canvas as a texture and writes into a second, WebGL2 canvas. <code>updateCanvasMode()</code> keeps
+exactly one of the two canvases in <code>#stage</code>, inserted as the stage's first child, under the HUD.</p>
+
+<figure>
+<svg viewBox="0 0 860 300" role="img" aria-labelledby="rnd-cv-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-cv-t">Scene canvas, post canvas and the DOM</title>
+  <defs><marker id="rnd-cv-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9fb3c8"/></marker></defs>
+  <rect width="860" height="300" rx="10" fill="#0b0f18"/>
+  <rect x="20" y="40" width="230" height="150" rx="8" fill="#1a2433" stroke="#6cc4ff"/>
+  <text x="34" y="64" fill="#dbeeff" font-size="15" font-weight="700">Scene canvas (2D)</text>
+  <text x="34" y="86" fill="#9fb3c8" font-size="12">.cc-scene, alpha: false</text>
+  <text x="34" y="106" fill="#9fb3c8" font-size="12">width = round(cssW x dpr)</text>
+  <text x="34" y="124" fill="#9fb3c8" font-size="12">height = round(cssH x dpr)</text>
+  <text x="34" y="150" fill="#ffe6cc" font-size="12">layers 1 to 12 always land here</text>
+  <text x="34" y="170" fill="#ffe6cc" font-size="12">(also layer 13 on the 2D path)</text>
+  <rect x="330" y="40" width="250" height="150" rx="8" fill="#241a33" stroke="#b07cd6"/>
+  <text x="344" y="64" fill="#f1e4ff" font-size="15" font-weight="700">PostFx canvas (WebGL2)</text>
+  <text x="344" y="86" fill="#9fb3c8" font-size="12">alpha:false antialias:false depth:false</text>
+  <text x="344" y="104" fill="#9fb3c8" font-size="12">stencil:false premultipliedAlpha:true</text>
+  <text x="344" y="122" fill="#9fb3c8" font-size="12">preserveDrawingBuffer:false</text>
+  <text x="344" y="140" fill="#9fb3c8" font-size="12">powerPreference: high-performance</text>
+  <text x="344" y="166" fill="#f1e4ff" font-size="12">resize(cw, ch): same device size</text>
+  <rect x="660" y="40" width="180" height="150" rx="8" fill="#13202a" stroke="#7dd3a8"/>
+  <text x="674" y="64" fill="#d6ffe9" font-size="15" font-weight="700">#stage (DOM)</text>
+  <text x="674" y="88" fill="#9fb3c8" font-size="12">exactly one canvas,</text>
+  <text x="674" y="106" fill="#9fb3c8" font-size="12">inserted as firstChild,</text>
+  <text x="674" y="124" fill="#9fb3c8" font-size="12">CSS 100% x 100%,</text>
+  <text x="674" y="142" fill="#9fb3c8" font-size="12">position absolute</text>
+  <path d="M250 100 L328 100" stroke="#9fb3c8" stroke-width="2" marker-end="url(#rnd-cv-a)"/>
+  <text x="258" y="92" fill="#9fb3c8" font-size="11">texSubImage2D</text>
+  <path d="M580 90 L658 90" stroke="#b07cd6" stroke-width="2" marker-end="url(#rnd-cv-a)"/>
+  <text x="590" y="82" fill="#f1e4ff" font-size="11">postActive</text>
+  <path d="M135 190 C135 260, 750 260, 750 192" stroke="#6cc4ff" stroke-width="2" stroke-dasharray="6 5" fill="none" marker-end="url(#rnd-cv-a)"/>
+  <text x="330" y="258" fill="#dbeeff" font-size="12">2D path: the scene canvas itself is the visible canvas</text>
+  <text x="20" y="24" fill="#9fb3c8" font-size="12">Offscreen canvases (not in the DOM): terrain base/lit/tmp/AO/mask/glow/edges, biome strips, sprite registries, body sprites</text>
+</svg>
+<figcaption>The scene canvas is always the render target. Post-processing is an optional final copy-with-effects into a second canvas. Turning it
+off swaps which canvas sits in the DOM; no drawing code changes.</figcaption>
+</figure>
+
+<div class="formula" style="white-space:pre-line;text-align:left">dpr = min(window.devicePixelRatio, DPR_CAP[effective])     DPR_CAP = { high: 2, medium: 1.5, low: 1 }
+cw = max(1, round(cssW &middot; dpr))     ch = max(1, round(cssH &middot; dpr))</div>
+
+<p><code>resize()</code> runs from a <code>ResizeObserver</code> on the stage and from <code>window.resize</code>. It returns early when the device
+size has not changed. Otherwise it resizes the scene canvas, calls <code>postfx.resize(cw, ch)</code> and <code>camera.setViewport(cw, ch)</code>, and
+drops the cached vignette gradient. <code>checkDpr()</code> recomputes the capped DPR every frame, which is cheap. It catches browser zoom and moves
+between monitors, which fire no resize event. A quality change also calls <code>resize()</code>, because the DPR cap is per tier.</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> SceneOnly : constructor, applySettings
+  SceneOnly --> TryCreate : postFx on and effective != low and not postTried
+  TryCreate --> PostLive : createPostFx() returned PostFx, init() ok
+  TryCreate --> SceneOnly : null (no WebGL2, link failed) or threw
+  PostLive --> SceneOnly : quality drops to low, or postFx setting off
+  SceneOnly --> PostLive : setting back on and postfx exists
+  PostLive --> ContextLost : webglcontextlost
+  ContextLost --> PostLive : webglcontextrestored, init() rebuilds all GL objects
+  PostLive --> Disabled : postfx.render threw
+  Disabled --> [*]
+  note right of ContextLost
+    onPostContext swaps the scene canvas back in,
+    with 2D shock rings and the 2D grade
+  end note
+  note right of Disabled
+    settings.postFx = false for the session
+  end note
+</pre>
+<figcaption>Canvas mode as a state machine. <code>postTried</code> makes creation a one-shot: a machine without WebGL2 pays for the probe once.
+There is a belt-and-braces check at the top of every frame (<code>postActive &amp;&amp; !postLive()</code>) for a context loss that fired no event.</figcaption>
+</figure>
+
+<h3 id="rnd-camera">Camera (<code>src/render/camera.ts</code>)</h3>
+
+<p>The world is a fixed <b>1920 &times; 1080</b> rectangle (<code>WORLD_W</code>, <code>WORLD_H</code>). The camera produces one affine
+transform from world units to device pixels, made of a uniform scale, a roll angle (shake only) and a centre point. All camera motion runs on
+<code>realDt</code> clamped to 0.1 s, so the kill-cam keeps moving while the simulation is in slow motion.</p>
+
+<h4 id="rnd-cam-transforms">World, device and screen transforms</h4>
+
+<div class="formula" style="white-space:pre-line;text-align:left">s = Camera.scale  (device px per world unit, zoom included)      r = Camera.roll      (cx, cy) = Camera.cx, Camera.cy
+
+world &rarr; device (Camera.matrix, setTransform order a b c d e f):
+  a = s&middot;cos r    b = s&middot;sin r    c = &minus;s&middot;sin r    d = s&middot;cos r
+  e = cw/2 &minus; (a&middot;cx + c&middot;cy)      f = ch/2 &minus; (b&middot;cx + d&middot;cy)
+  px = a&middot;x + c&middot;y + e        py = b&middot;x + d&middot;y + f
+
+device &rarr; world (Camera.deviceToWorld):
+  x = cx + ( cos r&middot;(px &minus; cw/2) + sin r&middot;(py &minus; ch/2)) / s
+  y = cy + (&minus;sin r&middot;(px &minus; cw/2) + cos r&middot;(py &minus; ch/2)) / s
+
+client CSS px &rarr; device (RendererCore.screenToWorld):
+  px = (clientX &minus; rect.left) &middot; cw / rect.width       py = (clientY &minus; rect.top) &middot; ch / rect.height
+
+device &rarr; post UV (renderPost):   u = px / cw    v = py / ch    radius_uv = r_world &middot; s / ch</div>
+
+<figure>
+<svg viewBox="0 0 860 250" role="img" aria-labelledby="rnd-xf-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-xf-t">Coordinate spaces chain</title>
+  <defs><marker id="rnd-xf-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9fb3c8"/></marker></defs>
+  <rect width="860" height="250" rx="10" fill="#0b0f18"/>
+  <g font-size="13">
+    <rect x="20" y="40" width="180" height="120" rx="8" fill="#1d2a1d" stroke="#7dd3a8"/>
+    <text x="34" y="64" fill="#d6ffe9" font-weight="700" font-size="15">World units</text>
+    <text x="34" y="86" fill="#9fb3c8">0..1920 x 0..1080</text>
+    <text x="34" y="104" fill="#9fb3c8">y grows downward</text>
+    <text x="34" y="122" fill="#9fb3c8">sim, terrain bitmap,</text>
+    <text x="34" y="140" fill="#9fb3c8">every world-space draw</text>
+    <rect x="240" y="40" width="180" height="120" rx="8" fill="#1a2433" stroke="#6cc4ff"/>
+    <text x="254" y="64" fill="#dbeeff" font-weight="700" font-size="15">Device pixels</text>
+    <text x="254" y="86" fill="#9fb3c8">0..cw x 0..ch</text>
+    <text x="254" y="104" fill="#9fb3c8">canvas backing store</text>
+    <text x="254" y="122" fill="#9fb3c8">background.drawBack,</text>
+    <text x="254" y="140" fill="#9fb3c8">vignette, flash</text>
+    <rect x="460" y="40" width="180" height="120" rx="8" fill="#2a2416" stroke="#ffd166"/>
+    <text x="474" y="64" fill="#fff1c9" font-weight="700" font-size="15">CSS pixels</text>
+    <text x="474" y="86" fill="#9fb3c8">clientX, clientY</text>
+    <text x="474" y="104" fill="#9fb3c8">pointer input, HUD</text>
+    <text x="474" y="122" fill="#9fb3c8">worldToScreen for</text>
+    <text x="474" y="140" fill="#9fb3c8">DOM labels</text>
+    <rect x="680" y="40" width="160" height="120" rx="8" fill="#241a33" stroke="#b07cd6"/>
+    <text x="694" y="64" fill="#f1e4ff" font-weight="700" font-size="15">Post UV</text>
+    <text x="694" y="86" fill="#9fb3c8">0..1, y down</text>
+    <text x="694" y="104" fill="#9fb3c8">(image space)</text>
+    <text x="694" y="122" fill="#9fb3c8">radii in fractions</text>
+    <text x="694" y="140" fill="#9fb3c8">of canvas height</text>
+  </g>
+  <path d="M200 85 L238 85" stroke="#9fb3c8" stroke-width="2" marker-end="url(#rnd-xf-a)"/>
+  <path d="M238 120 L202 120" stroke="#9fb3c8" stroke-width="2" marker-end="url(#rnd-xf-a)"/>
+  <text x="140" y="200" fill="#9fb3c8" font-size="12">Camera.matrix / worldToDevice  &#8594;   &#8592;  deviceToWorld</text>
+  <path d="M420 85 L458 85" stroke="#9fb3c8" stroke-width="2" marker-end="url(#rnd-xf-a)"/>
+  <path d="M458 120 L422 120" stroke="#9fb3c8" stroke-width="2" marker-end="url(#rnd-xf-a)"/>
+  <text x="400" y="224" fill="#9fb3c8" font-size="12">x rect.width / cw   &#8594;   &#8592;  x cw / rect.width</text>
+  <path d="M330 160 C330 190, 760 190, 760 162" stroke="#b07cd6" stroke-width="2" fill="none" marker-end="url(#rnd-xf-a)"/>
+  <text x="600" y="186" fill="#f1e4ff" font-size="12">/ (cw, ch)</text>
+</svg>
+<figcaption>The four coordinate spaces. Only the camera knows about roll and zoom; the CSS conversion is a pure scale measured from
+<code>getBoundingClientRect()</code>, so it stays correct even when the stage is CSS-scaled.</figcaption>
+</figure>
+<h4 id="rnd-cam-fit">Fit and letterbox</h4>
+
+<div class="formula" style="white-space:pre-line;text-align:left">sFit = min(cw / 1920, ch / 1080)                       contain fit
+s0   = sFit &middot; fit           fit = clamp(solveFit(sFit) / sFit, MIN_FIT_ZOOM 0.8, 1), damped at rate 2
+viewW0 = cw / s0     viewH0 = ch / s0
+bottomFit = H + (viewH0 &minus; H) &middot; (1 &minus; SKY_BIAS)       SKY_BIAS = 0.8  (80 % of vertical slack is sky)
+bottom0 = bottomFit &minus; lift     calmTop = bottom0 &minus; viewH0     lift &le; MAX_LIFT_FRAC 0.08 &middot; viewH0</div>
+
+<figure>
+<svg viewBox="0 0 860 330" role="img" aria-labelledby="rnd-lb-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-lb-t">Letterbox examples: a 4:3 canvas and a 21:9 canvas</title>
+  <rect width="860" height="330" rx="10" fill="#0b0f18"/>
+  <!-- 4:3 example: canvas 1600x1200 at scale 0.2 => 320x240 -->
+  <text x="40" y="28" fill="#dbeeff" font-size="14" font-weight="700">4:3 canvas 1600 x 1200: sFit = 0.833</text>
+  <rect x="40" y="44" width="320" height="240" fill="#1b3150" stroke="#6cc4ff"/>
+  <rect x="40" y="44" width="320" height="48" fill="#2c4a73"/>
+  <text x="52" y="72" fill="#dbeeff" font-size="12">sky slack: 288 world units (80 %)</text>
+  <rect x="40" y="92" width="320" height="180" fill="#3a2a1a" stroke="#ffb46b"/>
+  <text x="140" y="186" fill="#ffe6cc" font-size="13">world 1920 x 1080</text>
+  <rect x="40" y="272" width="320" height="12" fill="#5a3b22"/>
+  <text x="40" y="304" fill="#9fb3c8" font-size="12">bottom strip: 72 world units of bedrock (20 %)</text>
+  <!-- 21:9 example: canvas 2560x1080 at scale 0.17 => 435x184 -->
+  <text x="460" y="28" fill="#dbeeff" font-size="14" font-weight="700">21:9 canvas 2560 x 1080: sFit = 1</text>
+  <rect x="420" y="70" width="435" height="184" fill="#1b3150" stroke="#6cc4ff"/>
+  <rect x="420" y="70" width="54" height="184" fill="#2d2116"/>
+  <rect x="801" y="70" width="54" height="184" fill="#2d2116"/>
+  <rect x="474" y="70" width="327" height="184" fill="#3a2a1a" stroke="#ffb46b"/>
+  <text x="560" y="166" fill="#ffe6cc" font-size="13">world 1920 x 1080</text>
+  <text x="424" y="276" fill="#9fb3c8" font-size="12">320 units each side: edgeL / edgeR mirrored terrain, darkened outward,</text>
+  <text x="424" y="294" fill="#9fb3c8" font-size="12">with the parallax sky continuing behind it (never black bars)</text>
+</svg>
+<figcaption>Contain fit with a sky bias. Extra height goes mostly above the world, where the background already paints sky; extra width shows
+mirrored copies of the lit terrain (<code>EDGE_EXT</code> = 1200 units each side), so the play area reads as part of a larger landscape.</figcaption>
+</figure>
+
+<h4 id="rnd-cam-update">The <code>update()</code> pipeline</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A["Calm fit: sFit, solveFit (HUD insets, lowest tank, body headroom)"] --> B["Lift: calmBottom() caps at 8 % of view height; snapLift on new headroom"]
+  B --> C{"highest shell above calmTop + bandTop + 80?"}
+  C -- yes --> C1["zTarget = clamp((viewH0 - bandTop) / needH, 0.7, 1)"]
+  C -- no --> C2["zTarget = 1"]
+  C1 --> D
+  C2 --> D{"Gravity Well shell outside half width + 70?"}
+  D -- yes --> D1["zTarget = min(zTarget, clamp(halfW0 / out, 0.62, 1))"]
+  D -- no --> E
+  D1 --> E["reduced motion: zTarget &gt;= 0.86"]
+  E --> F["autoZoom = damp(autoZoom, zTarget, out 3.2 or in 2.6)"]
+  F --> G["Centre: cx = W/2, cy = bottom0 - viewH0 / z / 2 (ground-anchored)"]
+  G --> H["Attract drift blend (weight damped at 0.8)"]
+  H --> I["Focus punch-in blend (ease in, hold, ease out)"]
+  I --> J["Recoil kick spring k 190, c 17"]
+  J --> K["Trauma shake: offset and roll from 1D noise"]
+  K --> L["scale = s0 z ; cx, cy += kick + shake ; roll"]
+  L --> M["Axis-aligned bounds of the rotated view: left, top, right, bottom"]
+</pre>
+<figcaption>Each stage blends on top of the previous one, so a focus punch-in can happen during an auto zoom-out, and shake and kick sit on
+top of both. The final bounds cover the rotated view rectangle, which keeps culling correct while the camera rolls.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Constant</th><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>SKY_BIAS</code></td><td>0.8</td><td>Share of vertical letterbox slack placed above the world</td></tr>
+<tr><td><code>MIN_AUTO_ZOOM</code></td><td>0.7</td><td>Lowest zoom while a shell climbs above the view</td></tr>
+<tr><td><code>HIGH_MARGIN</code></td><td>80</td><td>World units kept between a high shell and the HUD band</td></tr>
+<tr><td><code>ZOOM_OUT_RATE</code> / <code>ZOOM_IN_RATE</code></td><td>3.2 / 2.6</td><td>Damping rates (1/s) for zooming out and easing back</td></tr>
+<tr><td><code>MIN_SIDE_ZOOM</code></td><td>0.62</td><td>Lowest zoom for Gravity Well swings past the side edges</td></tr>
+<tr><td><code>SIDE_MARGIN</code></td><td>70</td><td>World units kept between a shell and the side of the view</td></tr>
+<tr><td><code>MAX_LIFT_FRAC</code></td><td>0.08</td><td>Largest upward lift of the calm view, so bodies clear the HUD</td></tr>
+<tr><td><code>HEADROOM_FRAC</code></td><td>0.13</td><td>Stand-in HUD band height when no inset is known (attract)</td></tr>
+<tr><td><code>MIN_FIT_ZOOM</code></td><td>0.8</td><td>Lowest calm-view zoom that solves the HUD constraints</td></tr>
+<tr><td><code>LOW_MARGIN</code></td><td>18</td><td>World units between a tank's contact point and the dock</td></tr>
+</tbody>
+</table>
+
+<h4 id="rnd-cam-shake">Trauma shake, kick and focus</h4>
+
+<div class="formula" style="white-space:pre-line;text-align:left">trauma &larr; min(1, trauma + amount &middot; screenShake)       decays at 1.15 / s
+sh = trauma&sup2;      amp = 30 / z
+offset = ( n<sub>x</sub>(21t), n<sub>y</sub>(21t + 37.1) ) &middot; amp &middot; sh       roll = n<sub>r</sub>(16.8t + 11.3) &middot; 0.032 &middot; sh    (n = seeded 1D noise)
+
+kick(dx, dy): v += (dx, dy) &middot; 14 &middot; screenShake        spring: v += (&minus;190&middot;x &minus; 17&middot;v)&middot;dt,  x += v&middot;dt
+
+focus(x, y, zoom, T):  zoom clamped to [0.5, 3]
+  inT = min(0.35, 0.3T)    outT = min(0.6, 0.4T)
+  w(t) = easeInOutCubic(t / inT)            for t &lt; inT
+       = 1                                  for inT &le; t &le; T &minus; outT
+       = easeInOutCubic((T &minus; t) / outT)     for t &gt; T &minus; outT
+  z = lerp(z, zoom, w)   cx = lerp(cx, fx, w)   cy = lerp(cy, fy, w)</div>
+
+<figure>
+<svg viewBox="0 0 860 220" role="img" aria-labelledby="rnd-fc-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-fc-t">Final-shot focus envelope: focus(x, y, 1.35, 1.6)</title>
+  <rect width="860" height="220" rx="10" fill="#0b0f18"/>
+  <line x1="60" y1="170" x2="820" y2="170" stroke="#55657a"/>
+  <line x1="60" y1="30" x2="60" y2="170" stroke="#55657a"/>
+  <text x="20" y="54" fill="#9fb3c8" font-size="12">w=1</text>
+  <text x="20" y="174" fill="#9fb3c8" font-size="12">w=0</text>
+  <!-- T = 1.6 s mapped to 700 px (437.5 px/s). inT=0.35 -> 153 ; outT 0.6 -> 262 ; hold end 1.0 -> 437 -->
+  <path d="M60 170 C120 170, 150 50, 213 50 L497 50 C590 50, 660 170, 760 170" stroke="#ffd166" stroke-width="3" fill="none"/>
+  <line x1="213" y1="40" x2="213" y2="180" stroke="#55657a" stroke-dasharray="4 4"/>
+  <line x1="497" y1="40" x2="497" y2="180" stroke="#55657a" stroke-dasharray="4 4"/>
+  <text x="110" y="196" fill="#dbeeff" font-size="12">ease in 0.35 s</text>
+  <text x="320" y="196" fill="#dbeeff" font-size="12">hold 0.65 s</text>
+  <text x="580" y="196" fill="#dbeeff" font-size="12">ease out 0.6 s</text>
+  <text x="250" y="40" fill="#fff1c9" font-size="12">zoom 1.35 on the impact, real time (unaffected by slowMo 0.3)</text>
+</svg>
+<figcaption>The kill-cam envelope used by <code>finalShotCinematic</code>: <code>focus(x, y, 1.35, 1.6)</code>. The focus point is clamped
+so the view never leaves the world horizontally and the target stays above the dock (<code>LOW_MARGIN &times; 3</code> plus the dock height).
+Under reduced motion, <code>focus()</code> is ignored entirely.</figcaption>
+</figure>
+
+<div class="callout note"><b>HUD safe area.</b> <code>SafeArea</code> (<code>core/safeArea.ts</code>) measures <code>.cc-hud__top</code> and
+<code>.cc-dock</code> (or any element with <code>data-safe-area="top|bottom"</code>) from layout, never per frame: only on resize, plus a 0.5 s poll
+while the HUD is missing. <code>render()</code> converts its CSS insets to device pixels (<code>k = cw / cssW</code>) and passes them to
+<code>camera.setInsets</code>. In attract mode the insets are 0. Hosts without the standard HUD can push values with
+<code>setSafeInsets(top, bottom)</code>.</div>
+<h3 id="rnd-terrain">Terrain layer (<code>src/render/terrainLayer.ts</code>)</h3>
+
+<p>The simulation owns the destructible bitmap (<code>Terrain.px</code>, a <code>Uint32Array</code> of 1920 &times; 1080 packed RGBA, stored
+<b>column-major</b> so collapse can scan a column contiguously). The renderer keeps a canvas copy in sync and, whenever the terrain version
+changes, builds a lit composite from it. Crater scorch is baked into the bitmap by the sim; the renderer only adds light.</p>
+
+<h4 id="rnd-terrain-upload">Dirty-rect upload</h4>
+
+<figure>
+<svg viewBox="0 0 860 300" role="img" aria-labelledby="rnd-up-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-up-t">Column-major terrain pixels transposed into a row-major ImageData, dirty rectangle only</title>
+  <defs><marker id="rnd-up-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9fb3c8"/></marker></defs>
+  <rect width="860" height="300" rx="10" fill="#0b0f18"/>
+  <text x="30" y="30" fill="#d6ffe9" font-size="14" font-weight="700">Terrain.px (sim): index = x &middot; h + y</text>
+  <g>
+    <rect x="30" y="44" width="300" height="200" fill="#16211a" stroke="#7dd3a8"/>
+    <g stroke="#2f4a38">
+      <line x1="60" y1="44" x2="60" y2="244"/><line x1="90" y1="44" x2="90" y2="244"/><line x1="120" y1="44" x2="120" y2="244"/>
+      <line x1="150" y1="44" x2="150" y2="244"/><line x1="180" y1="44" x2="180" y2="244"/><line x1="210" y1="44" x2="210" y2="244"/>
+      <line x1="240" y1="44" x2="240" y2="244"/><line x1="270" y1="44" x2="270" y2="244"/><line x1="300" y1="44" x2="300" y2="244"/>
+    </g>
+    <rect x="150" y="104" width="90" height="80" fill="#7dd3a8" fill-opacity="0.25" stroke="#7dd3a8" stroke-width="2"/>
+    <path d="M165 110 L165 178" stroke="#d6ffe9" stroke-width="2" marker-end="url(#rnd-up-a)"/>
+    <path d="M195 110 L195 178" stroke="#d6ffe9" stroke-width="2" marker-end="url(#rnd-up-a)"/>
+    <path d="M225 110 L225 178" stroke="#d6ffe9" stroke-width="2" marker-end="url(#rnd-up-a)"/>
+    <text x="40" y="266" fill="#9fb3c8" font-size="12">contiguous memory runs down each column</text>
+  </g>
+  <text x="510" y="30" fill="#dbeeff" font-size="14" font-weight="700">ImageData u32 view: index = y &middot; W + x</text>
+  <g>
+    <rect x="530" y="44" width="300" height="200" fill="#141c29" stroke="#6cc4ff"/>
+    <g stroke="#2a3b55">
+      <line x1="530" y1="69" x2="830" y2="69"/><line x1="530" y1="94" x2="830" y2="94"/><line x1="530" y1="119" x2="830" y2="119"/>
+      <line x1="530" y1="144" x2="830" y2="144"/><line x1="530" y1="169" x2="830" y2="169"/><line x1="530" y1="194" x2="830" y2="194"/>
+      <line x1="530" y1="219" x2="830" y2="219"/>
+    </g>
+    <rect x="650" y="104" width="90" height="80" fill="#6cc4ff" fill-opacity="0.25" stroke="#6cc4ff" stroke-width="2"/>
+    <text x="540" y="266" fill="#9fb3c8" font-size="12">putImageData(img, 0, 0, x0, y0, w, h)</text>
+    <text x="540" y="284" fill="#9fb3c8" font-size="12">uploads only the dirty rectangle to base</text>
+  </g>
+  <path d="M345 144 L515 144" stroke="#9fb3c8" stroke-width="2" marker-end="url(#rnd-up-a)"/>
+  <text x="352" y="134" fill="#fff1c9" font-size="12">upload(x0, y0, x1, y1)</text>
+  <text x="352" y="166" fill="#9fb3c8" font-size="11">for x: for y: out[y&middot;W+x] = px[x&middot;h+y]</text>
+</svg>
+<figcaption><code>TerrainLayer</code> keeps one persistent <code>ImageData(1920, 1080)</code> with a <code>Uint32Array</code> view over its buffer.
+<code>sync()</code> pulls <code>terrain.takeDirty()</code>, transposes only that rectangle and calls the 7-argument <code>putImageData</code>, so a
+crater costs a few thousand pixel copies instead of 2 million. Measured below: about 1 ms for a 160 &times; 160 rect, 16 ms for a full upload.</figcaption>
+</figure>
+
+<h4 id="rnd-terrain-lit">Lit composite: the <code>rebuild()</code> passes</h4>
+
+<p><code>rebuild()</code> runs only when <code>terrain.version</code> differs from <code>litVersion</code>. On low quality it is also rate-limited
+to about 30 Hz (<code>sinceRebuild &lt; 1/30</code>) while dirt collapses. It is built entirely from canvas composite operations, with no per-pixel
+loop in JavaScript.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  BASE[("base 1920x1080 raw terrain")] --> P1["1 copy: lit = base"]
+  BASE --> AO4["ao4 480x270: fill aoColor, destination-out base"]
+  AO4 --> AO10["ao10 192x108: copy of ao4 (downsample again)"]
+  AO10 --> P2["2 source-atop alpha 0.34: ao10 upscaled = broad edge occlusion"]
+  AO4 --> P3["3 source-atop alpha 0.5: ao4 drawn at y-5 = inner shadow under overhangs"]
+  P1 --> P2 --> P3 --> P4["4 source-atop: vertical falloff gradient (ambient light to bedrock tint)"]
+  BASE --> R1["tmp: base tinted rimColor, minus base shifted down 3 px"]
+  R1 --> C1["cullSteepRims: minus base at (+3, +6) and (-3, +6)"]
+  C1 --> P5["5 source-atop alpha 0.62: rim band"]
+  P4 --> P5
+  BASE --> R2["tmp: base tinted, minus base shifted down 1.25 px, culled"]
+  R2 --> P6["6 lighter alpha 0.42: bright lip"]
+  P5 --> P6 --> LIT[("lit: drawn every frame")]
+  BASE --> MASK[("mask 960x540: half-res coverage for emissive")]
+</pre>
+<figcaption>The six passes of <code>rebuild()</code>, plus the mask. Blur is free: the air silhouette is drawn into 1/4 and 1/10 resolution
+canvases and bilinear upscaling softens it. <code>source-atop</code> keeps every lighting pass inside solid ground. The steep-rim cull erases rim
+pixels that have ground diagonally above them (slope steeper than about 2:1), so collapsed shaft walls do not get a lip on every step.</figcaption>
+</figure>
+
+<figure>
+<svg viewBox="0 0 860 210" role="img" aria-labelledby="rnd-rim-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-rim-t">Rim light by shifted subtraction</title>
+  <rect width="860" height="210" rx="10" fill="#0b0f18"/>
+  <g font-size="12">
+    <path d="M20 160 L20 110 Q80 60 140 90 T240 100 L240 160 Z" fill="#6b4a2e"/>
+    <text x="70" y="190" fill="#ffe6cc">base (tinted rimColor)</text>
+    <text x="262" y="120" fill="#9fb3c8" font-size="20">&minus;</text>
+    <path d="M290 160 L290 113 Q350 63 410 93 T510 103 L510 160 Z" fill="#6b4a2e" opacity="0.8"/>
+    <text x="330" y="190" fill="#ffe6cc">base shifted down 3 px</text>
+    <text x="532" y="120" fill="#9fb3c8" font-size="20">=</text>
+    <path d="M560 110 Q620 60 680 90 T780 100 L780 103 Q720 93 680 93 Q620 63 560 113 Z" fill="#ffd9a0"/>
+    <text x="600" y="190" fill="#ffe6cc">exposed top band (rim)</text>
+  </g>
+</svg>
+<figcaption>Rim light is a set difference. The terrain minus itself shifted down leaves only the top edge of every surface, including
+crater floors and tunnel floors. A second, 1.25 px shift gives the thin bright lip, which is added with <code>lighter</code>.</figcaption>
+</figure>
+
+<h4 id="rnd-terrain-emissive">Emissive pass: crater glow and dynamic lights</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  G["glows[24] crater glows"] --> U["Union bbox of glows and lights, clipped to view and world, snapped to GLOW_DIV 2"]
+  L["lights: fx.lights() + decor.lights"] --> U
+  U --> C["glow canvas 960x540: clearRect(bbox)"]
+  C --> H["lighter: hot, warm, red annulus sprites by age"]
+  H --> LS["lighter: lightSprite(color) per light, alpha = intensity x 0.55"]
+  LS --> M["destination-in: mask (solid ground only)"]
+  M --> S["scene ctx, lighter: drawImage(glow, bbox)"]
+</pre>
+<figcaption>All emissive work is confined to the union bounding box of the active glows and lights, at half resolution. With no light on
+screen the pass returns before touching a canvas. Light sprites are tinted copies of one 128 px radial sprite, cached per colour (the cache is
+cleared above 64 entries).</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Glow phase</th><th>Weight (t = age / life)</th><th>Sprite</th></tr></thead>
+<tbody>
+<tr><td>White-hot</td><td><code>(1 &minus; smooth(0, 0.2, t)) &middot; power</code>, radius &times; up to 1.12 flare in the first 8 %</td><td><code>hotSprite</code></td></tr>
+<tr><td>Orange</td><td><code>smooth(0, 0.1, t) &middot; (1 &minus; smooth(0.22, 0.55, t)) &middot; power</code></td><td><code>warmSprite</code></td></tr>
+<tr><td>Deep red</td><td><code>smooth(0.12, 0.38, t) &middot; (1 &minus; smooth(0.5, 1, t)) &middot; power</code></td><td><code>redSprite</code></td></tr>
+</tbody>
+</table>
+
+<p><code>addCraterGlow</code> skips <code>none</code>, <code>dirt</code>, <code>electric</code> and <code>void</code> blasts and radii under 4. Life
+is <code>GLOW_LIFE</code> = 4.2 s (&times; 0.6 for <code>small</code> and <code>firework</code>, &times; 1.15 for <code>heavy</code>, <code>beam</code> and
+<code>fire</code>). When all 24 slots are busy, the slot with the highest <code>age / life</code> is reused. The sprites are <b>annuli</b>
+(transparent inside 40 % of the radius, peak at <code>GLOW_INNER</code> 0.62), so a buried blast shows a hot ring, never a disc. If the crater
+centre is solid (buried, or refilled by collapse), the glow ages 3.5&times; faster (<code>BURIED_COOL</code>).</p>
+
+<table class="data">
+<thead><tr><th>Offscreen canvas</th><th>Size</th><th>Bytes (RGBA)</th><th>Rebuilt</th></tr></thead>
+<tbody>
+<tr><td><code>base</code>, <code>lit</code>, <code>tmp</code></td><td>1920 &times; 1080 each</td><td>3 &times; 8.29 MB</td><td>base: dirty rects; lit/tmp: on version change</td></tr>
+<tr><td><code>ImageData</code> (<code>img</code>)</td><td>1920 &times; 1080</td><td>8.29 MB</td><td>persistent staging buffer</td></tr>
+<tr><td><code>ao4</code> / <code>ao10</code></td><td>480 &times; 270 / 192 &times; 108</td><td>518 KB / 83 KB</td><td>on version change</td></tr>
+<tr><td><code>mask</code> / <code>glow</code></td><td>960 &times; 540 each</td><td>2 &times; 2.07 MB</td><td>mask: on version change; glow: per frame, bbox only</td></tr>
+<tr><td><code>edgeL</code> / <code>edgeR</code></td><td>1200 &times; 1080 each</td><td>2 &times; 5.18 MB</td><td>lazily, only when the view crosses a world edge and <code>lit</code> changed</td></tr>
+</tbody>
+</table>
+<h3 id="rnd-decor">Decorations (<code>src/render/decor.ts</code>)</h3>
+
+<p>Decorations are cosmetic: the sim never sees them. They are vector-painted once per round into sprites supersampled 3&times;
+(<code>SS = 3</code>) and placed along the <em>original</em> surface. After that they only react to terrain changes.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A["build(biome, seed, terrain, spawnXs, low)"] --> B["rng = Rng(hashInt(seed ^ 0xdec0de)) ; rec = recipe(biome, rng)"]
+  B --> C["surf[x] = terrain.heightAt(x) for every column"]
+  C --> D{"rec.landmark?"}
+  D -- yes --> D1["Up to 12 tries in the middle 30..70 % ; reserve its span"]
+  D -- no --> E
+  D1 --> E["Big pass: step = rng.range(bigStep) x density, skip the landmark span"]
+  E --> F["Small pass: step = rng.range(smallStep) x density"]
+  F --> G{"tryPlace(kind, x)"}
+  G -- "near world edge, near a spawn (98 + half width), at bedrock, slope &gt; maxSlope" --> X["reject"]
+  G -- ok --> H["Deco: scale 0.85..1.15, random flip and phase ; y = max of 3 surface samples + 2"]
+  H --> I{"kind.light?"}
+  I -- yes --> J["Push LightSource into decor.lights (radius 40 + 1.2 h)"]
+</pre>
+<figcaption>Seeded placement. <code>density</code> is 1.7 on low quality, which stretches every step and so places about 40 % fewer decorations.
+Glowing kinds (crystals, basalt spires) register a <code>LightSource</code> that the terrain emissive pass picks up.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> ALIVE : build()
+  ALIVE --> FALLING : blast() within reach, or checkSupport finds no ground under 3 probes
+  ALIVE --> FADING : checkSupport finds it buried (solid above 55 % of its height)
+  FALLING --> GONE : alpha 0 after 0.55 s (gravity 900 u/s^2, spin)
+  FADING --> GONE : alpha 0 after 0.35 s (squashes vertically)
+  GONE --> [*] : filtered out of items
+  note right of ALIVE
+    sways with wind and gusts;
+    light flickers 0.32 + 0.1 sin
+  end note
+</pre>
+<figcaption>Decoration lifecycle. <code>checkSupport</code> runs only when <code>terrain.version</code> changes. Every kill also emits 3 to 8 dust
+puffs from a fixed pool of 64 (<code>MAX_PUFFS</code>) and sets the decoration's light intensity to 0.</figcaption>
+</figure>
+
+<div class="formula" style="white-space:pre-line;text-align:left">per-item matrix = M<sub>camera</sub> &middot; T(d.x, d.y) &middot; R(rot) &middot; S(flip&middot;scale, scale')
+  la = cos(rot)&middot;sx   lb = sin(rot)&middot;sx   lc = &minus;sin(rot)&middot;sy   ld = cos(rot)&middot;sy
+  setTransform(m.a&middot;la + m.c&middot;lb, m.b&middot;la + m.d&middot;lb, m.a&middot;lc + m.c&middot;ld, m.b&middot;lc + m.d&middot;ld, m.a&middot;x + m.c&middot;y + m.e, m.b&middot;x + m.d&middot;y + m.f)
+sway (ALIVE): rot = (0.5&middot;sin(1.9t + phase + 0.013x)&middot;(0.3 + 0.7|w|&middot;gust) + 0.75&middot;w&middot;gust) &middot; kind.sway &middot; motion     w = clamp(wind/10, &minus;1, 1)</div>
+
+<p>The same hand-composed matrix trick is used by the particle system: one <code>setTransform</code> per sprite instead of
+<code>save</code> / <code>translate</code> / <code>rotate</code> / <code>scale</code> / <code>restore</code>. Under reduced motion, sway is scaled to 0.35.</p>
+
+<table class="data">
+<thead><tr><th>Biome</th><th>Big kinds</th><th>Small kinds</th><th>Landmark</th></tr></thead>
+<tbody>
+<tr><td><code>verdant</code></td><td>round trees, bushes</td><td>grass tufts, flowers, meadow rocks</td><td>none</td></tr>
+<tr><td><code>dunes</code></td><td>cacti, sand rocks</td><td>dry grass, sand rocks, bones</td><td>none</td></tr>
+<tr><td><code>frost</code></td><td>pines, snow rocks</td><td>ice crystals (lit), snow rocks, frosted grass</td><td>none</td></tr>
+<tr><td><code>cinder</code></td><td>basalt spires (lit), lava crystals (lit)</td><td>basalt rocks, crystals (lit)</td><td>none</td></tr>
+<tr><td><code>lunar</code></td><td>crystals (lit), moon rocks</td><td>moon rocks, crystals (lit)</td><td>antenna dish</td></tr>
+<tr><td><code>nebula</code>, <code>galaxy</code></td><td>glass crystals (lit), asteroid rocks, space beacon</td><td>asteroid rocks, crystals (lit)</td><td>crashed probe</td></tr>
+</tbody>
+</table>
+
+<h3 id="rnd-background">Background and biomes (<code>src/render/background.ts</code>, <code>bg/*</code>)</h3>
+
+<p><code>Background</code> fills the whole canvas in device space (<code>drawBack</code>) and draws weather in world space (<code>drawFront</code>).
+Everything heavy is baked in <code>setBiome()</code>; per frame it issues only <code>drawImage</code> calls at parallax offsets.</p>
+
+<div class="formula" style="white-space:pre-line;text-align:left">project(view, depth):   s0 = fitScale(view)    zoom = view.scale / s0
+  s  = s0 &middot; zoom<sup>depth</sup>
+  ox = cw/2 &minus; (W/2 + (viewCx &minus; W/2) &middot; depth) &middot; s
+  oy = ch/2 &minus; (H/2 + (viewCy &minus; H/2) &middot; depth) &middot; s
+  layer point (lx, ly) &rarr; device (ox + lx&middot;s, oy + ly&middot;s)       repeating strips tile every PERIOD = 3200 layer units</div>
+
+<p>Depth 0 means the layer is pinned to the screen and ignores pan and zoom. Depth 1 would move exactly with the world. Distant layers therefore
+barely react to camera shake, the auto zoom-out or the kill-cam, which is what sells the distance.</p>
+
+<table class="data">
+<thead><tr><th>Layer</th><th>Source</th><th>Depth factor</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td>Ambient stars</td><td><code>bg/ambient.ts</code> <code>STAR_DEPTH</code></td><td>0.02</td><td>Twinkles; shooting stars</td></tr>
+<tr><td>Sky gradient strip</td><td><code>background.ts</code> <code>SKY_DEPTH</code></td><td>0.03</td><td>2 px wide strip stretched to the canvas; solid top and bottom fills beyond it</td></tr>
+<tr><td>Celestial sprites, god rays</td><td><code>CEL_DEPTH</code></td><td>0.05</td><td>Rays rotate at 0.012 rad/s, additive; skipped on low quality</td></tr>
+<tr><td>Space: star tiles</td><td><code>bg/space.ts</code></td><td>0.012 / 0.035</td><td>Tiles of 2200 / 2600 units</td></tr>
+<tr><td>Space: galaxy, nebula, dust, bright, near</td><td><code>GALAXY_DEPTH</code>, <code>NEB_DEPTH</code>, <code>DUST_DEPTH</code>, <code>BRIGHT_DEPTH</code>, <code>NEAR_DEPTH</code></td><td>0.018, 0.025, 0.04, 0.06, 0.07</td><td>Only for <code>nebula</code> and <code>galaxy</code></td></tr>
+<tr><td>Silhouette layers</td><td><code>bg/layers.ts</code> <code>DEPTHS</code></td><td>0.15 / 0.3 / 0.5</td><td>Baked strips with rim light and haze; per-biome details</td></tr>
+<tr><td>Clouds</td><td><code>bg/clouds.ts</code></td><td>per cloud</td><td>Sorted by depth and interleaved between layers; drift with the eased wind</td></tr>
+<tr><td>Birds</td><td><code>BIRD_DEPTH</code></td><td>0.4</td><td>Ambient flock</td></tr>
+<tr><td>Haze band</td><td>nearest layer</td><td>0.5</td><td>Alpha 0.18 (0.1 in space) over the base of the nearest layer</td></tr>
+<tr><td>Weather</td><td><code>bg/weather.ts</code></td><td>world space</td><td>Drawn by <code>drawFront</code> in front of the scene</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A["drawScene(ctx, view, assets, live)"] --> B["Sky: top fill, gradient strip, bottom fill at depth 0.03"]
+  B --> C{"assets.space?"}
+  C -- yes --> D["SpaceSky.draw: nebula or galaxy, dust lanes, star tiles, comets"]
+  C -- no --> E["ambient.drawSky (stars) ; drawCelestial (sun, moon, planet, god rays)"]
+  D --> F
+  E --> F["for each silhouette layer, far to near"]
+  F --> G["draw clouds with depth below this layer"]
+  G --> H["drawLayer(L)"]
+  H --> I["ambient.drawAfterLayer(li) e.g. birds, volcano smoke"]
+  I --> F
+  F -- done --> J["remaining clouds"]
+  J --> K["haze band over the nearest layer"]
+</pre>
+<figcaption>Back-to-front composition inside <code>drawBack</code>. The same <code>drawScene</code> renders the setup-screen thumbnails with
+<code>live = false</code>: no ambient life, time frozen at 0 and reduced motion on.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  S["setBiome(biome, seed)"] --> R["res = displayRes(): clamp(fit x dpr x 1.05, 0.5, 1.15)"]
+  R --> Q{"cache.get(biome) and abs(a.res - res) &lt;= 0.2"}
+  Q -- hit --> MRU["Move to MRU position"]
+  Q -- miss --> BLD["buildAssets(b, hashSeed(biome), res): sky, 3 layers, clouds, haze strip, space"]
+  BLD --> EV{"cache.size &gt; 3"}
+  EV -- yes --> DEL["Evict oldest (Map insertion order)"]
+  EV -- no --> USE
+  DEL --> USE["this.a = assets"]
+  MRU --> USE
+  USE --> AMB["ambient.setBiome ; weather.setBiome ; spaceSky.reset(seed)"]
+</pre>
+<figcaption>Biome asset cache: an LRU of 3 built on <code>Map</code> insertion order. Scenery is seeded per <em>biome</em>
+(<code>hashSeed(biome)</code>), not per round, so each biome keeps a recognisable skyline. Only the ambient pools and weather reseed per round.
+Thumbnails have their own cache keyed by <code>`${biome}:${w}x${h}`</code>, are rendered at 0.18 to 0.6 resolution and use
+<code>object-fit: cover</code>.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Biome</th><th>Weather kind</th><th>Grade: bloom / threshold</th><th>Vignette</th><th>Contrast / saturation</th></tr></thead>
+<tbody>
+<tr><td>Verdant Vale (<code>verdant</code>)</td><td>pollen</td><td>0.5 / 0.8</td><td>0.25</td><td>1.05 / 1.12</td></tr>
+<tr><td>Amber Dunes (<code>dunes</code>)</td><td>dust</td><td>0.75 / 0.68</td><td>0.35</td><td>1.06 / 1.08</td></tr>
+<tr><td>Frostpeak (<code>frost</code>)</td><td>snow</td><td>0.55 / 0.78</td><td>0.28</td><td>1.04 / 1</td></tr>
+<tr><td>Cinder Rift (<code>cinder</code>)</td><td>embers</td><td>1 / 0.55</td><td>0.5</td><td>1.12 / 1.1</td></tr>
+<tr><td>Lunar Basin (<code>lunar</code>)</td><td>stardust</td><td>0.85 / 0.6</td><td>0.45</td><td>1.12 / 0.95</td></tr>
+<tr><td>Nebula Drift (<code>nebula</code>, space)</td><td>stardust</td><td>0.95 / 0.58</td><td>0.5</td><td>1.1 / 1.08</td></tr>
+<tr><td>Galactic Core (<code>galaxy</code>, space)</td><td>stardust</td><td>1 / 0.55</td><td>0.5</td><td>1.1 / 1.1</td></tr>
+</tbody>
+</table>
+
+<p><b>Weather</b> (<code>bg/weather.ts</code>) is a struct-of-arrays pool of <code>MAX</code> = 260 slots
+(<code>x</code>, <code>y</code>, <code>z</code>, <code>ph</code>, <code>vy</code> as <code>Float32Array</code>, variant as <code>Uint8Array</code>), of which
+<code>COUNTS</code> = 250 / 120 / 40 are active on high / medium / low. Particles wrap around the visible area rather than dying, so the pool
+never spawns or frees. Each kind uses two baked glow sprites (<code>main</code>, <code>alt</code>) tinted from the biome palette.</p>
+<h3 id="rnd-tanks">Tanks (<code>src/render/tanks.ts</code>, <code>tanks/*</code>)</h3>
+
+<p>Tank art is painted in <b>base hull units</b> (a hull of roughly 56 &times; 30) and drawn under <code>ctx.scale(TANK_SCALE)</code> with
+<code>TANK_SCALE</code> = 1.3, so it lines up exactly with the sim's scaled hitbox, <code>turretPivot()</code> and <code>muzzlePoint()</code>. Every
+part is a sprite baked at <code>SPRITE_SCALE</code> = 4 device px per base unit (<code>tanks/bake.ts</code>). Per frame there are only
+<code>drawImage</code> calls plus a few procedural strokes (tread links, antenna rod, collar).</p>
+
+<table class="data">
+<thead><tr><th>File</th><th>Role</th></tr></thead>
+<tbody>
+<tr><td><code>tanks/bake.ts</code></td><td><code>bake()</code>, <code>silhouette()</code>, <code>outlined()</code>, glow/beam/shadow sprite helpers; <code>SPRITE_SCALE</code> = 4</td></tr>
+<tr><td><code>tanks/sprites.ts</code></td><td><code>TankSprites</code> set per palette key: band, road wheels, sprocket, <code>hull[tier]</code>, <code>dome[tier]</code>, barrel, three white-hot flash silhouettes, shield bubble (<code>SHIELD_R</code> 37), lamp, beam, tip, ring and heat glows</td></tr>
+<tr><td><code>tanks/hull.ts</code>, <code>tanks/parts.ts</code></td><td>Painters for hull and dome per wear tier, running gear parts; <code>wearTier()</code></td></tr>
+<tr><td><code>tanks/palette.ts</code>, <code>tanks/shape.ts</code></td><td>Team-and-biome palette (<code>tankPalette</code>); geometry constants (<code>PIVOT_Y</code>, <code>RECOIL_SLIDE</code>, wheel and tread layout)</td></tr>
+<tr><td><code>tanks/anim.ts</code></td><td><code>TankAnim</code>: render-only springs driven by frame-to-frame differences in <code>TankState</code></td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  W["world matrix (resetWorld)"] --> T1["translate(tank.x, tank.y) ; rotate(tank.tilt) ; scale(1.3)"]
+  T1 --> S1["1 contact shadow (fades while airborne)"]
+  S1 --> S2["2 active ring, back half"]
+  S2 --> WB["airborne wobble about PIVOT_Y"]
+  WB --> S3["3 running gear, scale(gearFlip): band, scrolling links, wheels"]
+  S3 --> S4["4 active ring, front half"]
+  S4 --> S5["5 sprung hull: scale(flip), bodyY, bodyPitch ; hull[tier] ; torn glow at tier 3 ; headlight"]
+  S5 --> S6["6 barrel: translate(0, PIVOT_Y), rotate(phi), recoil slide ; barrelFlash"]
+  S6 --> S7["7 sprung top: antenna rod, dome[tier], hull and dome flash"]
+  S7 --> S8["8 barrel collar over the dome edge"]
+  S8 --> S9["9 shield bubble if shield &gt; 0 or still forming"]
+</pre>
+<figcaption>The exact draw sequence in <code>TankRenderer.draw</code>. The running gear is unsprung and only mirrors; the hull and dome share
+one sprung transform. The barrel is drawn between them at a world-absolute angle <code>phi = &minus;angle&middot;DEG &minus; tilt &minus; wobble</code>,
+flipped vertically when it points left so its lit side stays up.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th><code>tankWear(t)</code> = <code>damageTaken / 300</code></th><th>Sprite tier (<code>wearTier</code>)</th><th>FX emitters (<code>Fx.tankAmbient</code>)</th></tr></thead>
+<tbody>
+<tr><td>&lt; 0.15</td><td>0: clean</td><td>none</td></tr>
+<tr><td>&ge; 0.15</td><td>1: scorch</td><td>none</td></tr>
+<tr><td>&ge; 0.35</td><td>1</td><td>light smoke, 2.5 to 9.5 per second</td></tr>
+<tr><td>&ge; 0.45</td><td>2: dents</td><td>smoke</td></tr>
+<tr><td>&ge; 0.65</td><td>2</td><td>heavier smoke, gold sparks</td></tr>
+<tr><td>&ge; 0.75</td><td>3: missing panel + pulsing torn glow</td><td>smoke, sparks</td></tr>
+<tr><td>&ge; 0.85</td><td>3</td><td>flames, embers, and a flickering 80-unit orange light</td></tr>
+</tbody>
+</table>
+
+<p>Wear is cosmetic: in score mode tanks are never destroyed. The sprite tier and the FX emitters use <b>different thresholds</b> on purpose, so
+damage reads as a gradual progression rather than three jumps. <code>TankRenderer.warm()</code> pre-bakes both teams' sprite sets for the round's
+biome at round start, so the first heavy hit never stalls on a bake.</p>
+
+<table class="data">
+<thead><tr><th><code>TankAnim</code> spring</th><th>Stiffness k</th><th>Damping c</th><th>Clamp</th><th>Excited by</th></tr></thead>
+<tbody>
+<tr><td>Antenna bend <code>ant</code></td><td>120</td><td>5.2</td><td>&plusmn;1.1 rad</td><td>drive acceleration (&times;0.0065), firing (whips away from the barrel), hits, landings</td></tr>
+<tr><td>Suspension <code>sy</code></td><td>260</td><td>15</td><td>&minus;2.2 .. 2.6</td><td>firing (+9), hits (+16), landing squash (+28 &times; impact)</td></tr>
+<tr><td>Pitch</td><td>210</td><td>13</td><td>&plusmn;0.09 rad</td><td>acceleration, firing, hits</td></tr>
+</tbody>
+</table>
+
+<div class="formula" style="white-space:pre-line;text-align:left">semi-implicit Euler, substepped:  steps = dt &gt; 1/60 ? ceil(dt &middot; 120) : 2      h = dt / steps
+  v += (&minus;k&middot;x &minus; c&middot;v)&middot;h      x += v&middot;h
+speed = damp(speed, &Delta;treadPhase / dt, 14, dt)      accel = clamp(&Delta;speed / dt, &minus;900, 900)
+facing: angle &lt; 84&deg; &rarr; +1, angle &gt; 96&deg; &rarr; &minus;1 (hysteresis band)      flip = damp(flip, facing, 16, dt)</div>
+
+<p>The antenna rod is a quadratic Bezier whose control point leans by 35 % of the tip angle, so it bends progressively. On top of the spring it
+adds two idle sway sines and an airborne wobble. The shield bubble pops in with an overshoot curve
+(<code>1 + 2.2(f&minus;1)&sup3; + 1.2(f&minus;1)&sup2;</code>), breathes by &plusmn;1.2 %, and draws a counter-rotating additive copy for shimmer. On a hit it
+flares and races two rings outward.</p>
+
+<h3 id="rnd-entities">Projectiles, trails and crates (<code>src/render/entities.ts</code>, <code>entities/*</code>)</h3>
+
+<p>Trails are render-side history; the sim keeps none. <code>EntityRenderer</code> keys a <code>Trail</code> per projectile id in
+<code>byId: Map&lt;number, Trail&gt;</code>, samples it every <code>update()</code>, keeps it fading after the projectile dies, and then recycles it
+through a free-list <code>pool</code>.</p>
+
+<figure>
+<svg viewBox="0 0 860 300" role="img" aria-labelledby="rnd-rb-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-rb-t">Trail ring buffer of TRAIL_CAP 256 samples</title>
+  <defs><marker id="rnd-rb-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9fb3c8"/></marker></defs>
+  <rect width="860" height="300" rx="10" fill="#0b0f18"/>
+  <text x="30" y="30" fill="#dbeeff" font-size="14" font-weight="700">Trail: parallel typed arrays, capacity TRAIL_CAP = 256</text>
+  <g font-size="12" fill="#9fb3c8">
+    <text x="30" y="70">xs  Float32Array</text>
+    <text x="30" y="100">ys  Float32Array</text>
+    <text x="30" y="130">ts  Float64Array (sim time)</text>
+    <text x="30" y="160">rs  Float32Array (random 0..1)</text>
+    <text x="30" y="190">brk Uint8Array (gap before)</text>
+  </g>
+  <g>
+    <rect x="230" y="56" width="600" height="144" fill="#121a26" stroke="#2a3b55"/>
+    <rect x="230" y="56" width="150" height="144" fill="#2a1a12" opacity="0.8"/>
+    <rect x="380" y="56" width="300" height="144" fill="#3b2a1a"/>
+    <rect x="680" y="56" width="150" height="144" fill="#121a26"/>
+    <g stroke="#2a3b55">
+      <line x1="230" y1="86" x2="830" y2="86"/><line x1="230" y1="116" x2="830" y2="116"/>
+      <line x1="230" y1="146" x2="830" y2="146"/><line x1="230" y1="176" x2="830" y2="176"/>
+    </g>
+    <text x="240" y="222" fill="#ffb46b" font-size="12">expired by expire(now, life)</text>
+    <text x="390" y="222" fill="#ffe6cc" font-size="12">live samples: start .. start+count (mod 256)</text>
+    <text x="690" y="222" fill="#9fb3c8" font-size="12">free</text>
+    <path d="M380 240 L380 205" stroke="#ffb46b" stroke-width="2" marker-end="url(#rnd-rb-a)"/>
+    <text x="350" y="256" fill="#ffb46b" font-size="12">start (oldest)</text>
+    <path d="M680 240 L680 205" stroke="#7dd3a8" stroke-width="2" marker-end="url(#rnd-rb-a)"/>
+    <text x="640" y="256" fill="#7dd3a8" font-size="12">head: next push()</text>
+  </g>
+  <text x="30" y="286" fill="#9fb3c8" font-size="12">Head state hx, hy, hvx, hvy = current projectile, so the ribbon always reaches the shell even between samples.</text>
+</svg>
+<figcaption>One trail. Samples are emitted at even <b>arc-length</b> spacing along a cubic Hermite curve rebuilt from the last two observed
+positions and velocities, so a fast shell that moves 40 units in one frame still gets a smooth ribbon. A discontinuity (bounce, ricochet,
+homing kick) falls back to linear tangents, and a drill or teleport sets <code>brk</code> so the ribbon has a gap.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Pooled
+  Pooled --> Alive : projectile id first seen, startTrail(), reset()
+  Alive --> Alive : follow(x, y, vx, vy, now, spacing, emit)
+  Alive --> Underground : p.mode == drill (no samples, markDrill)
+  Underground --> Alive : surfaced, pendingBreak = true
+  Alive --> Detached : id missing this frame, push last head, died = now
+  Detached --> Pooled : done(now, life), all samples expired
+  note right of Detached
+    keeps fading on sim time,
+    so slow-mo slows it too
+  end note
+</pre>
+<figcaption>Trail lifecycle, using mark-and-sweep: every trail's <code>seen</code> is cleared, live projectiles mark theirs, and unmarked live
+trails detach. Fragments use 0.8&times; spacing and 0.75&times; life.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Trail style</th><th>Spacing (units)</th><th>Life (sim s)</th><th>Weapons (projectile style)</th><th>Low-quality reduction</th></tr></thead>
+<tbody>
+<tr><td><code>smoke</code></td><td>8</td><td>1.15</td><td>Ember (shell), Burrower (spike), Earthmaker (glob), Faultline (heavy)</td><td>every 2nd sample</td></tr>
+<tr><td><code>fire</code></td><td>6</td><td>0.95</td><td>Thunderhead (heavy), Seeker (missile), Magma (glob)</td><td>smoke pass on every 2nd sample</td></tr>
+<tr><td><code>glow</code></td><td>5</td><td>0.5</td><td>Trident (spike), Skipper (disc), Ricochet (orb), Sunbeam and Blink (beacon)</td><td>-</td></tr>
+<tr><td><code>spark</code></td><td>6</td><td>0.95</td><td>Starfall (orb)</td><td>every 2nd sample; fragments always skip half again</td></tr>
+<tr><td><code>electric</code></td><td>6</td><td>0.42</td><td>Tesla (orb)</td><td>-</td></tr>
+<tr><td><code>void</code></td><td>7</td><td>1.05</td><td>Singularity (orb)</td><td>every 2nd sample</td></tr>
+<tr><td><code>rainbow</code></td><td>5</td><td>0.75</td><td>Fireworks (shell); fragments get a per-id hue</td><td>-</td></tr>
+<tr><td><code>none</code></td><td>10</td><td>0.1</td><td>Aegis (instant shield, no projectile)</td><td>-</td></tr>
+</tbody>
+</table>
+
+<p><code>entities/trailDraw.ts</code> has one painter per style. They build variable-width ribbon polygons in module-level scratch arrays and
+cache quantized colour strings, so drawing allocates nothing. <code>entities/bodies.ts</code> <code>drawBody</code> has one painter per
+<code>ProjectileStyle</code>. <code>EntityRenderer.prewarm()</code> (static, run once) bakes the glow, core, star and puff sprites for every weapon's
+colour and glow, plus crate and canopy sprites, so the first shot of any weapon never hitches. Crates (<code>entities/crates.ts</code>,
+<code>crateArt.ts</code>) draw the parachute rig, canopy collapse, landing squash, beacon and a pickup ghost (6 ghost slots, 0.65 s life).
+Pools of fixed size also track split origins (8), drill marks (4) and ghosts.</p>
+<h3 id="rnd-fx">Effects system (<code>src/render/fx.ts</code>, <code>particles.ts</code>, <code>sprites.ts</code>, <code>fx/*</code>)</h3>
+
+<p><code>Fx</code> is the largest presentation subsystem. It reacts to events (<code>fx/events.ts</code>), builds explosions from recipes
+(<code>fx/explosions.ts</code>), animates live hazards every frame (<code>fx/hazards.ts</code>), emits battle-wear and driving effects, and supplies
+the dynamic lights the terrain uses. All of it sits on two pools that never allocate in steady state: the <code>Particles</code>
+struct-of-arrays pool and the <code>EffectPool</code> of reusable <code>Effect</code> objects.</p>
+
+<table class="data">
+<thead><tr><th>File</th><th>Key exports</th><th>Role</th></tr></thead>
+<tbody>
+<tr><td><code>fx.ts</code></td><td><code>Fx</code></td><td>Facade: quality, ambient tank emitters, draw order, light selection</td></tr>
+<tr><td><code>fx/kit.ts</code></td><td><code>Kit</code></td><td>Toolkit: particle and effect pools, cached sprite ids, sim-time scheduler <code>later()</code>, reduced-motion hook wrappers, primitives (<code>sparks</code>, <code>smoke</code>, <code>fire</code>, <code>embers</code>, <code>debris</code>, <code>ring</code>, <code>flash</code>, <code>light</code>, <code>dustRing</code> and more)</td></tr>
+<tr><td><code>particles.ts</code></td><td><code>Particles</code>, <code>P_*</code>, <code>F_*</code>, <code>LAYER_*</code></td><td>SoA particle pool, integration, terrain bounce, 4-pass batched draw</td></tr>
+<tr><td><code>sprites.ts</code></td><td><code>glowSprite</code>, <code>dotSprite</code>, <code>puffSprite</code>, <code>streakSprite</code>, <code>starSprite</code>, <code>shardSprite</code>, <code>ringSprite</code>, <code>fireRamp</code></td><td>Global sprite registry: <code>register(key, w, h, paint)</code> returns a numeric id that fits in an <code>Int32Array</code></td></tr>
+<tr><td><code>fx/effects.ts</code></td><td><code>Effect</code>, <code>EffectPool</code>, <code>E_*</code>, <code>drawEffect</code></td><td>Non-particle effects (flash, fireball, rings, bolts, text, lights)</td></tr>
+<tr><td><code>fx/explosions.ts</code></td><td><code>explode</code>, <code>bolt</code>, <code>groundGlow</code></td><td>One recipe per <code>ExplosionKind</code></td></tr>
+<tr><td><code>fx/events.ts</code></td><td><code>handleEvent</code>, <code>updateFinalShot</code></td><td>Event-to-effect mapping and the final-shot cinematic</td></tr>
+<tr><td><code>fx/popups.ts</code>, <code>fx/text.ts</code></td><td><code>ScorePopups</code>, <code>renderText</code></td><td>Merging score popups; floating-text bitmaps at <code>TEXT_RES</code> = 2</td></tr>
+<tr><td><code>fx/hazards.ts</code></td><td><code>drawHazards</code>, <code>updateHazards</code>, <code>hazardLights</code></td><td>Live hazards: lava, tesla, singularity, sunbeam, faultline</td></tr>
+<tr><td><code>fx/space.ts</code></td><td><code>bodyImpact</code>, <code>slingshot</code></td><td>Gravity Well effects (<code>E_STRETCH</code>, <code>E_SWIRL</code>, <code>E_ARC</code>)</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  subgraph UPD["Fx.update(dt, state), sim time"]
+    direction TB
+    U1["k.tick(dt): run due later() callbacks"] --> U2["k.fx.update: age effects, bolt re-jitter"]
+    U2 --> U3["updateFinalShot: resolve a missed final shot"]
+    U3 --> U4["updateHazards: lava, tesla, singularity, beams"]
+    U4 --> U5["ambient: wear smoke, sparks, flames ; exhaust ; tread dust"]
+    U5 --> U6["p.update(dt, gravity, wind, terrain)"]
+  end
+  subgraph DRW["draw (world space)"]
+    direction TB
+    D1["drawBack: particles LAYER_BACK ; back effects"]
+    D2["drawFront: hazards ; particles LAYER_FRONT ; effects ; floating text last"]
+  end
+  UPD --> DRW
+</pre>
+<figcaption>Per-frame work inside <code>Fx</code>. Multi-stage recipes (a second fireball 0.13 s later, smoke columns, lingering flames)
+are queued with <code>Kit.later(delay, fn)</code> on the sim clock, so they stretch under slow motion and pause during hit-stop.</figcaption>
+</figure>
+
+<h4 id="rnd-particles">Particle pool: struct-of-arrays memory layout</h4>
+
+<figure>
+<svg viewBox="0 0 860 430" role="img" aria-labelledby="rnd-soa-t" style="width:100%;max-width:860px;height:auto;font-family:ui-monospace,SFMono-Regular,Consolas,monospace">
+  <title id="rnd-soa-t">Particles struct-of-arrays layout: 19 Float32Array, 1 Int32Array and 3 Uint8Array columns</title>
+  <rect width="860" height="430" rx="10" fill="#0b0f18"/>
+  <text x="20" y="26" fill="#dbeeff" font-size="14" font-family="DM Sans,system-ui,sans-serif" font-weight="700">One typed array per field; index i is particle i; live particles are packed in [0, count)</text>
+  <g font-size="11">
+    <!-- header for index columns -->
+    <text x="170" y="50" fill="#9fb3c8">i=0</text><text x="230" y="50" fill="#9fb3c8">1</text><text x="290" y="50" fill="#9fb3c8">2</text>
+    <text x="350" y="50" fill="#9fb3c8">...</text><text x="410" y="50" fill="#9fb3c8">count-1</text>
+    <text x="520" y="50" fill="#9fb3c8">free ... capacity-1</text>
+    <g fill="#1d2a3d" stroke="#3b5b85">
+      <rect x="160" y="58" width="300" height="16"/><rect x="160" y="78" width="300" height="16"/><rect x="160" y="98" width="300" height="16"/>
+      <rect x="160" y="118" width="300" height="16"/><rect x="160" y="138" width="300" height="16"/><rect x="160" y="158" width="300" height="16"/>
+      <rect x="160" y="178" width="300" height="16"/><rect x="160" y="198" width="300" height="16"/><rect x="160" y="218" width="300" height="16"/>
+      <rect x="160" y="238" width="300" height="16"/>
+    </g>
+    <g fill="#121821" stroke="#26344a">
+      <rect x="460" y="58" width="220" height="16"/><rect x="460" y="78" width="220" height="16"/><rect x="460" y="98" width="220" height="16"/>
+      <rect x="460" y="118" width="220" height="16"/><rect x="460" y="138" width="220" height="16"/><rect x="460" y="158" width="220" height="16"/>
+      <rect x="460" y="178" width="220" height="16"/><rect x="460" y="198" width="220" height="16"/><rect x="460" y="218" width="220" height="16"/>
+      <rect x="460" y="238" width="220" height="16"/>
+    </g>
+    <g fill="#9fd0ff">
+      <text x="20" y="70">x, y</text><text x="20" y="90">vx, vy</text><text x="20" y="110">age, life</text><text x="20" y="130">s0, s1 (size)</text>
+      <text x="20" y="150">rot, vrot</text><text x="20" y="170">drag, grav, wind</text><text x="20" y="190">alpha, seed</text>
+      <text x="20" y="210">ptx, pty (attractor)</text><text x="20" y="230">pk, pr</text>
+    </g>
+    <text x="20" y="250" fill="#ffd166">spr  (Int32)</text>
+    <g fill="#3a2a1a" stroke="#ffb46b">
+      <rect x="160" y="268" width="300" height="12"/><rect x="160" y="284" width="300" height="12"/><rect x="160" y="300" width="300" height="12"/>
+    </g>
+    <g fill="#171310" stroke="#5a4630">
+      <rect x="460" y="268" width="220" height="12"/><rect x="460" y="284" width="220" height="12"/><rect x="460" y="300" width="220" height="12"/>
+    </g>
+    <text x="20" y="278" fill="#ffb46b">kind  (Uint8)</text><text x="20" y="294" fill="#ffb46b">layer (Uint8)</text><text x="20" y="310" fill="#ffb46b">flags (Uint8)</text>
+    <g fill="#9fb3c8">
+      <text x="700" y="70">19 x Float32</text><text x="700" y="88">= 76 B</text>
+      <text x="700" y="250">1 x Int32 = 4 B</text>
+      <text x="700" y="294">3 x Uint8 = 3 B</text>
+    </g>
+  </g>
+  <g font-family="DM Sans,system-ui,sans-serif" font-size="13">
+    <rect x="20" y="330" width="820" height="86" rx="8" fill="#141b26" stroke="#2a3b55"/>
+    <text x="34" y="352" fill="#dbeeff" font-weight="700">83 bytes per particle</text>
+    <text x="34" y="372" fill="#9fb3c8">high: 3500 x 83 = 290,500 B (~284 KiB)   medium: 1800 x 83 = 149,400 B   low: 700 x 83 = 58,100 B</text>
+    <text x="34" y="392" fill="#9fb3c8">kill(i): copy every column from index count-1 into i, then count-- (swap-remove: no holes, no free list)</text>
+    <text x="34" y="410" fill="#9fb3c8">resize(cap): new arrays, copy the first min(count, cap) entries; called only on a quality change</text>
+  </g>
+</svg>
+<figcaption>The particle pool. Iterating one field touches contiguous memory, and there are no per-particle objects for the garbage collector
+to trace. <code>spr</code> doubles as a packed terrain colour for <code>P_DEBRIS</code>, which draws as a filled rectangle in the soil's own colour.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Id</th><th>Kind</th><th>Blend</th><th>Rotated pass</th><th>Low priority</th><th>drag / grav / wind</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td>0</td><td><code>P_SPARK</code></td><td>additive</td><td>yes (velocity-aligned streak)</td><td>no</td><td>1.2 / 0.55 / 0</td><td><code>F_BOUNCE</code>; stretches with speed</td></tr>
+<tr><td>1</td><td><code>P_EMBER</code></td><td>additive</td><td>no</td><td>yes</td><td>1.6 / &minus;0.06 / 1</td><td>flickers</td></tr>
+<tr><td>2</td><td><code>P_SMOKE</code></td><td>normal</td><td>no</td><td>yes</td><td>1.6 / &minus;0.09 / 1.4</td><td>alpha 0.55, grows s0 to s1</td></tr>
+<tr><td>3</td><td><code>P_FIRE</code></td><td>both</td><td>no</td><td>no</td><td>2.6 / &minus;0.16 / 0.5</td><td>16-step <code>fireRamp</code>; may become smoke (<code>F_SMOKE_TAIL</code>)</td></tr>
+<tr><td>4</td><td><code>P_DEBRIS</code></td><td>normal</td><td>yes</td><td>no</td><td>0.35 / 1 / 0</td><td>terrain-coloured; one bounce, then settles</td></tr>
+<tr><td>5</td><td><code>P_DUST</code></td><td>normal</td><td>no</td><td>yes</td><td>2.4 / &minus;0.012 / 1.2</td><td>alpha 0.4</td></tr>
+<tr><td>6</td><td><code>P_GLOW</code></td><td>additive</td><td>no</td><td>no</td><td>2 / 0 / 0</td><td>implosion and teleport motes</td></tr>
+<tr><td>7</td><td><code>P_SHARD</code></td><td>normal</td><td>yes</td><td>no</td><td>0.6 / 0.7 / 0</td><td>shield and void shards; bounces</td></tr>
+<tr><td>8</td><td><code>P_STAR</code></td><td>additive</td><td>no</td><td>yes</td><td>1.4 / 0.18 / 0</td><td>twinkles</td></tr>
+</tbody>
+</table>
+
+<div class="formula" style="white-space:pre-line;text-align:left">per particle, per step:   k = 1 / (1 + drag&middot;dt)
+  vx &larr; (vx + wind<sub>i</sub>&middot;W&middot;5.5&middot;dt)&middot;k       vy &larr; (vy + grav<sub>i</sub>&middot;g&middot;dt)&middot;k          (W = game wind, g = state.gravity)
+F_ATTRACT:  a = pk / max(d&sup2;, pr&sup2;) toward (ptx, pty), base gravity and wind off; dies at radius pr (debris lands and fades 0.35 s)
+thinning:   if kind is low priority and count &gt; 0.82&middot;capacity:  drop with probability (count/capacity &minus; 0.82)&middot;5.5</div>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  A["draw(ctx, layer, cull rect)"] --> P0["pass 0: source-over, plain drawImage"]
+  P0 --> P1["pass 1: source-over, rotated (setTransform per particle)"]
+  P1 --> P2["pass 2: lighter, plain drawImage"]
+  P2 --> P3["pass 3: lighter, rotated"]
+  N["P_FIRE and F_BODY particles: extra normal-blend body"] -.-> P0
+</pre>
+<figcaption>Batched blending. Each layer is drawn in 4 passes, so the composite operation changes at most four times per layer, however many
+particles there are. Only sparks, debris and shards need rotation; everything else is a plain <code>drawImage</code>. Additive particles that
+carry <code>F_BODY</code>, and all fire, also draw a normal-blend body in pass 0, so their colour survives over bright skies where pure additive
+would wash out to white.</figcaption>
+</figure>
+
+<p>The rotated pass builds the full matrix by hand: <code>base &middot; translate(px, py) &middot; rotate(rot) &middot; scale(sx, sy)</code>, then
+draws a unit quad (<code>drawImage(sprite, &minus;0.5, &minus;0.5, 1, 1)</code>). Particles outside the view rectangle plus an 80-unit margin are
+skipped. <code>Kit.n(base)</code> scales every spawn count by <code>SPAWN_SCALE</code> (1 / 0.62 / 0.32), multiplied by 0.55 under reduced motion,
+with stochastic rounding so small counts stay correct on average.</p>
+<h4 id="rnd-effects">Pooled effects (<code>fx/effects.ts</code>)</h4>
+
+<p>Shapes that are not particles live in <code>EffectPool</code>: an <code>active</code> array plus a <code>free</code> stack of recycled
+<code>Effect</code> objects. <code>add()</code> pops a free object (or allocates one during warm-up) and resets every field. An effect can carry a light
+(<code>lightR</code>, <code>lightI</code>, <code>lightColor</code>), a start <code>delay</code>, a <code>back</code> flag (drawn by <code>drawBack</code>)
+and a <code>normal</code> flag (normal blend instead of additive).</p>
+
+<table class="data">
+<thead><tr><th>Type</th><th>Id</th><th>Drawn as</th></tr></thead>
+<tbody>
+<tr><td><code>E_FLASH</code></td><td>1</td><td>Additive glow disc that blooms and fades</td></tr>
+<tr><td><code>E_FIREBALL</code></td><td>2</td><td>Fire-ramp core expanding with ease-out (normal-blend body, then additive)</td></tr>
+<tr><td><code>E_RING</code></td><td>3</td><td>Expanding ring sprite</td></tr>
+<tr><td><code>E_BOLT</code></td><td>4</td><td>Lightning polyline in a <code>Float32Array(82)</code>, re-jittered every 0.07 s for the first 70 % of its life</td></tr>
+<tr><td><code>E_RETICLE</code></td><td>5</td><td>Seeker lock-on reticle</td></tr>
+<tr><td><code>E_HEX</code></td><td>6</td><td>Shield hex ripple</td></tr>
+<tr><td><code>E_TEXT</code></td><td>7</td><td>Pre-rendered floating text bitmap, drawn last</td></tr>
+<tr><td><code>E_LIGHT</code></td><td>9</td><td>Light only, no drawing</td></tr>
+<tr><td><code>E_IMPLODE</code></td><td>10</td><td>Contracting ring (void)</td></tr>
+<tr><td><code>E_COLUMN</code></td><td>11</td><td>Vertical light column (teleport re-form)</td></tr>
+<tr><td><code>E_STROKE_RING</code></td><td>12</td><td>Thin crisp ring stroke</td></tr>
+<tr><td><code>E_SWIRL</code></td><td>13</td><td>Spiral cloud ripple clipped to a gas giant</td></tr>
+<tr><td><code>E_STRETCH</code></td><td>14</td><td>Shell stretched toward a body and swallowed</td></tr>
+<tr><td><code>E_ARC</code></td><td>15</td><td>Luminous flare along an orbit arc (slingshot)</td></tr>
+</tbody>
+</table>
+
+<h4 id="rnd-explosions">Explosion recipes (<code>fx/explosions.ts</code>)</h4>
+
+<p>Every blast is assembled from the same vocabulary, tuned per <code>ExplosionKind</code> and scaled by the radius <code>R</code>. Secondary blasts
+(<code>primary = false</code>, for example cluster fragments) use the multiplier <code>m = 0.55</code> on particle counts and touch the camera less.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  EV["explosion event: kind, x, y, radius, primary, weapon"] --> FS{"armed final shot and owner matches?"}
+  FS -- yes --> CIN["finalShotCinematic (see below)"]
+  FS -- no --> POP
+  CIN --> POP["pops.noteBlast(x, y, R, now)"]
+  POP --> EX["explode(k, kind, x, y, R, primary, color, glow, shake)"]
+  EX --> BM["p.bodyMode = kind in electric, void, beam, firework"]
+  BM --> REC["recipe: flash, fireball, fire, sparks, embers, debris, smoke later, ring, dust ring, light"]
+  REC --> CAM["camera trauma = clamp(R/120, 0.12, 0.8) x (primary ? 1 : 0.45) x (heavy ? 1.35 : 1)"]
+  CAM --> SW{"primary and R &gt;= 34"}
+  SW -- yes --> SW1["shockwave(x, y, clamp(R/90, 0.25, 1) x (heavy ? 1.2 : 1))"]
+  SW -- no --> CH
+  SW1 --> CH{"primary and kind in heavy, void, beam"}
+  CH -- yes --> CH1["chroma(heavy ? 0.55 : 0.45)"]
+  CH -- no --> FL
+  CH1 --> FL{"primary and R &gt;= 70"}
+  FL -- yes --> FL1["flashScreen(void ? violet : warm white, 0.28)"]
+  FL -- no --> HS
+  FL1 --> HS{"primary and heavy"}
+  HS -- yes --> HS1["hitStop(0.07)"]
+  EX --> GG["groundGlow (back layer) unless dirt or none"]
+</pre>
+<figcaption>The explosion pipeline. The recipe only spawns particles and effects; the camera, post-pass and time responses are applied
+uniformly afterwards from the radius and kind. A Faultline secondary eruption passes <code>shake = 0</code>, so it rides on the quake's own
+gentle shake instead of stacking trauma.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>ExplosionKind</th><th>Weapons</th><th>Recipe highlights</th><th>Light</th></tr></thead>
+<tbody>
+<tr><td><code>standard</code></td><td>Ember, Trident, Skipper, Ricochet, Seeker, Faultline</td><td>White and tinted flash, fireball 1.15R, fire, sparks, embers, debris, smoke billow at +0.12 s, ring to 2.1R, dust ring</td><td>4.2R <code>#ffa040</code></td></tr>
+<tr><td><code>heavy</code></td><td>Thunderhead, Burrower</td><td>Two stages: a second higher fireball at +0.13 s; ring to 2.7R; 6 delayed smoke puffs forming a column</td><td>5R <code>#ff8a30</code></td></tr>
+<tr><td><code>small</code></td><td>Starfall</td><td>Short fireball 0.75R, light sparks and debris, one smoke puff</td><td>4R <code>#ffb050</code></td></tr>
+<tr><td><code>electric</code></td><td>Tesla</td><td>Cyan tint, at least 4 radial jagged bolts, cyan sparks and stars</td><td>6R <code>#6fdcff</code></td></tr>
+<tr><td><code>fire</code></td><td>Magma</td><td>Big fireball 1.25R, embers; 6 lingering ground flames over 1 s</td><td>5R <code>#ff7a1a</code></td></tr>
+<tr><td><code>void</code></td><td>Singularity</td><td>Implosion first (<code>E_IMPLODE</code> + inward <code>P_GLOW</code> spirals for 0.26 s), then violet flash, shards, sparks</td><td>5R <code>#9a6bff</code></td></tr>
+<tr><td><code>beam</code></td><td>Sunbeam</td><td>Gold tint, molten upward sparks and embers, ring to 3.2R</td><td>7R <code>#ffd75a</code></td></tr>
+<tr><td><code>dirt</code></td><td>Earthmaker</td><td>Terrain-coloured clods (sampled with <code>terrain.colorAt</code>), dust puffs, no fireball</td><td>none</td></tr>
+<tr><td><code>firework</code></td><td>Fireworks</td><td>1 or 3 radial star bursts in palette colours, then delayed crackle pops</td><td>5R per burst</td></tr>
+</tbody>
+</table>
+
+<h4 id="rnd-fx-events">Event-driven effects (<code>fx/events.ts</code>)</h4>
+
+<table class="data">
+<thead><tr><th>Event</th><th>Visual response</th><th>Camera / post / time</th></tr></thead>
+<tbody>
+<tr><td><code>fire</code></td><td>Muzzle flashes, sparks along the barrel, muzzle smoke</td><td>Shake 0.32 (big) or 0.15; muzzle light</td></tr>
+<tr><td><code>explosion</code></td><td>Recipe by kind, plus <code>groundGlow</code></td><td>See the pipeline above</td></tr>
+<tr><td><code>damage</code></td><td>Hit sparks; score popup; shield hex if absorbed</td><td>Direct hit: flash, <code>hitStop(0.06)</code>, shake 0.3</td></tr>
+<tr><td><code>split</code>, <code>bounce</code>, <code>drill</code></td><td>Flash, ring and sparks at the event point</td><td>Small shakes (0.08, 0.06, 0.12)</td></tr>
+<tr><td><code>lockOn</code></td><td>Reticle on the target tank</td><td>Red light</td></tr>
+<tr><td><code>shieldUp</code> / <code>shieldBreak</code></td><td>Hex ripple, ring, stars / 24 shards, sparks</td><td>Break: shake 0.2, chroma 0.25</td></tr>
+<tr><td><code>lightning</code>, <code>singularity</code>, <code>lava</code>, <code>quake</code></td><td>Hazard-specific bolts, rings, embers, debris</td><td>Singularity: chroma 0.3; quake: shake 0.05 per tick</td></tr>
+<tr><td><code>beam</code></td><td>Stroke ring while charging; on the strike a big flash, ring, dust, smoke and embers</td><td>Screen flash 0.4, shake 0.55, chroma 0.4, shockwave 0.9</td></tr>
+<tr><td><code>teleport</code></td><td>Glow and shard burst out, inward motes, light column at the target</td><td>-</td></tr>
+<tr><td><code>tankLanded</code></td><td>Dust puffs both sides; hard landing adds a ring and debris</td><td>Shake by fall height</td></tr>
+<tr><td><code>crate</code></td><td>Landing dust; on collect: flash, ring, stars, confetti shards and a floating <code>+N Weapon</code> label</td><td>Light</td></tr>
+<tr><td><code>bodyImpact</code>, <code>slingshot</code></td><td><code>fx/space.ts</code> stretch, swirl and arc effects</td><td>-</td></tr>
+<tr><td><code>fizzle</code>, <code>outOfBounds</code></td><td>Small smoke and sparks</td><td>Can resolve a missed final shot</td></tr>
+<tr><td><code>dirtFall</code></td><td>Dust along the collapsing span</td><td>-</td></tr>
+<tr><td><code>matchOver</code></td><td>Confetti bursts in the winner's colours</td><td>Light</td></tr>
+<tr><td><code>roundStart</code> / <code>turnStart</code></td><td>Clear everything / fast-fade every floating text (0.2 s)</td><td>-</td></tr>
+</tbody>
+</table>
+
+<h4 id="rnd-lights">Dynamic lights</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  A["active effects with lightI &gt; 0 and no delay"] -->|"I x (1-t)^2, R x (0.7 + 0.3 f)"| C["candidates: SoA cx, cy, cr, ci, cc (max 96)"]
+  B["hazardLights(): lava, tesla, beams"] --> C
+  D["tanks with wear &gt;= 0.85: flicker 80u #ff7a24"] --> C
+  C --> S["select the top MAX_LIGHTS 16 by intensity x radius (partial selection sort)"]
+  S --> O["lightPool[16] objects reused, lightOut array"]
+  O --> R["RendererCore lightBuf += decor.lights"]
+  R --> T["TerrainLayer emissive pass"]
+</pre>
+<figcaption>Light selection. Up to 96 candidates are pushed into parallel typed arrays, then the 16 strongest are copied into pooled
+<code>LightSource</code> objects. Lights only ever light the <em>ground</em>, because the emissive pass is masked to solid terrain.</figcaption>
+</figure>
+
+<h4 id="rnd-popups">Score pop-ups (<code>fx/popups.ts</code>, <code>fx/text.ts</code>)</h4>
+
+<p>There is one live popup per damaged tank. Damage that lands while it is alive (multi-hit weapons, tick damage, a hit followed by a fall)
+merges into it: the total counts up, the bitmap is re-rendered and the popup re-pulses (<code>TEXT_SLAM</code>). Text is rendered once into a
+small canvas at 2 px per world unit, with an outline, a vertical gradient fill and a soft shadow. Lines are <code>DIRECT HIT!</code> or
+<code>FRIENDLY FIRE</code>, <code>+N</code> in the scorer's team colour, and <code>BLOCKED n</code> for shield absorption.</p>
+
+<figure>
+<svg viewBox="0 0 860 170" role="img" aria-labelledby="rnd-pop-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-pop-t">Score popup timeline in sim seconds</title>
+  <rect width="860" height="170" rx="10" fill="#0b0f18"/>
+  <line x1="40" y1="110" x2="820" y2="110" stroke="#55657a"/>
+  <!-- scale: 1 s = 300 px, origin x=40 -->
+  <rect x="40" y="70" width="66" height="30" fill="#2a3b55"/><text x="44" y="90" fill="#dbeeff" font-size="12">delay 0.22</text>
+  <rect x="106" y="70" width="360" height="30" fill="#3b2a1a"/><text x="112" y="90" fill="#ffe6cc" font-size="12">visible 1.5 s, rising 40 units over 1.2 s</text>
+  <text x="112" y="62" fill="#9fb3c8" font-size="11">each merged hit extends the hold to at least 1.1 s</text>
+  <rect x="466" y="70" width="120" height="30" fill="#2d2116"/><text x="472" y="90" fill="#ffb46b" font-size="12">fade 0.4</text>
+  <g fill="#9fb3c8" font-size="11">
+    <text x="36" y="128">0</text><text x="100" y="128">0.22</text><text x="440" y="128">~1.72</text><text x="566" y="128">~2.12 s</text>
+  </g>
+  <text x="40" y="34" fill="#9fb3c8" font-size="12">A blast within 0.15 s near the tank pushes the popup above its fireball (at most 200 units above the label point).</text>
+  <text x="40" y="154" fill="#9fb3c8" font-size="12">turnStart: every floating text fast-fades in 0.2 s, so nothing collides with the next player's tag.</text>
+</svg>
+<figcaption>Popup timing, in sim seconds (slow motion stretches it). The delay lets the impact frame read first; the popup then appears above
+the blast that caused it.</figcaption>
+</figure>
+<h4 id="rnd-final-shot">Final-shot cinematic via FxHooks</h4>
+
+<p>When the sim emits <code>lastShot</code>, the FX layer <b>arms</b> the cinematic for that player (<code>EventCtx.finalShot</code>). The first
+qualifying impact consumes it. If the shot ends without any impact, a reduced cue plays once nothing is left in flight.</p>
+
+<figure>
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant G as Game (sim)
+  participant E as fx/events.ts (EventCtx)
+  participant K as Kit
+  participant H as RendererCore.hooks
+  participant C as Camera
+  participant T as TimeControl
+  participant P as Post pass
+  G->>E: lastShot(player, weapon)
+  alt weapon is instant (Aegis)
+    E->>K: finalShotCinematic(tank centre, s = 0.6)
+  else projectile weapon
+    E->>E: finalShot = player, finalMiss = null
+  end
+  G->>E: explosion (owner = finalShot, primary or cluster)
+  E->>E: consumeFinalShot(x, y, s = clamp(R/60, 0.6, 1.4))
+  Note over E: also mound s 0.8, beam s 1.2, teleport s 0.7
+  E->>K: flash 120s, ring 260s, stroke ring, stars, light 420s
+  K->>H: shockwave(x, y, 1) and chroma(0.35), skipped under reduced motion
+  H->>P: shocks slot, chromaAmount
+  opt not reducedMotion
+    K->>H: slowMo(0.3, 1.4)
+    H->>T: slowMo(0.3, 1.4)
+    K->>H: focus(x, y, 1.35, 1.6)
+    H->>C: focus(x, y, 1.35, 1.6)
+    K->>H: flash(#fff2dc, 0.4) and shake(0.5)
+    H->>P: flashAmount
+    H->>C: addTrauma(0.5 x screenShake)
+  end
+  Note over G,E: miss path: bodyImpact, fizzle or outOfBounds set finalMiss. updateFinalShot waits until every projectile is dead, then plays the cinematic at s 0.6 (visible) or finalShotEdge (off-world, slowMo 0.5 for 0.5 s, no camera push)
+</pre>
+<figcaption>The kill-cam is pure presentation: the sim only says "this is the last shot". Slow motion changes the sim clock (the game really
+runs at 0.3&times; for 1.4 s), while the focus runs on real time, so the punch-in completes during the slow-motion window.</figcaption>
+</figure>
+
+<h3 id="rnd-bodies">Celestial bodies and Gravity Well visuals (<code>src/render/bodies.ts</code>, <code>bodies/*</code>)</h3>
+
+<p>In Gravity Well games, <code>state.bodies</code> holds planets, gas giants, moons and black holes. <code>BodyRenderer</code> bakes each body's
+static look once per game, then per frame performs only a rotation update and sprite blits. Baking is sliced across frames so starting a game
+never hitches.</p>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Pending : sync(bodies, quality) builds Entry (look, pull, reach, above)
+  Pending --> Baking : bakeNext() creates the generator job
+  Baking --> Baking : job.next() within BAKE_BUDGET_MS 5 ms, yield true ends the frame after a canvas-heavy step
+  Baking --> Ready : generator done
+  Ready --> Warmed : RendererCore calls bodies.warm(ctx), a 1x1 draw before drawBack
+  Warmed --> Visible : appear rises over 0.45 s, alpha = appear squared
+  Baking --> Ready : bake threw (marked ready and warmed, never retried)
+  Visible --> [*] : body set or quality changes (key differs)
+</pre>
+<figcaption>Per-body bake lifecycle. The generator yields <code>true</code> after each heavy canvas step, so its GPU raster lands on that
+frame's flush. Measured on this machine: four Galactic Core bodies took about 230 ms of total bake time, spread over many frames at 5 ms or
+less each.</figcaption>
+</figure>
+
+<table class="data">
+<thead><tr><th>Piece</th><th>File</th><th>Technique</th></tr></thead>
+<tbody>
+<tr><td>Sprite resolution</td><td><code>bodies.ts</code> <code>SPRITE_SCALE</code></td><td>1.8 / 1.4 / 1 px per world unit (high / medium / low)</td></tr>
+<tr><td>Look</td><td><code>bodies/looks.ts</code></td><td><code>bodyLook</code> and <code>assignLooks</code> pick a style (terran, arid, ice, toxic, lava, plus gas and moon looks) and a field-hint colour</td></tr>
+<tr><td>Surface maps</td><td><code>bodies/surfaces.ts</code>, <code>noise3.ts</code></td><td>Generator job sampling 3D noise, so a rotating sphere has no seam</td></tr>
+<tr><td>Planets and moons</td><td><code>bodies/sphere.ts</code> <code>SphereSprite</code></td><td>Precomputed per-pixel lighting tables; re-samples only when rotation advances one texel</td></tr>
+<tr><td>Rings</td><td><code>bodies/rings.ts</code></td><td>Back and front halves baked separately; drawn back, sphere, ring shadow (clipped to the disc), front</td></tr>
+<tr><td>Black hole</td><td><code>bodies/blackHole.ts</code> <code>BlackHoleSprites</code></td><td>Event horizon, photon ring, halo, tilted accretion disk (inner 1.55R to outer 6.4R) with Doppler beaming</td></tr>
+</tbody>
+</table>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A["drawHole(ctx, en, time, lensFallback)"] --> B["radial darkening of the sky: to 3R (0.55) with post, 4.2R (0.85) without"]
+  B --> C{"lensFallback (post off)?"}
+  C -- yes --> D["Einstein ring: additive gradient 2.1R to 3.4R"]
+  C -- no --> E
+  D --> E["drawGlow: warm glow behind the disk (0.6, or 0.9 without post)"]
+  E --> F["drawHalf(back): far half of the rotating disk, angle = 0.9 t"]
+  F --> G["drawCore: horizon and photon ring"]
+  G --> H["drawHalf(front): near half over the horizon"]
+  H --> I["post on: COMPOSITE_FRAG lens bends everything around it"]
+</pre>
+<figcaption>Black hole draw order. Splitting the disk into back and front halves around the core gives the classic look of the disk passing
+behind and in front of the horizon without any depth buffer. The disk halves are composited per frame into small scratch canvases through
+Doppler and half-plane masks.</figcaption>
+</figure>
+
+<h4 id="rnd-lensing">Gravitational lensing</h4>
+
+<p>With post-processing on, <code>renderPost()</code> emits one <code>Lens</code> per black hole (at most <code>MAX_LENSES</code> = 4) using
+<code>LENS = { strength: 0.6, reach: 7.5 }</code>. Only black holes lens. The shader's falloff peaks inside the body, so a planet-mass lens would
+either stay sub-pixel or warp the planet's own disc; gas giants therefore take no lens slot.</p>
+
+<div class="formula" style="white-space:pre-line;text-align:left">lens radius (height units) = b.radius &middot; 7.5 &middot; camera.scale / ch
+x = dist / L.radius        (x &lt; 1 only)
+fall = (1 &minus; x&sup2;)&sup2;
+deflection = L.radius &middot; L.strength &middot; 0.05 &middot; x &middot; fall / (x&sup2; + 0.06)        clamped to 0.85 &middot; dist (never crosses the centre)
+sample point moves toward the lens centre by the deflection;  per-channel split = deflection &middot; 0.035</div>
+
+<h4 id="rnd-field">Flow lines (the gravity field hint)</h4>
+
+<p>Gravity Well shows the field as <b>flow lines</b>: animated streamlines of the bodies' combined pull (<code>bodyAccel()</code> only,
+never drift gravity) flowing into each well. <code>FlowLines.setScene(bodies, terrain, biome)</code> (a no-op unless something changed)
+traces them once per game with a simplified Jobard&ndash;Lefebvre evenly-spaced layout (<code>flowLines/build.ts</code>
+<code>StreamlineBuilder</code>, field sampling in <code>flowLines/field.ts</code>): an occupancy grid whose spacing tightens as the pull
+grows (<code>PARAMS</code>: <code>sepMin</code> 8 / 9 / 12 per tier) and round-robin seeding so every body gets a minimum bundle (11 / 9 / 7
+lines on high / medium / low). Black holes get radial plunging lines with a slight inward swirl that dim near the horizon. Lines end at a
+body (radius &times; 1.08), the world edges, saddle points, or <b>real rock</b>: a coarse 4 px <code>SolidMask</code> built from
+<code>terrain.px</code> (<code>buildSolidMask</code>, about 2 ms), so lines flow under and between floating asteroids. Tracing costs about
+20&ndash;30 ms per game.</p>
+
+<p><code>draw(ctx, view, time, intensity)</code> blits a <b>pre-rasterised static layer</b>: the 7 weight buckets of prebuilt
+<code>Path2D</code>s (<code>BUCKETS</code>) plus a glow pass from bucket 3 up on high and medium for strong-pull segments, stroked once into a
+world-space canvas at 0.5&ndash;1.5 px per world unit and drawn with one <code>drawImage</code> at opacity = intensity. The layer is rebuilt only
+when the lines, quality, biome, reduced motion or the on-screen scale change a lot (camera pushes and shakes reuse it); stroking thousands of
+long <code>'lighter'</code> paths every frame had cost the GPU process about as much as the rest of the scene. Per frame it then animates up to 2048 comet-like pulses that travel toward each body
+(faster and longer where the pull is stronger); lines fade in from their far end. Colour comes from the biome accent (Nebula cyan, Galaxy
+gold). <code>RendererCore</code> eases the intensity toward <code>0.35 + 0.65 &middot; fieldAlpha</code>, where <code>fieldAlpha</code> fades
+in at 1.6 per second while a human aims and out at 2.5 per second: a subtle backdrop during flights, bright while aiming. Under reduced
+motion the lines are static.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart LR
+  A["setScene(bodies, terrain, biome)"] --> B["StreamlineBuilder: seed, integrate field, stop at BODY_STOP x radius"]
+  B --> C["prepareLines: decimate, per-vertex weight and travel time"]
+  C --> D["Bucket by weight into 7 Path2D"]
+  D --> E["draw(ctx, view, time, intensity): stroke buckets (2 passes on high)"]
+  E --> F["pulses: up to 2048, PULSE_LEN 0.4 s of travel"]
+</pre>
+<figcaption>The flow-lines pipeline. All the heavy work happens in <code>setScene()</code> and <code>setQuality()</code>; drawing only
+strokes the prebuilt paths and moves the pulses, without allocating.</figcaption>
+</figure>
+<h3 id="rnd-skill">Skill shots, the Comet and interspace visuals</h3>
+
+<table class="data">
+<thead><tr><th>Piece</th><th>Where</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td>Comet projectile</td><td><code>entities/cometBody.ts</code>, <code>entities/cometTrail.ts</code></td><td>An icy tumbling nucleus in a cyan coma with a bow arc and a cross glint; an ion tail cut by length that grows longer and brighter with <code>speed / data.v0</code>, and a fainter dust tail with ice glints.</td></tr>
+<tr><td>Gold trails</td><td><code>entities.ts</code>, <code>entities/trailDraw.ts</code></td><td>After a <code>slingshot</code> event the projectile's trail (matched by id) turns gold with glints for the rest of its flight; the Comet's tail turns gold-white and flares; fragments of a gold shell stay gold.</td></tr>
+<tr><td>Comet impact</td><td><code>fx/comet.ts</code></td><td>Flash, ice shards, steam, frost glints, rings, a ground glow and a light, all scaled by impact speed &divide; launch speed (clamped 0.6&ndash;2.4, as the sim prices damage). Hard hits add shake, a shockwave, a screen flash, chromatic aberration and hit-stop; from &times;1.25 an "&times;N IMPACT" label.</td></tr>
+<tr><td>Skill callout</td><td><code>fx/skill.ts</code>, <code>fx/skillArt.ts</code></td><td>One per player per shot: a gold banner naming every kind (SLINGSHOT &times;N, ORBIT, EVENT HORIZON, LONG SHOT, BANK SHOT) with "+N BONUS" counting up in the scorer's colour; later <code>skillShot</code> events of the shot merge into it. The first plays a golden starburst, <code>hooks.slowMo(0.35, 0.8)</code>, <code>hooks.focus(x, y &minus; 50, 1.22, 1.3)</code> and a soft gold flash (skipped under reduced motion and within 1.2 s of the final-shot cinematic). Callouts animate in real time; the starburst runs in sim time.</td></tr>
+<tr><td>SO CLOSE</td><td><code>fx/skill.ts</code></td><td>On <code>nearMiss</code>: a soft pale label above the rival, nudged toward the blast side, with a star glint on the hull.</td></tr>
+<tr><td>Text layout</td><td><code>fx/layout.ts</code></td><td>Every frame, allocation-free: score pop-ups stay by their tank, other labels stack above, skill callouts on top; labels glide into place and never overlap or leave the view.</td></tr>
+<tr><td>Floating rocks</td><td><code>terrainLayer.ts</code></td><td>Chosen in <code>reset()</code> when <code>terrain.floor === false</code>: no mirrored edges or bedrock fill; each rock darkens with depth below its lit top and toward its keel (local distances, recomputed only for changed columns); undersides get a 2 px accent rim and a soft inner glow.</td></tr>
+<tr><td>Anchor glow</td><td><code>tanks/anchor.ts</code></td><td>When an interspace tank stands over carved-away rock (at least 60 % of its tread width without rock 1&ndash;4 px below), a team-coloured pad of light, a beam fading into the void and slow sinking rings; static under reduced motion.</td></tr>
+<tr><td>Open void background</td><td><code>background.ts</code>, <code>bg/sky.ts</code></td><td>Space biomes build no silhouette layers or haze band, and the sky gradient falls away into darker void below; thumbnails draw two floating asteroids instead of a ground strip.</td></tr>
+<tr><td>Camera</td><td><code>camera.ts</code></td><td><code>setContentBottom(y)</code> keeps the lowest asteroid keel and the lowest body (<code>BodyRenderer.visualBottom()</code>) above the bottom dock.</td></tr>
+<tr><td>Aim guide</td><td><code>overlay.ts</code></td><td>Capped at <code>GRAVITY_AIM_GUIDE_MAX</code> like the sim; heavy weapons get slightly larger, denser, cooler dots and light ones smaller, sparser, warmer dots.</td></tr>
+</tbody>
+</table>
+
+<h3 id="rnd-postfx">WebGL2 post-processing (<code>src/render/postfx.ts</code>, <code>postfx/shaders.ts</code>)</h3>
+
+<p><code>createPostFx()</code> returns a <code>PostFx</code>, or <code>null</code> when WebGL2 or a required feature is missing. Each frame,
+<code>render(scene, frame)</code> uploads the finished 2D scene canvas as a texture, runs a bloom pyramid and composites to the default
+framebuffer of its own canvas. Every pass draws <b>one oversized triangle</b> (<code>[-1,-1, 3,-1, -1,3]</code>) from a single VAO. Nothing is
+allocated per frame: the uniform staging arrays (<code>shock</code>, <code>shockStr</code>, <code>lens</code>) are preallocated
+<code>Float32Array</code>s.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  SC["Scene canvas 2D, cw x ch"] -->|"texImage2D on size change, else texSubImage2D"| TEX["scene texture RGBA8, unit 0"]
+  TEX --> BR["BRIGHT_FRAG: 4 Karis-weighted taps, soft knee"]
+  subgraph DOWN["Downsample chain (DOWN_FRAG, blend off)"]
+    direction LR
+    L0["L0 half res"] --> L1["L1 1/4"] --> L2["L2 1/8"] --> L3["L3 1/16"] -->|"high only"| L4["L4 1/32"]
+  end
+  BR --> L0
+  subgraph UP["Upsample chain (UP_FRAG, blendFunc ONE ONE)"]
+    direction RL
+    U3["L3 += up(L4)"] --> U2["L2 += up(L3)"] --> U1["L1 += up(L2)"] --> U0["L0 += up(L1)"]
+  end
+  L4 --> U3
+  TEX --> CO["COMPOSITE_FRAG"]
+  U0 -->|"bloom texture on unit 1"| CO
+  PF["PostFxFrame: shocks[8], lenses[4], grade, chroma, flash, grain, time"] --> CO
+  CO --> FB["default framebuffer: postfx.canvas, cw x ch"]
+</pre>
+<figcaption>The pass graph. Bloom runs at half resolution and below. <code>LEVELS</code> is 4 on high and 3 on medium (low never runs post),
+so medium stops at L3. When <code>bloomAmt</code> &le; 0.001 the bright, down and up passes are all skipped and only the composite runs.</figcaption>
+</figure>
+
+<figure>
+<svg viewBox="0 0 860 300" role="img" aria-labelledby="rnd-pyr-t" style="width:100%;max-width:860px;height:auto;font-family:'DM Sans',system-ui,sans-serif">
+  <title id="rnd-pyr-t">Bloom render targets for a 1920 by 1080 output</title>
+  <rect width="860" height="300" rx="10" fill="#0b0f18"/>
+  <text x="20" y="28" fill="#dbeeff" font-size="14" font-weight="700">Render targets for a 1920 x 1080 device canvas (drawn to scale, 1 px = 8 texels)</text>
+  <rect x="20" y="44" width="240" height="135" fill="#1a2433" stroke="#6cc4ff"/>
+  <text x="30" y="66" fill="#dbeeff" font-size="12">scene 1920 x 1080 RGBA8 (8.3 MB)</text>
+  <rect x="280" y="44" width="120" height="68" fill="#241a33" stroke="#b07cd6"/>
+  <text x="286" y="64" fill="#f1e4ff" font-size="12">L0 960 x 540</text>
+  <rect x="420" y="44" width="60" height="34" fill="#241a33" stroke="#b07cd6"/>
+  <text x="420" y="96" fill="#f1e4ff" font-size="11">L1</text>
+  <text x="420" y="110" fill="#9fb3c8" font-size="11">480x270</text>
+  <rect x="520" y="44" width="30" height="17" fill="#241a33" stroke="#b07cd6"/>
+  <text x="520" y="96" fill="#f1e4ff" font-size="11">L2</text>
+  <text x="520" y="110" fill="#9fb3c8" font-size="11">240x135</text>
+  <rect x="610" y="44" width="15" height="9" fill="#241a33" stroke="#b07cd6"/>
+  <text x="610" y="96" fill="#f1e4ff" font-size="11">L3</text>
+  <text x="610" y="110" fill="#9fb3c8" font-size="11">120x68</text>
+  <rect x="690" y="44" width="8" height="4" fill="#241a33" stroke="#b07cd6"/>
+  <text x="690" y="96" fill="#f1e4ff" font-size="11">L4</text>
+  <text x="690" y="110" fill="#9fb3c8" font-size="11">60x34</text>
+  <g font-size="12" fill="#9fb3c8">
+    <text x="20" y="210">Bloom chain format: RGBA16F (HALF_FLOAT) when EXT_color_buffer_float or EXT_color_buffer_half_float is available, else RGBA8.</text>
+    <text x="20" y="230">Half-float pyramid L0..L4: 8 B/texel &#215; (518,400 + 129,600 + 32,400 + 8,160 + 2,040) &#8776; 5.5 MB.</text>
+    <text x="20" y="250">All 5 levels are always allocated (MAX_LEVELS = 4); the tier only decides how many are used.</text>
+    <text x="20" y="270">Every target: LINEAR filtering, CLAMP_TO_EDGE; reallocated only in resize().</text>
+  </g>
+</svg>
+<figcaption>The dual-Kawase pyramid. Halving each level cuts work by 4&times;, so all five levels together hold about a third of the pixels of one full-resolution
+target, and the deepest level spreads glow over hundreds of screen pixels.</figcaption>
+</figure>
+
+<h4 id="rnd-glsl-bloom">Bloom shaders</h4>
+
+<pre><code class="language-glsl">// BRIGHT_FRAG: soft-knee threshold on the max channel (uThreshold = grade.bloomThreshold, uKnee = clamp(0.2 thr, 0.05, 0.15))
+vec3 prefilter(vec3 c) {
+  float br = max(c.r, max(c.g, c.b));
+  float soft = clamp(br - uThreshold + uKnee, 0.0, 2.0 * uKnee);
+  soft = soft * soft / (4.0 * uKnee + 1e-4);
+  float contrib = max(soft, br - uThreshold) / max(br, 1e-4);
+  return c * contrib;
+}
+// four bilinear taps cover a 4x4 texel block; each is Karis-weighted 1 / (1 + luma) so lone hot pixels do not flicker
+
+// DOWN_FRAG: centre x4 + four diagonal taps, normalised by 1/8
+vec3 s = texture(uSrc, vUv).rgb * 4.0;
+s += texture(uSrc, vUv + vec2(-h.x, -h.y)).rgb;
+s += texture(uSrc, vUv + vec2( h.x, -h.y)).rgb;
+s += texture(uSrc, vUv + vec2(-h.x,  h.y)).rgb;
+s += texture(uSrc, vUv + vec2( h.x,  h.y)).rgb;
+outColor = vec4(s * 0.125, 1.0);
+
+// UP_FRAG: 8-tap tent (4 axis taps at 2h weight 1, 4 diagonal taps at h weight 2) / 12,
+// uTexel = 0.75 / source size, blended with gl.blendFunc(ONE, ONE) into the next larger level</code></pre>
+
+<div class="formula" style="white-space:pre-line;text-align:left">bloomAmt = grade.bloom &middot; BLOOM_SCALE[q] &middot; (1 &minus; 0.5 &middot; flash.amount)         BLOOM_SCALE = { high 1, medium 0.85, low 0.6 }
+uBloomAmt = bloomAmt &middot; BLOOM_NORM 1.1 / (levels + 1)      (the pyramid sums every level, so strength is normalised per tier)
+composite:  col = 1 &minus; (1 &minus; col) &middot; exp(&minus;0.25 &middot; uBloomAmt &middot; tent4(bloom))     exponential screen, never passes 1</div>
+
+<h4 id="rnd-composite">The composite pass, step by step</h4>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A["uv = (vUv.x, 1 - vUv.y): image space, y down"] --> B["Shockwaves (up to 8): ridge h(t) = (1 - t^2)^2, displacement along its slope, ring chroma split, crest and emboss shade"]
+  B --> C["Lenses (up to 4): pull the sample point toward the centre, clamped to 0.85 dist"]
+  C --> D["Radial chroma: ca = c x dot(c, c) x (0.0045 + 0.03 uChroma) + split; R, G, B sampled at suv + ca, suv, suv - ca"]
+  D --> E["Emboss: col x (1 + 0.07 shade) + 0.025 crest"]
+  E --> F["Bloom: 4-tap tent over L0, exponential screen"]
+  F --> G["Grade: gain x (col + lift x (1 - col)) ; pow(invGamma) ; contrast about 0.5 ; saturation"]
+  G --> H["Highlight shoulder on the peak channel: knee 0.85, width 0.3, hue-preserving"]
+  H --> I["Flash: col += flash.rgb x amount x (1 - col) (screen)"]
+  I --> J["Vignette: superellipse p = 2.6, smoothstep(0.45, 1.45), x 0.9"]
+  J --> K["clamp to 0..1"]
+  K --> L["Film grain: hash at 24 fps, strongest in mid-tones"]
+  L --> M["Triangular-PDF dither +-1/255"]
+</pre>
+<figcaption><code>COMPOSITE_FRAG</code> in source order. The scene arrives as 8-bit LDR, so the composite is designed never to <em>add</em>
+clipping. Bloom and flash are screen blends, and graded colour passes through a hue-preserving shoulder instead of a hard clamp, so a hot orange
+blast core stays orange instead of spilling to white on pale day skies.</figcaption>
+</figure>
+
+<pre><code class="language-glsl">// Shockwave refraction: displacement follows the slope of a ring-shaped ridge h(t) = (1 - t^2)^2
+for (int i = 0; i &lt; MAX_SHOCKWAVES; i++) {
+  if (i &gt;= uShockCount) break;
+  vec4 s = uShock[i];                       // x, y (uv, y down), radius, width (height units)
+  vec2 d = (uv - s.xy) * asp;               // aspect-correct distance
+  float dist = length(d);
+  float t = (dist - s.z) / max(s.w, 1e-4);
+  if (abs(t) &lt; 1.0) {
+    vec2 dir = d / max(dist, 1e-5);
+    float k = 1.0 - t * t;
+    float slope = 2.6 * t * k;              // ~ -h'(t), peak ~1
+    float amp = s.w * 0.24 * uShockStr[i];
+    disp  -= dir * slope * amp;             // magnify the leading edge, compress the wake
+    split += dir * abs(slope) * amp * 0.16; // chromatic fringe on the ring
+    crest += k * k * uShockStr[i];
+    shade += slope * k * uShockStr[i];
+  }
+}
+
+// Hue-preserving highlight shoulder (identity below 0.85, quadratic roll-off to 1.0 at 1.15)
+float pk = max(col.r, max(col.g, col.b));
+if (pk &gt; SH_KNEE) {
+  float e = min(pk - SH_KNEE, SH_WIDTH);
+  col *= (SH_KNEE + e - e * e / (2.0 * SH_WIDTH)) / pk;
+}</code></pre>
+
+<div class="formula" style="white-space:pre-line;text-align:left">shockwave i, age a, strength s, life SHOCK_LIFE = 0.7 s, t = a / 0.7:
+  r_world = (50 + 260&middot;s) &middot; easeOutCubic(t)
+  radius_uv = r_world &middot; camera.scale / ch       width_uv = (16 + 30&middot;s) &middot; camera.scale / ch &middot; (1 &minus; 0.4t)
+  strength(t) = s &middot; (1 &minus; t)<sup>1.6</sup>
+slot choice in addShockwave: first inactive slot, else the oldest one</div>
+
+<p><b>Orientation.</b> The scene canvas is uploaded with <code>UNPACK_FLIP_Y_WEBGL = false</code>, so texture row 0 is the top of the image.
+Intermediate passes pass <code>vUv</code> straight through and stay in that y-down "image space". Only the composite flips
+(<code>uv.y = 1 &minus; vUv.y</code>), because the default framebuffer's row 0 is the bottom of the screen. Shockwave and lens UVs from the contract are
+already y-down. Other upload state: <code>UNPACK_PREMULTIPLY_ALPHA_WEBGL = false</code>, <code>UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE</code>.
+Depth test, culling, scissor and <code>DITHER</code> are disabled; the shader does its own dither.</p>
+
+<h4 id="rnd-post-fallback">Resilience and the 2D fallback</h4>
+
+<table class="data">
+<thead><tr><th>Situation</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td>No WebGL2, shader compile or link failure, no complete framebuffer</td><td><code>createPostFx()</code> returns <code>null</code>; the scene canvas is shown</td></tr>
+<tr><td>Half-float targets not renderable</td><td>Falls back to RGBA8 for the whole bloom chain (<code>hdr = false</code>)</td></tr>
+<tr><td><code>webglcontextlost</code></td><td><code>preventDefault()</code> to allow restore; <code>res = null</code>; <code>active</code> becomes false; the renderer swaps in the scene canvas</td></tr>
+<tr><td><code>webglcontextrestored</code></td><td><code>init()</code> rebuilds programs, VAO and targets; the renderer re-syncs the size</td></tr>
+<tr><td><code>postfx.render</code> throws</td><td><code>settings.postFx = false</code> for the session; <code>updateCanvasMode()</code></td></tr>
+<tr><td><code>dispose()</code></td><td>Deletes every GL object, then <code>WEBGL_lose_context.loseContext()</code> to free the context slot immediately</td></tr>
+</tbody>
+</table>
+
+<p>On the 2D path (low quality, post off, no WebGL2, or after a failure) three stand-ins replace the GPU effects. <code>drawShockRings</code>
+draws soft additive rings in world space, with alpha <code>0.1 &middot; s &middot; (1&minus;t)&sup2;</code>. <code>drawFallbackGrade</code> applies a cached
+radial vignette (alpha <code>min(0.7, 0.9 &middot; grade.vignette)</code>) and the flash as an additive full-screen fill at 55 % of its amount.
+<code>bodies.draw(..., lensFallback = true)</code> darkens a wider halo around black holes and adds a faint Einstein ring.</p>
+<h3 id="rnd-quality">Quality tiers and automatic adaptation</h3>
+
+<p>The user picks <code>auto</code>, <code>low</code>, <code>medium</code> or <code>high</code> (<code>settings.quality</code>). The renderer
+resolves that to an <b>effective</b> tier (<code>RendererCore.quality</code>). A tier change calls <code>qualityChanged()</code>, which runs
+<code>fx.setQuality</code> (which may resize the particle pool), <code>terrainLayer.setQuality(low)</code>, <code>updateCanvasMode()</code> and
+<code>resize()</code> (new DPR cap). Bodies re-bake at the new sprite scale on their next <code>sync</code>.</p>
+
+<table class="data">
+<thead><tr><th>Knob</th><th>high</th><th>medium</th><th>low</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td>DPR cap</td><td>2</td><td>1.5</td><td>1</td><td><code>DPR_CAP</code>, <code>rendererCore.ts</code></td></tr>
+<tr><td>Post-processing</td><td>on</td><td>on</td><td>off (2D grade)</td><td><code>updateCanvasMode</code></td></tr>
+<tr><td>Bloom levels / <code>BLOOM_SCALE</code></td><td>4 / 1</td><td>3 / 0.85</td><td>(2 / 0.6, unused)</td><td><code>LEVELS</code> in <code>postfx.ts</code>; <code>BLOOM_SCALE</code></td></tr>
+<tr><td>Film grain (<code>GRAIN</code>)</td><td>0.055</td><td>0.045</td><td>0.03 (unused)</td><td><code>rendererCore.ts</code></td></tr>
+<tr><td>Particle capacity / spawn scale</td><td>3500 / 1</td><td>1800 / 0.62</td><td>700 / 0.32</td><td><code>CAPACITY</code>, <code>SPAWN_SCALE</code> in <code>fx.ts</code> (&times;0.55 under reduced motion)</td></tr>
+<tr><td>Weather particles</td><td>250</td><td>120</td><td>40</td><td><code>COUNTS</code>, <code>bg/weather.ts</code></td></tr>
+<tr><td>Body sprite px per unit</td><td>1.8</td><td>1.4</td><td>1</td><td><code>SPRITE_SCALE</code>, <code>bodies.ts</code></td></tr>
+<tr><td>Terrain lighting rebuild</td><td>every change</td><td>every change</td><td>at most about 30 Hz</td><td><code>TerrainLayer.sync</code></td></tr>
+<tr><td>Decoration density</td><td>1</td><td>1</td><td>1.7&times; sparser steps</td><td><code>Decor.build</code></td></tr>
+<tr><td>God rays</td><td>on</td><td>on</td><td>off</td><td><code>Background.drawCelestial</code></td></tr>
+<tr><td>Trail sample stride (smoke, void, spark, fire smoke)</td><td>1</td><td>1</td><td>2</td><td><code>entities/trailDraw.ts</code></td></tr>
+<tr><td>Flow-line spacing <code>sepMin</code> (in progress)</td><td>8</td><td>9</td><td>12</td><td><code>PARAMS</code>, <code>flowLines.ts</code></td></tr>
+</tbody>
+</table>
+
+<h4 id="rnd-auto">The <code>auto</code> governor (<code>core/autoQuality.ts</code>)</h4>
+
+<p><code>AutoQuality</code> judges 2-second windows (<code>WINDOW_S</code>) on what the renderer <em>costs</em>, not on the raw frame rate. A 30 Hz or
+50 Hz display, or a browser power-saving cap, therefore never reads as "slow". It records up to 512 frame intervals per window, ignores intervals
+over 0.25 s as pauses (hidden tab, debugger), and takes the renderer's own CPU time per frame from <code>addWork(ms)</code>, which
+<code>render()</code> calls at the end of every frame.</p>
+
+<figure>
+<pre class="mermaid">
+flowchart TD
+  A["frame(dt): skip if dt &gt; 0.25 s ; skip during warm-up"] --> B["collect dt ; clock += dt"]
+  B --> C{"clock &gt;= 2 s and n &gt;= 8"}
+  C -- no --> A
+  C -- yes --> D["median interval ; missed = share of dt &gt; 1.5 x median ; work = mean CPU ms ; best = min(best, median)"]
+  D --> E{"bad window?"}
+  E -- "missed &gt; 20 % or work &gt; 16 ms or (median &gt; 20 ms and median &gt; 1.3 x best) or (median &gt; 20 ms and work &gt; 10 ms)" --> F["badWindows++ ; goodTime = 0"]
+  F --> G{"badWindows &gt;= 2 and 5 s since the last change and a lower tier exists"}
+  G -- yes --> DOWN["step -1 ; count a failed upgrade if within 15 s of one ; warm-up 1 s"]
+  G -- no --> A
+  E -- "not bad" --> H{"good: work &lt; 7 ms, missed &lt; 5 %, cadence ok"}
+  H -- yes --> I["goodTime += 2 s"]
+  H -- no --> J["goodTime = 0"]
+  I --> K{"goodTime &gt;= 10 s and failedUpgrades &lt; 2 and a higher tier exists"}
+  K -- yes --> UP["step +1 ; sinceUpgrade = 0 ; warm-up 1 s"]
+  K -- no --> A
+  J --> A
+</pre>
+<figcaption>One judging window. Hysteresis runs both ways: two consecutive bad windows to step down, 10 s of clear headroom to step up. An
+upgrade that is followed by a drop within 15 s counts as failed; after two failures, upgrades stop for the session.</figcaption>
+</figure>
+
+<figure>
+<pre class="mermaid">
+stateDiagram-v2
+  direction LR
+  [*] --> High : quality auto (3 s warm-up)
+  High --> Medium : 2 bad windows, cooldown 5 s
+  Medium --> Low : 2 bad windows, cooldown 5 s
+  Low --> Medium : 10 s good, fewer than 2 failed upgrades
+  Medium --> High : 10 s good, fewer than 2 failed upgrades
+  Low --> High : user re-selects auto (from any tier)
+  note right of Low
+    low also turns post-processing off,
+    caps DPR at 1 and shrinks the particle pool to 700
+  end note
+</pre>
+<figcaption>Effective tier under <code>auto</code>. Choosing a fixed tier bypasses the governor entirely. Switching back to <code>auto</code>
+restarts at <code>high</code> with a 3 s warm-up, while keeping the session's best cadence and failed-upgrade history.</figcaption>
+</figure>
+<h3 id="rnd-perf">Performance techniques and measured budgets</h3>
+
+<p>The design target (<code>DESIGN.md</code>) is 60 fps at 1080p on an integrated GPU at <code>high</code>, and 60 fps on phones at <code>low</code>.
+The renderer reaches it by keeping the per-frame CPU path to sprite blits over pooled, typed-array state, and by moving every expensive look
+into bake time.</p>
+
+<figure>
+<pre class="mermaid">
+mindmap
+  root((Renderer performance))
+    No per-frame allocation
+      ViewInfo, Mat, PostFxFrame reused
+      shock and lens slot arrays
+      lightBuf and tankInfo
+      typed-array pools: particles, weather, light candidates
+      EffectPool and Trail free lists
+    Bake instead of draw
+      sprite registry with numeric ids
+      decorations 3x, tanks 4x, text 2x
+      sky and parallax strips, LRU of 3
+      body surfaces under a 5 ms budget
+      prewarm and warm at round start
+    Terrain
+      dirty-rect putImageData
+      lighting only on version change
+      blur by downscale and upscale
+      emissive limited to the light bbox
+    Draw-call hygiene
+      view culling with margins
+      4 blend passes per particle layer
+      matrices composed by hand
+      setTransform instead of save and restore
+    GPU
+      one triangle per pass
+      texSubImage2D when the size is unchanged
+      half-res bloom, half-float when possible
+      bloom skipped when its amount is about 0
+    Adaptation
+      DPR caps per tier
+      auto governor with hysteresis
+      spawn scaling and pool thinning
+</pre>
+<figcaption>The performance toolbox, grouped by where the cost would otherwise appear. Most items trade memory (baked canvases) or
+precision (half-resolution layers) for per-frame time.</figcaption>
+</figure>
+
+<h4 id="rnd-measured">Measured budgets</h4>
+
+<p>The figures below were measured for this page against the running dev server, in headless Chrome (Playwright, <code>channel: 'chrome'</code>)
+on a Windows 11 development machine, with a 1600 &times; 900 viewport at DPR 1, seed 7. "Renderer CPU" is the wall time of
+<code>RendererCore.render()</code>, which is the same quantity <code>AutoQuality</code> judges. GPU raster and compositing run asynchronously and
+are not included. Treat these as relative magnitudes, not as a hardware benchmark; re-measure with <code>scripts/qa-perf-run.mjs</code>.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>2.0 ms</b><span>median renderer CPU, high + post, attract battle</span></div>
+  <div class="kpi"><b>1.3 ms</b><span>median renderer CPU, low (2D path)</span></div>
+  <div class="kpi"><b>5.1 ms</b><span>p95 during a Thunderhead shot and blast</span></div>
+  <div class="kpi"><b>16 ms</b><span>full terrain upload (avoided by dirty rects)</span></div>
+  <div class="kpi"><b>1 ms</b><span>160 &times; 160 dirty-rect upload</span></div>
+  <div class="kpi"><b>~230 ms</b><span>total body bake (4 bodies), sliced into 5 ms or less per frame</span></div>
+</div>
+
+<table class="data">
+<thead><tr><th>Scenario</th><th>Effective tier</th><th>Post</th><th>Renderer CPU p50</th><th>p95</th><th>Live particles</th></tr></thead>
+<tbody>
+<tr><td>Attract battle, 3 s window</td><td>high</td><td>on</td><td>2.0 ms</td><td>3.8 ms</td><td>189</td></tr>
+<tr><td>Attract battle</td><td>medium</td><td>on</td><td>1.7 ms</td><td>4.1 ms</td><td>205</td></tr>
+<tr><td>Attract battle</td><td>low</td><td>off</td><td>1.3 ms</td><td>2.5 ms</td><td>44</td></tr>
+<tr><td>Attract battle, <code>&amp;nopost=1</code></td><td>high</td><td>off</td><td>1.7 ms</td><td>2.9 ms</td><td>132</td></tr>
+<tr><td>Duel: Thunderhead fired, 4 s of flight and blast</td><td>high</td><td>on</td><td>2.5 ms</td><td>5.1 ms (max 21.3)</td><td>up to 339</td></tr>
+<tr><td>CPU game, Galactic Core (4 bodies), first seconds</td><td>high</td><td>on</td><td>1.4 ms</td><td>8.8 ms (bake slices)</td><td>56</td></tr>
+</tbody>
+</table>
+
+<table class="data">
+<thead><tr><th>Micro-measurement</th><th>Result</th><th>Takeaway</th></tr></thead>
+<tbody>
+<tr><td><code>TerrainLayer.upload(0, 0, 1920, 1080)</code> (full transpose + <code>putImageData</code>)</td><td>16.2 ms</td><td>A full frame's budget; only done at round start</td></tr>
+<tr><td><code>upload</code> of a 160 &times; 160 dirty rect</td><td>1.0 ms</td><td>Typical crater cost</td></tr>
+<tr><td><code>TerrainLayer.rebuild()</code> (6 composite passes), CPU side</td><td>about 0.1 ms</td><td>Canvas commands are only recorded here; the raster cost lands on the GPU</td></tr>
+<tr><td>Frame interval in headless Chrome</td><td>8.3 ms median</td><td>A 120 Hz cadence; renderer CPU used roughly a quarter of it</td></tr>
+</tbody>
+</table>
+
+<div class="callout tip"><b>How to measure yourself.</b> In the browser console, <code>__cc.renderer.stats()</code> returns
+<code>{ fps, frameMs, particles, postFx }</code>, where <code>frameMs</code> is an exponential moving average (factor 0.05) of renderer CPU time.
+Add <code>&amp;fps=1</code> for the HUD counter, and compare <code>&amp;quality=low</code> and <code>&amp;nopost=1</code> to exercise the fallback
+paths. For percentiles, run <code>node scripts/qa-perf-run.mjs &lt;url&gt; --scenario scripts/qa-perf-sc-impacts.mjs</code>. <code>Fx.debugStats()</code>
+also reports pool capacity and dropped spawns.</div>
+
+<h4 id="rnd-extend">Extending the renderer safely</h4>
+
+<table class="data">
+<thead><tr><th>You want to...</th><th>Do it here</th><th>Rules</th></tr></thead>
+<tbody>
+<tr><td>Add a new explosion look</td><td>A recipe in <code>fx/explosions.ts</code> plus a new <code>ExplosionKind</code></td><td>Spawn through <code>Kit</code> so quality scaling and reduced motion apply; let <code>explode()</code> do the camera response</td></tr>
+<tr><td>Add a projectile style (as the Comet did)</td><td><code>entities/bodies.ts</code> <code>drawBody</code>, plus a <code>TrailStyle</code> painter and a <code>TRAIL_SPEC</code> entry</td><td>Cache sprites; add them to <code>EntityRenderer.prewarm()</code></td></tr>
+<tr><td>Add a world-space layer</td><td>A new call in <code>RendererCore.render</code> between two <code>resetWorld</code> calls</td><td>Wrap it in <code>try/catch</code> with <code>fail()</code>; allocate nothing per frame</td></tr>
+<tr><td>React to a new event</td><td><code>fx/events.ts</code> (visuals), <code>EntityRenderer.handleEvent</code> (trails), <code>RendererCore.handleEvent</code> (camera, terrain, decor)</td><td>Use sim time (<code>Kit.later</code>) for staging, so slow motion stays consistent</td></tr>
+<tr><td>Add a post effect</td><td><code>COMPOSITE_FRAG</code> plus a field in <code>PostFxFrame</code></td><td>Keep it a screen blend or a shoulder (no new clipping); provide a 2D stand-in for the fallback path</td></tr>
+</tbody>
+</table>
+</section>

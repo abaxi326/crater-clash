@@ -29,11 +29,13 @@ const rowOf = (y: number): number => (y < ROW_GROUND[0] + 120 ? 0 : 1);
 const fakeTerrain = {
   surfaceY: (x: number, fromY = 0) => Math.floor(groundY(x, rowOf(fromY))),
   colorAt: (_x: number, y: number) => (y > 0 ? packRGBA(126, 92, 60) : 0),
+  isSolid: (x: number, y: number) => y >= groundY(x, rowOf(y)) && y < groundY(x, rowOf(y)) + 140,
 };
 
 const LANES: WeaponId[] = (only ?? [
   'ember', 'thunderhead', 'trident', 'starfall', 'fireworks', 'skipper', 'ricochet', 'burrower',
   'seeker', 'magma', 'tesla', 'singularity', 'sunbeam', 'faultline', 'earthmaker', 'blink',
+  'meteor', 'domino', 'hydra', 'acid', 'rampart', 'caldera', 'sinkhole', 'comet',
 ]).filter(id => !WEAPONS[id].instant);
 
 const PERIOD = 3.6;
@@ -52,8 +54,12 @@ const lanes: Lane[] = LANES.map((weapon, i) => ({
 
 const state = {
   phase: 'flight', wind: 3.5, gravity: G, terrain: fakeTerrain, projectiles: [] as ProjectileState[], crates: [] as CrateState[],
-  hazards: [], tanks: [], biome: 'verdant',
+  hazards: [], tanks: [{ x: -999, y: 0, tilt: 0 }, { x: -999, y: 0, tilt: 0 }], bodies: [], biome: 'verdant',
 } as unknown as GameState;
+
+/** Pending timed releases (meteor showers, eruptions) of the mock sim. */
+interface Timer { at: number; run: () => void }
+const timers: Timer[] = [];
 
 const ents = new EntityRenderer();
 const emit = (e: GameEvent): void => ents.handleEvent(e, state);
@@ -64,8 +70,63 @@ function spawn(lane: Lane): void {
   const x = lane.x0, y = groundY(x, lane.row) - 30;
   state.projectiles.push({
     id: nextId++, weapon: lane.weapon, owner: 0, x, y, vx: Math.cos(ang) * sp, vy: -Math.sin(ang) * sp,
-    age: 0, mode: 'ballistic', bounces: 0, fragment: false, rotation: 0, data: { row: lane.row, x0: x },
+    age: 0, mode: WEAPONS[lane.weapon].projectile.style === 'beacon' ? 'beacon' : 'ballistic', bounces: 0, fragment: false, rotation: 0,
+    data: { row: lane.row, x0: x, v0: sp },
   });
+  if (lane.weapon === 'seeker') {
+    const tx = x + 520;
+    const t = state.tanks[1] as unknown as { x: number; y: number };
+    t.x = tx; t.y = groundY(tx, lane.row);
+  }
+}
+
+/** A released projectile that is NOT flagged as a fragment (tests the renderer's generation detection). */
+function loose(weapon: WeaponId, x: number, y: number, vx: number, vy: number, row: number, mode: string, extra: Record<string, number> = {}): ProjectileState {
+  return { id: nextId++, weapon, owner: 0, x, y, vx, vy, age: 0, mode, bounces: 0, fragment: false, rotation: 0, data: { row, ...extra } };
+}
+
+/** Contact behaviours of the newer weapons; returns true when the projectile is consumed. */
+function contactNew(p: ProjectileState, gy: number, add: ProjectileState[]): boolean {
+  const row = p.data.row;
+  if (p.weapon === 'meteor' && p.mode === 'beacon') {
+    const mx = p.x;
+    emit({ type: 'meteor', phase: 'mark', x: mx, y: gy, count: 6 });
+    for (let i = 0; i < 6; i++) {
+      timers.push({ at: simTime + 0.8 + i * 0.25, run: () => {
+        const off = (i / 5 - 0.5) * 220;
+        const sx = mx + off, sy = gy - 560;
+        const dx = mx + off * 0.35 - sx, dy = gy - sy, d = Math.hypot(dx, dy);
+        emit({ type: 'meteor', phase: 'spawn', x: sx, y: sy, count: 5 - i });
+        state.projectiles.push(loose('meteor', sx, sy, dx / d * 900, dy / d * 900, row, 'meteor'));
+      } });
+    }
+    return true;
+  }
+  if (p.weapon === 'hydra') {
+    const g = p.data.hgen ?? 0;
+    if (g >= 2) return true;
+    const n = g === 0 ? 3 : 2;
+    emit({ type: 'split', weapon: 'hydra', x: p.x, y: gy - 2, count: n });
+    const fan = (g === 0 ? 40 : 30) * Math.PI / 180, kick = g === 0 ? 320 : 224;
+    for (let i = 0; i < n; i++) {
+      const a = -Math.PI / 2 + (n === 1 ? 0 : (i / (n - 1) - 0.5) * 2 * fan);
+      add.push({ ...frag(p, Math.cos(a) * kick, Math.sin(a) * kick, { hgen: g + 1 }), x: p.x, y: gy - 3 });
+    }
+    return true;
+  }
+  if (p.weapon === 'caldera' && !p.data.bomb) {
+    const cx = p.x, cy = gy - 28;
+    for (let i = 0; i < 7; i++) {
+      timers.push({ at: simTime + 0.3 + i * 0.3, run: () => {
+        emit({ type: 'eruption', phase: 'burst', x: cx, y: cy });
+        const a = -Math.PI / 2 + ((i * 0.37) % 1 - 0.5) * 2 * 55 * Math.PI / 180;
+        const sp = 380 + 140 * ((i * 0.61) % 1);
+        state.projectiles.push(loose('caldera', cx, cy, Math.cos(a) * sp, Math.sin(a) * sp, row, 'ballistic', { bomb: 1 }));
+      } });
+    }
+    return true;
+  }
+  return false;
 }
 
 function frag(p: ProjectileState, vx: number, vy: number, data: Record<string, number> = {}): ProjectileState {
@@ -134,6 +195,7 @@ function stepProjectiles(dt: number): void {
       keep = false;
     }
     if (p.weapon === 'fireworks' && p.fragment && p.age > 0.9) keep = false;
+    if (keep && p.weapon === 'meteor' && p.mode === 'meteor' && p.y >= groundY(p.x, row)) keep = false;
     // Ground contact.
     const gy = groundY(p.x, row);
     if (keep && p.y >= gy) {
@@ -148,6 +210,8 @@ function stepProjectiles(dt: number): void {
         const sp = Math.hypot(p.vx, p.vy);
         p.vx = p.vx / sp * 260; p.vy = p.vy / sp * 260;
         emit({ type: 'drill', phase: 'start', x: p.x, y: gy });
+      } else if (contactNew(p, gy, add)) {
+        keep = false;
       } else if (w.projectile.style === 'beacon') {
         p.y = gy; p.vx = 0; p.vy = 0; p.mode = 'planted'; p.data.planted = 0;
         emit({ type: 'beam', phase: 'mark', x: p.x, y: gy, halfWidth: 26 });
@@ -206,6 +270,9 @@ function stepCrates(dt: number): void {
 // --- Loop -----------------------------------------------------------------------------------
 function stepSim(dt: number): void {
   simTime += dt;
+  for (let i = timers.length - 1; i >= 0; i--) {
+    if (timers[i].at <= simTime) { const t = timers[i]; timers.splice(i, 1); t.run(); }
+  }
   for (const lane of lanes) {
     const k = Math.floor((simTime - lane.phase) / PERIOD);
     if (k > lane.last && simTime >= lane.phase) { lane.last = k; spawn(lane); }

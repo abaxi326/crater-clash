@@ -1,5 +1,5 @@
 /**
- * Menus and overlays: title, match setup, pause, settings, how-to-play, round and match results.
+ * Menus and overlays: title, match setup, pause, settings, how-to-play and game-over results.
  * DOM lives in #overlay over the live canvas. Screens slide in with staggered spring entrances;
  * a screen stack makes Settings/Help return to whichever screen opened them.
  */
@@ -13,7 +13,7 @@ import { SetupScreen } from './menus/setupScreen.ts';
 import { PauseScreen } from './menus/pauseScreen.ts';
 import { SettingsScreen } from './menus/settingsScreen.ts';
 import { HelpScreen } from './menus/helpScreen.ts';
-import { MatchOverScreen, RoundOverScreen } from './menus/resultScreens.ts';
+import { MatchOverScreen } from './menus/resultScreens.ts';
 
 export { setIconProvider } from './menus/iconProvider.ts';
 
@@ -39,6 +39,9 @@ export class Menus implements MenusApi {
   private lastHoverEl: Element | null = null;
   /** Time of an Esc we handled ourselves, so a second back() from the shell for the same key is ignored. */
   private keyBackAt = -1e9;
+  private matchOver: MatchOverScreen | null = null;
+  /** Set while activate() places focus itself, so the focus does not scroll the screen. */
+  private quietFocus = false;
 
   constructor(actions: UiActions) {
     this.actions = actions;
@@ -62,8 +65,9 @@ export class Menus implements MenusApi {
     };
     const main = new MainScreen(ctx);
     const setup = new SetupScreen(ctx);
-    main.onMode = m => setup.setMode(m);
-    const list: Screen[] = [main, setup, new PauseScreen(ctx), new SettingsScreen(ctx), new HelpScreen(ctx), new RoundOverScreen(ctx), new MatchOverScreen(ctx)];
+    main.onMode = (m, g) => setup.setMode(m, g);
+    this.matchOver = new MatchOverScreen(ctx);
+    const list: Screen[] = [main, setup, new PauseScreen(ctx), new SettingsScreen(ctx), new HelpScreen(ctx), this.matchOver];
     for (const s of list) {
       s.el.hidden = true;
       this.screens.set(s.id, s);
@@ -73,6 +77,7 @@ export class Menus implements MenusApi {
 
     window.addEventListener('keydown', this.onKey, true);
     layer.addEventListener('pointerover', this.onPointerOver);
+    layer.addEventListener('focusin', this.onFocusIn);
   }
 
   show(screen: MenuScreen, state?: GameState): void {
@@ -110,7 +115,9 @@ export class Menus implements MenusApi {
 
   handleEvent(e: GameEvent, state: GameState): void {
     // Results are driven by show(); keep the freshest state for screens that read it lazily.
-    if (e.type === 'roundOver' || e.type === 'matchOver' || e.type === 'matchStart') this.lastState = state;
+    if (e.type === 'matchOver' || e.type === 'matchStart') this.lastState = state;
+    // Best-shot stats for the results screen come from the event stream.
+    this.matchOver?.track(e);
   }
 
   update(dt: number, state: GameState | null): void {
@@ -149,6 +156,8 @@ export class Menus implements MenusApi {
     layer.dataset.screen = next ? next.id : 'none';
     layer.dataset.dir = dir;
     layer.classList.toggle('is-open', !!next);
+    // Settings / How to Play opened from pause sit over the live HUD and need the pause blur too.
+    layer.toggleAttribute('data-in-match', this.stack.includes('pause'));
 
     if (prev && prev !== next) {
       // Remember where focus was so returning (Esc/back) lands on the same control.
@@ -192,7 +201,10 @@ export class Menus implements MenusApi {
     const remembered = dir === 'back' ? this.lastFocus.get(next) : undefined;
     const focus = remembered && remembered.isConnected && remembered.getClientRects().length ? remembered : next.initialFocus();
     if (focus) requestAnimationFrame(() => {
-      if (this.active === next) focus.focus({ preventScroll: true });
+      if (this.active !== next) return;
+      this.quietFocus = true;
+      focus.focus({ preventScroll: true });
+      this.quietFocus = false;
     });
   }
 
@@ -202,6 +214,19 @@ export class Menus implements MenusApi {
     if (!target || target === this.lastHoverEl || (target as HTMLButtonElement).disabled) return;
     this.lastHoverEl = target;
     this.hoverSound();
+  };
+
+  /**
+   * Keyboard focus (Tab, or a control focusing the next one) scrolls with the container's
+   * scroll-padding, which reserves room for the sticky setup footer; the browser's own focus
+   * scrolling ignores it and parks the control underneath. Pointer focus is left alone so the
+   * content never jumps under the cursor mid-click.
+   */
+  private readonly onFocusIn = (e: FocusEvent): void => {
+    const t = e.target;
+    if (this.quietFocus || !(t instanceof HTMLElement) || !t.closest('.mn-scroll')) return;
+    if (!t.matches(':focus-visible')) return;
+    t.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   };
 
   private hoverSound(): void {
@@ -279,26 +304,32 @@ export class Menus implements MenusApi {
       f?.focus();
       return;
     }
-    const a = cur.getBoundingClientRect();
-    const ax = a.left + a.width / 2;
-    const ay = a.top + a.height / 2;
+    const a = navRect(cur);
+    const ax = (a.left + a.right) / 2;
+    const ay = (a.top + a.bottom) / 2;
     let best: HTMLElement | null = null;
     let bestScore = Infinity;
     for (const el of items) {
       if (el === cur) continue;
-      const b = el.getBoundingClientRect();
-      const bx = b.left + b.width / 2;
-      const by = b.top + b.height / 2;
+      const b = navRect(el);
+      const bx = (b.left + b.right) / 2;
+      const by = (b.top + b.bottom) / 2;
       let primary: number;
       let cross: number;
       if (dir === 'up' || dir === 'down') {
-        // Edge-based so a tall card beside short rows still counts as "below".
+        // The candidate's centre must lie beyond ours, and it must not share our row (overlapping
+        // by more than half the shorter height). Distance is edge-based, so a tall card beside
+        // short rows still counts as "below" the row it starts under.
+        if (dir === 'down' ? by <= ay : by >= ay) continue;
+        const overlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (overlap > Math.min(a.bottom - a.top, b.bottom - b.top) * 0.5) continue;
         primary = dir === 'down' ? b.top - a.bottom : a.top - b.bottom;
-        if (primary < -Math.min(a.height, b.height) * 0.5) continue;
         cross = Math.max(0, Math.max(a.left, b.left) - Math.min(a.right, b.right)) + Math.abs(bx - ax) * 0.25;
       } else {
+        if (dir === 'right' ? bx <= ax : bx >= ax) continue;
+        const overlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        if (overlap > Math.min(a.right - a.left, b.right - b.left) * 0.5) continue;
         primary = dir === 'right' ? b.left - a.right : a.left - b.right;
-        if (primary < -Math.min(a.width, b.width) * 0.5) continue;
         cross = Math.max(0, Math.max(a.top, b.top) - Math.min(a.bottom, b.bottom)) + Math.abs(by - ay) * 0.25;
       }
       const score = Math.max(0, primary) + cross * 2.2;
@@ -309,8 +340,31 @@ export class Menus implements MenusApi {
     }
     if (best) {
       best.focus({ preventScroll: true });
+      // Honours the scroll container's scroll-padding, so it never parks under a sticky footer.
       best.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       this.hoverSound();
     }
   }
+}
+
+interface NavRect { left: number; top: number; right: number; bottom: number }
+
+/**
+ * An element's rect in layout order rather than paint order. A sticky bar stuck to the bottom of a
+ * scroll container (the setup footer) is painted over content that really comes before it; spatial
+ * navigation must treat it as sitting where it belongs, after that content, or ArrowUp from Start
+ * would skip every row currently scrolled underneath it. Such bars are the last thing in their
+ * scroller, so their natural place is exactly the remaining scroll distance further down.
+ */
+function navRect(el: HTMLElement): NavRect {
+  const r = el.getBoundingClientRect();
+  const scroller = el.closest<HTMLElement>('.mn-scroll');
+  if (!scroller) return r;
+  for (let n: HTMLElement | null = el; n && n !== scroller; n = n.parentElement) {
+    const cs = getComputedStyle(n);
+    if (cs.position !== 'sticky' || cs.bottom === 'auto') continue;
+    const dy = Math.max(0, scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
+    return { left: r.left, right: r.right, top: r.top + dy, bottom: r.bottom + dy };
+  }
+  return r;
 }

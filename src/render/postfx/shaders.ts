@@ -9,6 +9,9 @@
  */
 
 export const MAX_SHOCKWAVES = 8;
+export const MAX_LENSES = 4;
+/** Heat-haze sources (hot blasts, beams, vents), fed by the FX module through postfx.heatHaze. */
+export const MAX_HAZES = 8;
 
 /** Full-screen triangle from a 3-vertex buffer (clip-space positions in [-1, 3]). */
 export const VERT = /* glsl */ `#version 300 es
@@ -100,8 +103,15 @@ void main() {
 
 /**
  * Final composite to the screen. Order: shockwave refraction (+ ring chroma split) and radial
- * chromatic aberration while sampling the scene -> + bloom -> colour grade -> highlight spill
- * -> flash -> vignette -> film grain -> triangular dither (kills 8-bit banding in gradients).
+ * chromatic aberration while sampling the scene -> bloom (screen) -> colour grade -> highlight
+ * shoulder -> flash (screen) -> vignette -> film grain -> triangular dither (kills 8-bit banding).
+ *
+ * Highlight handling: the scene arrives as 8-bit LDR, so nothing here can recover detail that is
+ * already clipped; the job is to not ADD clipping. Bloom and flash are therefore screen-blended
+ * (they lift darks and mid-tones but converge on, never pass, white) and the graded colour goes
+ * through a hue-preserving shoulder instead of a hard clamp, so a hot orange core stays orange
+ * rather than spilling every channel to white. On pale day skies this is what keeps a big blast
+ * from washing a several-hundred-pixel disc out to solid white.
  */
 export const COMPOSITE_FRAG = /* glsl */ `#version 300 es
 precision highp float;
@@ -114,6 +124,10 @@ uniform float uAspect;              // width / height
 uniform vec4 uShock[${MAX_SHOCKWAVES}];       // x, y (uv, y down), radius, width (height units)
 uniform float uShockStr[${MAX_SHOCKWAVES}];
 uniform int uShockCount;
+uniform vec4 uLens[${MAX_LENSES}];         // x, y (uv, y down), radius (height units), strength
+uniform int uLensCount;
+uniform vec4 uHaze[${MAX_HAZES}];         // x, y (uv, y down), radius (height units), strength
+uniform int uHazeCount;
 uniform float uChroma;              // 0..1
 uniform float uBloomAmt;
 uniform vec3 uLift;
@@ -162,8 +176,46 @@ void main() {
       shade += slope * k * uShockStr[i];
     }
   }
+  // --- Gravitational lenses: the image is pulled toward each lens centre (sample point moves
+  // inward), magnifying what lies behind the body and bending background light around it. The
+  // deflection peaks just outside the core and fades smoothly to zero at the lens radius; it is
+  // clamped so samples never cross the centre. A small per-channel split gives a chromatic edge.
+  for (int i = 0; i < ${MAX_LENSES}; i++) {
+    if (i >= uLensCount) break;
+    vec4 L = uLens[i];
+    vec2 d = (uv - L.xy) * asp;
+    float dist = length(d);
+    float x = dist / max(L.z, 1e-4);
+    if (x < 1.0) {
+      vec2 dir = d / max(dist, 1e-5);
+      float fall = 1.0 - x * x;
+      fall *= fall;
+      float defl = L.z * L.w * 0.05 * x * fall / (x * x + 0.06);
+      defl = min(defl, dist * 0.85);
+      disp -= dir * defl;
+      split += dir * defl * 0.035;
+    }
+  }
   disp /= asp;
   split /= asp;
+
+  // --- Heat haze: a fine, rising shimmer in an upright ellipse above hot spots (blasts, beams,
+  // vents). Two crossed travelling sine fields with a smooth falloff; small enough to read as air.
+  for (int i = 0; i < ${MAX_HAZES}; i++) {
+    if (i >= uHazeCount) break;
+    vec4 H = uHaze[i];
+    vec2 q = (uv - H.xy) * asp / max(H.z, 1e-4);
+    q.y *= 0.62;
+    float r2 = dot(q, q);
+    if (r2 < 1.0) {
+      float fall = 1.0 - r2;
+      fall *= fall;
+      float ph = uTime * 6.5;
+      vec2 w = vec2(sin(uv.y * 230.0 + ph * 1.4 + sin(uv.x * 80.0 + ph * 0.5) * 1.5),
+                    0.55 * sin(uv.x * 190.0 - ph + cos(uv.y * 120.0) * 1.2));
+      disp += w * fall * H.w * 0.0026 / asp;
+    }
+  }
 
   // --- Radial chromatic aberration (quadratic falloff from centre) plus the ring split.
   vec2 c = uv - 0.5;
@@ -182,7 +234,10 @@ void main() {
   bloom += texture(uBloom, uv + vec2( bh.x, -bh.y)).rgb;
   bloom += texture(uBloom, uv + vec2(-bh.x,  bh.y)).rgb;
   bloom += texture(uBloom, uv + vec2( bh.x,  bh.y)).rgb;
-  col += bloom * (0.25 * uBloomAmt);
+  // Exponential screen: ~ col + b * (1 - col) for small b, saturating at 1 per channel. Dark
+  // scenes get the same glow as a linear add; already-bright pixels receive almost none.
+  bloom *= 0.25 * uBloomAmt;
+  col = 1.0 - (1.0 - col) * exp(-bloom);
 
   // --- Grade: lift / gamma / gain, contrast about mid-grey, saturation. Identity when neutral.
   col = uGain * (col + uLift * (1.0 - col));
@@ -191,11 +246,21 @@ void main() {
   float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
   col = max(mix(vec3(l), col, uSaturation), 0.0);
 
-  // Blown highlights spill into the other channels (bright bloom whitens instead of clipping hue).
-  float over = max(max(col.r, max(col.g, col.b)) - 1.0, 0.0);
-  col += over * 0.45;
+  // Hue-preserving highlight shoulder on the peak channel: identity up to SH_KNEE, then a
+  // quadratic roll-off (slope 1 -> 0) that reaches 1.0 at SH_KNEE + SH_WIDTH. Grade gain and
+  // contrast lift whites to ~1.15 at most, so they land in the shoulder instead of being clipped.
+  // Scaling rgb together keeps hue/saturation; nothing is spilled toward white.
+  const float SH_KNEE = 0.85;
+  const float SH_WIDTH = 0.3;
+  float pk = max(col.r, max(col.g, col.b));
+  if (pk > SH_KNEE) {
+    float e = min(pk - SH_KNEE, SH_WIDTH);
+    col *= (SH_KNEE + e - e * e / (2.0 * SH_WIDTH)) / pk;
+  }
 
-  col += uFlash.rgb * uFlash.a;
+  // Screen-blended flash: a full-screen pulse brightens the frame without stacking on top of
+  // already-bright blast cores and sky.
+  col += uFlash.rgb * uFlash.a * (1.0 - min(col, 1.0));
 
   // --- Vignette: rounded-rect falloff that follows the screen shape.
   vec2 q = abs(c) * 2.0;

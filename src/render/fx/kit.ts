@@ -12,7 +12,7 @@ import {
   LAYER_BACK, P_DEBRIS, P_DUST, P_EMBER, P_FIRE, P_GLOW, P_SHARD, P_SMOKE, P_SPARK, P_STAR, F_SMOKE_TAIL, Particles,
 } from '../particles.ts';
 import { dotSprite, glowSprite, puffSprite, ringSprite, shardSprite, starSprite, streakSprite } from '../sprites.ts';
-import { E_FLASH, E_LIGHT, E_RING, EffectPool, type Effect } from './effects.ts';
+import { E_DECAL, E_FLASH, E_GROUNDWAVE, E_HAZE, E_LASER, E_LIGHT, E_RING, EffectPool, type Effect } from './effects.ts';
 
 interface Scheduled { at: number; fn: () => void }
 
@@ -111,7 +111,8 @@ export class Kit {
   /** Additive glow flash disc. */
   flash(x: number, y: number, r: number, spr: number, life = 0.18, a = 1): Effect {
     const e = this.fx.add(E_FLASH, x, y, life);
-    e.r = r; e.spr = spr; e.a = this.reducedMotion ? a * 0.5 : a;
+    // Reduced motion: no bright pops, just a soft, smaller glow.
+    e.r = this.reducedMotion ? r * 0.75 : r; e.spr = spr; e.a = this.reducedMotion ? a * 0.3 : a;
     return e;
   }
 
@@ -135,6 +136,53 @@ export class Kit {
     const e = this.fx.add(E_LIGHT, x, y, life);
     e.lightR = r; e.lightI = i; e.lightColor = color;
     return e;
+  }
+
+  /**
+   * Ground decal around a crater: splotches on solid ground in a band R·(0.92..1.35) around (x, y),
+   * mostly below and beside the blast. style = DECAL_* (fx/shapes.ts). Back layer, normal blend.
+   */
+  decal(x: number, y: number, R: number, style: number, life = 9, a = 1): void {
+    const t = this.terrain;
+    if (!t || R < 6) return;
+    const e = this.fx.add(E_DECAL, x, y, life);
+    e.spr = style; e.a = a; e.normal = true; e.back = true;
+    const want = Math.min(48, Math.max(8, Math.round(R * 0.5)));
+    if (!e.pts || e.pts.length < want * 3) e.pts = new Float32Array(48 * 3);
+    let n = 0;
+    for (let k = 0; k < want * 2 && n < want; k++) {
+      const ang = rand() * TAU;
+      const d = R * rr(0.92, 1.35);
+      const px = x + Math.cos(ang) * d, py = y + Math.sin(ang) * d * 0.9;
+      if (!t.isSolid(px, py)) continue;
+      e.pts[n * 3] = px; e.pts[n * 3 + 1] = py; e.pts[n * 3 + 2] = R * rr(0.18, 0.42);
+      n++;
+    }
+    e.n = n;
+  }
+
+  /**
+   * Ground shockwave: fronts racing out both ways along the surface (r0 → r1). thick scales the band
+   * (0.26 ≈ 8 units); dust-coloured waves draw normal-blend, others additive.
+   */
+  groundWave(x: number, y: number, r0: number, r1: number, color: string, life: number, a = 0.8, thick = 0.26): Effect {
+    const e = this.fx.add(E_GROUNDWAVE, x, y, life);
+    e.r = r0; e.r2 = r1; e.color = color; e.a = a; e.w = thick; e.normal = color === this.dustColor;
+    return e;
+  }
+
+  /** Straight laser beam (additive) from (x1, y1) to (x2, y2). */
+  laser(x1: number, y1: number, x2: number, y2: number, color: string, width: number, life: number, a = 1, flicker = true): Effect {
+    const e = this.fx.add(E_LASER, x1, y1, life);
+    e.tx = x2; e.ty = y2; e.r = width; e.color = color; e.a = a; e.vrot = flicker && !this.reducedMotion ? 1 : 0;
+    return e;
+  }
+
+  /** Heat-haze source for post FX (skipped under reduced motion). r = world radius, s = strength 0..1. */
+  haze(x: number, y: number, r: number, s: number, life: number): void {
+    if (this.reducedMotion) return;
+    const e = this.fx.add(E_HAZE, x, y, life);
+    e.r = r; e.a = s;
   }
 
   sparks(x: number, y: number, count: number, sMin: number, sMax: number, spr: number, life = 0.5, size = 3,

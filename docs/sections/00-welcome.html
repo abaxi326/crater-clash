@@ -1,0 +1,424 @@
+<section id="welcome" data-title="Welcome and how to read">
+  <h2 id="welcome-title">Welcome to the Crater Clash field guide</h2>
+
+  <div class="hero">
+    <svg class="hero-art" viewBox="0 0 560 300" aria-hidden="true">
+      <defs>
+        <radialGradient id="hero-planet" cx="38%" cy="35%" r="70%">
+          <stop offset="0" stop-color="#9fe3ff" />
+          <stop offset="0.55" stop-color="#2f7fb8" />
+          <stop offset="1" stop-color="#0c2440" />
+        </radialGradient>
+        <linearGradient id="hero-ground" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#6b4a2a" />
+          <stop offset="1" stop-color="#20140c" />
+        </linearGradient>
+        <linearGradient id="hero-arc" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stop-color="#3fc1ff" />
+          <stop offset="0.55" stop-color="#ffc457" />
+          <stop offset="1" stop-color="#ff7448" />
+        </linearGradient>
+      </defs>
+      <!-- gravity body with pull rings -->
+      <g opacity="0.95">
+        <circle cx="300" cy="92" r="58" fill="none" stroke="#3fc1ff" stroke-opacity="0.12" stroke-width="1.5" stroke-dasharray="3 7" />
+        <circle cx="300" cy="92" r="44" fill="none" stroke="#3fc1ff" stroke-opacity="0.2" stroke-width="1.5" stroke-dasharray="3 6" />
+        <circle cx="300" cy="92" r="30" fill="url(#hero-planet)" />
+        <ellipse cx="300" cy="92" rx="48" ry="9" fill="none" stroke="#ffd28a" stroke-opacity="0.55" stroke-width="2" transform="rotate(-16 300 92)" />
+      </g>
+      <!-- trajectory bent by the body -->
+      <path d="M118 196 C 170 70, 255 30, 330 140 S 420 215, 452 214" fill="none" stroke="url(#hero-arc)" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 9" />
+      <circle cx="452" cy="214" r="18" fill="#ffc457" fill-opacity="0.25" />
+      <circle cx="452" cy="214" r="9" fill="#ffd28a" />
+      <!-- terrain with a carved crater -->
+      <path d="M0 230 C 60 210, 100 214, 130 216 S 210 236, 260 228 S 360 200, 410 214 C 430 222, 440 236, 452 236 C 466 236, 474 222, 494 216 S 540 214, 560 220 L560 300 L0 300 Z" fill="url(#hero-ground)" />
+      <path d="M0 230 C 60 210, 100 214, 130 216 S 210 236, 260 228 S 360 200, 410 214 C 430 222, 440 236, 452 236 C 466 236, 474 222, 494 216 S 540 214, 560 220" fill="none" stroke="#ffb36b" stroke-opacity="0.7" stroke-width="2" />
+      <!-- tanks -->
+      <g transform="translate(104 200)">
+        <rect x="0" y="6" width="30" height="11" rx="4" fill="#3fc1ff" />
+        <rect x="6" y="0" width="16" height="9" rx="4" fill="#b5ecff" />
+        <rect x="16" y="1" width="20" height="3" rx="1.5" fill="#b5ecff" transform="rotate(-48 16 3)" />
+      </g>
+      <g transform="translate(500 200)">
+        <rect x="0" y="6" width="30" height="11" rx="4" fill="#ff7448" />
+        <rect x="8" y="0" width="16" height="9" rx="4" fill="#ffc6a8" />
+        <rect x="-6" y="1" width="20" height="3" rx="1.5" fill="#ffc6a8" transform="rotate(38 14 3)" />
+      </g>
+    </svg>
+    <div class="hero-body">
+      <p class="hero-eyebrow">Engineering field guide</p>
+      <p class="hero-title">Learn how <span>Crater Clash</span> works, layer by layer.</p>
+      <p>
+        An interactive map of the codebase: high-level design, low-level design per subsystem,
+        diagrams for every important flow, and live labs that run the real simulation code in your browser.
+      </p>
+      <div class="hero-actions">
+        <a class="primary" href="#welcome-start">Start here</a>
+        <a href="#hld">Start with the HLD</a>
+        <a href="#welcome-paths">Pick a reading path</a>
+        <a href="/">Play the game</a>
+      </div>
+      <div class="hero-pills">
+        <span class="badge">TypeScript</span>
+        <span class="badge p0">Canvas 2D</span>
+        <span class="badge p1">WebGL2 post-FX</span>
+        <span class="badge ok">WebAudio</span>
+        <span class="badge dim">Vite 7</span>
+        <span class="badge dim">0 runtime dependencies</span>
+      </div>
+    </div>
+  </div>
+
+  <p class="lead">
+    <b>Crater Clash</b> is an original, turn-based 2D artillery duel. Two tanks share one destructible
+    bitmap world; every shot carves pixel-accurate craters, and unsupported ground collapses. In
+    <b>Gravity Well</b> mode the duel moves to interspace: each tank holds its own floating asteroid, 3&ndash;5
+    celestial bodies between them bend every trajectory (shown by animated flow lines), and planned trick shots earn skill bonuses. This guide is for engineers who want to understand, change or extend it.
+  </p>
+
+  <h3 id="welcome-start">Start here: three learning paths</h3>
+  <p>
+    Most readers come with one of three questions: <i>how does the physics work?</i>, <i>how does the UI work?</i>
+    and <i>what actually runs, and how do the pieces talk to each other?</i> Each question has a step-by-step
+    deep-dive chapter with worked numbers, many diagrams and a live lab. Start with the deep dive, then follow
+    the links to the reference sections for the full detail.
+  </p>
+  <div class="cards">
+    <div class="card p0">
+      <div class="card-icon">&#10050;</div>
+      <h4><a href="#physics">Physics path</a></h4>
+      <p>Coordinates and units, forces, launch, the integrator, swept collision, terrain as a medium, tank falls,
+      explosions, orbital mechanics in Gravity Well, the CPU as a physics search, and determinism.</p>
+      <ol>
+        <li><a href="#physics">Physics deep dive</a> (start with <a href="#phy-world">1. World, units and coordinates</a>)</li>
+        <li><a href="#phy-integration">Integration</a> and <a href="#phy-collision">collision detection</a>, with the ballistics and terrain labs</li>
+        <li><a href="#simulation">Simulation (LLD)</a>: the classes, fields and constants behind it</li>
+        <li><a href="#data-model">Data model</a>: the state the physics writes and the events it emits</li>
+      </ol>
+    </div>
+    <div class="card p1">
+      <div class="card-icon">&#9636;</div>
+      <h4><a href="#ui-deep">UI path</a></h4>
+      <p>Canvas versus DOM, state down and commands up, HUD and menu internals, the input pipeline, styling,
+      and one click on FIRE traced through every layer.</p>
+      <ol>
+        <li><a href="#ui-deep">UI deep dive</a> (start with <a href="#uix-canvas-vs-dom">1. Canvas and DOM</a>)</li>
+        <li><a href="#uix-walkthrough">Walkthrough: one click on FIRE</a>, with the event-stream lab</li>
+        <li><a href="#ui">UI LLD</a>: HUD, menus and input reference</li>
+        <li><a href="#rendering">Rendering</a>: what draws the canvas under the DOM</li>
+      </ol>
+    </div>
+    <div class="card gold">
+      <div class="card-icon">&#9672;</div>
+      <h4><a href="#processes">System &amp; process view path</a></h4>
+      <p>Frontend versus backend, the browser processes and threads that run the game, the communication
+      channels between them, six scenarios message by message, and where a frame's time goes.</p>
+      <ol>
+        <li><a href="#processes">System &amp; process view</a> (start with <a href="#proc-frontend-backend">1. Is there a backend?</a>)</li>
+        <li><a href="#proc-channels">Communication channels</a> and <a href="#proc-sequences">six scenarios</a></li>
+        <li><a href="#hld">HLD</a> and <a href="#hld-runtime">HLD: runtime behaviour</a></li>
+        <li><a href="#build-deploy">Build and deploy</a>: dev server, preview, Docker and nginx</li>
+      </ol>
+    </div>
+  </div>
+
+  <div class="callout note" id="welcome-backend">
+    <p><strong>Is there a backend?</strong> No. Crater Clash is 100% client-side: the simulation, rendering,
+    audio and UI all run in one browser tab. There is no game server, no API, no database and no
+    multiplayer networking (<code>src/</code> has no <code>fetch</code>, <code>XMLHttpRequest</code> or
+    <code>WebSocket</code> call). The only persistent state is the player's settings, stored in the
+    browser's <code>localStorage</code> by <code>loadSettings()</code> and <code>saveSettings()</code> in
+    <code>src/core/settings.ts</code>. A server only delivers static files: the Vite dev server on port 5180 while
+    developing, <code>vite preview</code> on port 4180, and in production nginx inside the Docker image
+    (<code>docker/nginx.conf</code>, listening on port 80, which the README maps to host port 8080). Any
+    static host would work. The <a href="#processes">System &amp; process view</a> chapter shows what runs where.</p>
+  </div>
+
+  <h3 id="welcome-numbers">The codebase in numbers</h3>
+  <div class="kpis">
+    <div class="kpi"><b>~31.5k</b><span>lines of TypeScript in <code>src/</code> (plus ~3.8k of CSS)</span></div>
+    <div class="kpi"><b>107</b><span>TypeScript modules across 5 layers + shell</span></div>
+    <div class="kpi"><b>98</b><span>unit tests in 7 files (<code>tests/*.test.ts</code>)</span></div>
+    <div class="kpi"><b>17</b><span>weapons in <code>WEAPON_ORDER</code>, one shot each</span></div>
+    <div class="kpi"><b>7</b><span>biomes: 5 classic + 2 space (<code>nebula</code>, <code>galaxy</code>)</span></div>
+    <div class="kpi"><b>35</b><span><code>GameEvent</code> variants on the event bus</span></div>
+    <div class="kpi"><b>0</b><span>runtime dependencies: every pixel and sound is procedural</span></div>
+    <div class="kpi"><b>15</b><span>isolated sandbox pages in <code>sandbox/</code></span></div>
+  </div>
+  <p class="muted small">
+    Counted from the repository at the time of writing (<code>find src -name '*.ts' | xargs wc -l</code>,
+    <code>WEAPON_ORDER</code> in <code>src/core/weapons.ts</code>, <code>BIOME_IDS</code> and
+    <code>SPACE_BIOME_IDS</code> in <code>src/core/biomes.ts</code>, the <code>GameEvent</code> union in
+    <code>src/core/events.ts</code>). The code is under active development, so expect these to drift.
+  </p>
+
+  <table class="data">
+    <thead>
+      <tr><th>Layer</th><th>Path</th><th class="num">TS files</th><th class="num">Lines</th><th>Role</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Core</td><td><code>src/core</code></td><td class="num">14</td><td class="num">~1.5k</td><td>Shared data model: types, weapons, biomes, events, settings, constants, RNG, time control</td></tr>
+      <tr><td>Simulation</td><td><code>src/sim</code></td><td class="num">9</td><td class="num">~4.3k</td><td>Deterministic game: bitmap terrain, ballistics, weapons, gravity bodies, CPU planner</td></tr>
+      <tr><td>Rendering</td><td><code>src/render</code></td><td class="num">56</td><td class="num">~17.5k</td><td>Canvas2D scene, camera, sky and weather, tanks, entities, FX, WebGL2 post pass</td></tr>
+      <tr><td>Audio</td><td><code>src/audio</code></td><td class="num">5</td><td class="num">~2.8k</td><td>Procedural WebAudio: synthesized SFX, loops, generative music</td></tr>
+      <tr><td>UI</td><td><code>src/ui</code></td><td class="num">21 (+3 CSS)</td><td class="num">~4.7k (+3.8k CSS)</td><td>DOM HUD, menus and input over the canvas</td></tr>
+      <tr><td>Shell</td><td><code>src/main.ts</code>, <code>src/contracts.ts</code></td><td class="num">2</td><td class="num">~0.8k</td><td>Boot, frame loop, event fan-out; the module interfaces</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="welcome-glance">Architecture at a glance</h3>
+  <p>
+    One rule explains most of the code: <b>the simulation owns the state and speaks only through events</b>.
+    <code>Game</code> (<code>src/sim/game.ts</code>) is the only writer of <code>GameState</code>. It emits
+    typed <code>GameEvent</code>s synchronously on the <code>EventBus</code> (<code>src/core/events.ts</code>);
+    the shell in <code>src/main.ts</code> is the single subscriber and fans each event out to the renderer,
+    audio, HUD and menus. Every presentation layer reads the state but never writes it.
+  </p>
+  <figure>
+    <pre class="mermaid">
+flowchart LR
+  INP["Input&lt;br/&gt;src/ui/input.ts"] -->|"GameApi: setAngle, setPower, fire"| GAME
+  subgraph SIM["src/sim (deterministic)"]
+    GAME["Game&lt;br/&gt;sim/game.ts"]
+  end
+  GAME -->|owns| STATE[("GameState")]
+  GAME -->|"emit (sync)"| BUS{{"EventBus&lt;br/&gt;core/events.ts"}}
+  BUS -->|"single subscriber"| SHELL["onEvent fan-out&lt;br/&gt;src/main.ts"]
+  SHELL --> RND["Renderer&lt;br/&gt;src/render"]
+  SHELL --> AUD["AudioEngine&lt;br/&gt;src/audio"]
+  SHELL --> HUD["Hud + Menus&lt;br/&gt;src/ui"]
+  STATE -.->|"read every frame"| RND
+  STATE -.->|read| AUD
+  STATE -.->|read| HUD
+  classDef sim fill:#0f2d44,stroke:#3fc1ff,color:#e3f6ff
+  classDef pres fill:#3a1d15,stroke:#ff7448,color:#ffe4d8
+  class GAME,STATE sim
+  class RND,AUD,HUD pres
+    </pre>
+    <figcaption>
+      <b>What to notice:</b> arrows into the simulation are <i>commands</i> (the <code>GameApi</code> calls);
+      arrows out are <i>events</i>. Dotted arrows are read-only state access. Blue nodes are deterministic
+      simulation, orange nodes are presentation. The HLD section expands this into the full module map.
+    </figcaption>
+  </figure>
+
+  <h3 id="welcome-map">What this portal covers</h3>
+  <figure>
+    <pre class="mermaid">
+mindmap
+  root((Crater Clash))
+    HLD
+      Context and containers
+      Module contracts
+      Deployment
+      Processes and threads
+    Data model
+      GameState and TankState
+      GameEvent catalog
+      Turn phases
+    Simulation
+      Bitmap terrain and collapse
+      Ballistics and weapons
+      Gravity bodies
+      CPU planner
+      Physics deep dive
+    Rendering
+      Layer stack
+      FX and particles
+      WebGL2 post pass
+    Audio
+      Synth SFX
+      Loops and music
+    UI
+      HUD and menus
+      Input
+      UI deep dive
+    Quality
+      Unit tests
+      Headless harnesses
+    Build and deploy
+      Vite multi-page
+      Docker and nginx
+    </pre>
+    <figcaption>
+      <b>What to notice:</b> the portal follows the layering of <code>src/</code>. Each branch is a section in
+      the sidebar; low-level design (LLD) sections go down to classes, fields and constants.
+    </figcaption>
+  </figure>
+
+  <div class="cards">
+    <a class="card gold" href="#hld"><div class="card-icon">&#9672;</div><h4>High-level design</h4><p>System context, containers, the contracts in <code>src/contracts.ts</code>, deployment view.</p></a>
+    <a class="card gold" href="#processes"><div class="card-icon">&#9672;</div><h4>System &amp; process view</h4><p>Frontend vs backend, browser processes and threads, communication channels, scenarios message by message.</p></a>
+    <a class="card p0" href="#data-model"><div class="card-icon">&#9638;</div><h4>Data model and events</h4><p><code>MatchConfig</code>, <code>GameState</code>, <code>TankState</code>, entities, the event catalog, invariants.</p></a>
+    <a class="card p0" href="#simulation"><div class="card-icon">&#10050;</div><h4>Simulation</h4><p>Terrain bitmap, collapse, physics, weapons, gravity bodies and the CPU planner. Includes live labs.</p></a>
+    <a class="card p0" href="#physics"><div class="card-icon">&#8631;</div><h4>Physics deep dive</h4><p>Forces, integration, swept collision, terrain, explosions and orbital mechanics, with worked numbers.</p></a>
+    <a class="card p1" href="#rendering"><div class="card-icon">&#9681;</div><h4>Rendering</h4><p>Frame structure, layer stack, camera, effects and the WebGL2 post-processing pass.</p></a>
+    <a class="card p1" href="#audio"><div class="card-icon">&#9835;</div><h4>Audio</h4><p>The WebAudio graph, unlock flow, synthesized SFX, loops and generative music.</p></a>
+    <a class="card" href="#ui"><div class="card-icon">&#9636;</div><h4>UI and input</h4><p>DOM HUD and menus over the canvas, keyboard, mouse and touch input.</p></a>
+    <a class="card" href="#ui-deep"><div class="card-icon">&#9636;</div><h4>UI deep dive</h4><p>How the framework-free UI works: data flow, HUD and menu internals, input pipeline, one FIRE click traced.</p></a>
+    <a class="card" href="#quality"><div class="card-icon">&#10003;</div><h4>Quality</h4><p>Unit tests, sandboxes, headless-Chrome harnesses and the QA ladder.</p></a>
+    <a class="card" href="#build-deploy"><div class="card-icon">&#9881;</div><h4>Build and deploy</h4><p>npm scripts, TypeScript and Vite config, Docker image and nginx.</p></a>
+  </div>
+
+  <h3 id="welcome-paths">Reading paths</h3>
+  <p>
+    The sections are ordered from the outside in, but you do not need to read them in order. Pick the
+    path that matches what you are about to change; each takes 30&ndash;60 minutes including the labs.
+  </p>
+  <div class="cards">
+    <div class="card gold">
+      <h4>New contributor (first day)</h4>
+      <ol>
+        <li><a href="#welcome-glance">Architecture at a glance</a> (above)</li>
+        <li><a href="#hld">HLD</a>: containers and contracts</li>
+        <li><a href="#data-model">Data model</a>: <code>GameState</code>, turn phases, events</li>
+        <li><a href="#build-deploy">Build and deploy</a>: run, test, ship</li>
+      </ol>
+    </div>
+    <div class="card p0">
+      <h4>Gameplay and simulation</h4>
+      <ol>
+        <li><a href="#data-model">Data model</a> and the event catalog</li>
+        <li><a href="#simulation">Simulation</a>: terrain, physics, weapons, CPU</li>
+        <li>Terrain and ballistics labs</li>
+        <li><a href="#quality">Quality</a>: unit tests and the score-game harness</li>
+      </ol>
+    </div>
+    <div class="card p1">
+      <h4>Graphics and effects</h4>
+      <ol>
+        <li><a href="#hld">HLD</a>: where rendering sits</li>
+        <li><a href="#rendering">Rendering</a>: frame, layers, FX, post pass</li>
+        <li><a href="#data-model">Event catalog</a>: what triggers each effect</li>
+        <li><a href="#quality">Quality</a>: screenshot and perf harnesses</li>
+      </ol>
+    </div>
+    <div class="card p1">
+      <h4>Audio</h4>
+      <ol>
+        <li><a href="#data-model">Event catalog</a></li>
+        <li><a href="#audio">Audio</a>: graph, unlock, synthesis, loops, music</li>
+        <li><a href="#ui">UI</a>: settings that drive volume</li>
+      </ol>
+    </div>
+    <div class="card">
+      <h4>UI, HUD and input</h4>
+      <ol>
+        <li><a href="#hld">HLD</a>: the <code>GameApi</code> and <code>UiActions</code> contracts</li>
+        <li><a href="#ui">UI</a>: HUD, menus, input</li>
+        <li><a href="#data-model">Turn phases</a>: when input is accepted</li>
+      </ol>
+    </div>
+    <div class="card">
+      <h4>QA, tooling and ops</h4>
+      <ol>
+        <li><a href="#quality">Quality</a>: tests, sandboxes, harnesses</li>
+        <li><a href="#build-deploy">Build and deploy</a>: Vite, Docker, nginx</li>
+        <li>Event-stream lab: what a headless game emits</li>
+      </ol>
+    </div>
+  </div>
+
+  <figure>
+    <pre class="mermaid">
+flowchart TD
+  START(["I want to change..."]) --> Q1{"What part?"}
+  Q1 -->|"rules, weapons, terrain, CPU"| SIMP["Simulation path"]
+  Q1 -->|"how it looks"| GFX["Graphics path"]
+  Q1 -->|"how it sounds"| SND["Audio path"]
+  Q1 -->|"menus, HUD, controls"| UIP["UI path"]
+  Q1 -->|"build, tests, deploy"| OPS["QA and ops path"]
+  SIMP --> EV["Read the event catalog first"]
+  GFX --> EV
+  SND --> EV
+  UIP --> EV
+  EV --> DONE(["Add or change an event consumer, never the state from outside sim"])
+  OPS --> CI(["npm run build + npm test"])
+    </pre>
+    <figcaption>
+      <b>What to notice:</b> almost every path goes through the event catalog. Presentation code reacts
+      to events and reads state; only <code>src/sim</code> changes the state.
+    </figcaption>
+  </figure>
+
+  <h3 id="welcome-how">How to read this guide</h3>
+  <h4 id="welcome-conventions">Visual conventions</h4>
+  <div class="callout note"><p><strong>Note.</strong> Background and context: why something is the way it is.</p></div>
+  <div class="callout tip"><p><strong>Tip.</strong> A practical shortcut: a command, a debug switch or a file to open first.</p></div>
+  <div class="callout warn"><p><strong>Warning.</strong> A trap: an invariant you can break, or an area that is changing right now.</p></div>
+
+  <table class="data">
+    <thead><tr><th>Element</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><span class="badge p0">sim</span> blue</td><td>Deterministic simulation (<code>src/sim</code>), team 0 colour <code>#3fc1ff</code></td></tr>
+      <tr><td><span class="badge p1">render</span> orange</td><td>Presentation (render, audio, UI), team 1 colour <code>#ff7448</code></td></tr>
+      <tr><td><span class="badge">core</span> gold</td><td>Shared contracts and data, accent <code>#ffc457</code></td></tr>
+      <tr><td><span class="badge flux">in flux</span></td><td>Being changed right now; check the code before relying on details</td></tr>
+      <tr><td><code>name</code></td><td>A real identifier, file or constant in the repository</td></tr>
+      <tr><td>Formula block</td><td>Maths used by the code, written with the code's variable names</td></tr>
+    </tbody>
+  </table>
+
+  <div class="formula">
+    p&prime; = p + v&middot;dt + &frac12;(a + g(p))&middot;dt<sup>2</sup>
+    &nbsp;&nbsp;&nbsp;
+    v&prime; = v + (a + &frac12;(g(p) + g(p&prime;)))&middot;dt
+    <small>Example of a formula block: one flight step of <code>stepFlight()</code> in <code>src/sim/physics.ts</code>.
+    <i>a</i> is the constant base acceleration (gravity and wind), <i>g(p)</i> is the summed pull of the
+    celestial bodies (<code>bodyAccel()</code> in <code>src/core/gravity.ts</code>). With no bodies, <i>g</i> = 0 and
+    the step reduces to the exact constant-acceleration <code>integrate()</code>; with bodies it is velocity Verlet.</small>
+  </div>
+
+  <h4 id="welcome-diagrams">Diagram types</h4>
+  <table class="data">
+    <thead><tr><th>Diagram</th><th>Used for</th><th>Where</th></tr></thead>
+    <tbody>
+      <tr><td>Flowchart</td><td>Module maps, data flow, decision logic</td><td>HLD, Simulation, Rendering</td></tr>
+      <tr><td>Sequence</td><td>One shot from input to pixels and sound; boot</td><td>HLD, Data model, Audio</td></tr>
+      <tr><td>Class</td><td>Classes and interfaces with their key members</td><td>Every LLD section</td></tr>
+      <tr><td>State</td><td>Turn phases, app screens, audio unlock</td><td>Data model, UI, Audio</td></tr>
+      <tr><td>ER</td><td>How the state records reference each other</td><td>Data model</td></tr>
+      <tr><td>Inline SVG</td><td>Memory layouts, layer stacks, coordinate transforms</td><td>Simulation, Rendering</td></tr>
+    </tbody>
+  </table>
+  <div class="callout tip">
+    <p><strong>Tip.</strong> Click any diagram to open it full screen: drag to pan, use the wheel or a pinch to
+    zoom, double-click to fit. The <b>Source</b> button under a diagram shows its Mermaid text.</p>
+  </div>
+
+  <h4 id="welcome-keys">Keyboard</h4>
+  <table class="data">
+    <thead><tr><th>Key</th><th>Action</th></tr></thead>
+    <tbody>
+      <tr><td><kbd>/</kbd></td><td>Focus the heading filter in the sidebar</td></tr>
+      <tr><td><kbd>Enter</kbd> in the filter</td><td>Jump to the first match</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>Clear the filter, close the drawer or the diagram viewer</td></tr>
+      <tr><td><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></td><td>Zoom in, zoom out, fit (diagram viewer)</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="welcome-labs">Live labs</h3>
+  <p>
+    Three labs run real code from <code>src/</code> in the page. Each one is a separate chunk that loads only
+    when you scroll to it, so the rest of the guide stays fast.
+  </p>
+  <div class="cards">
+    <a class="card p0" href="#simulation"><h4>Terrain lab</h4><p>Carve craters into the bitmap terrain and watch unsupported ground collapse column by column.</p></a>
+    <a class="card gold" href="#simulation"><h4>Ballistics lab</h4><p>Change angle, power, wind and gravity bodies; see the trajectory the simulation computes.</p></a>
+    <a class="card p1" href="#data-model"><h4>Event-stream lab</h4><p>Run a real headless game and watch the <code>GameEvent</code> stream that drives render, audio and HUD.</p></a>
+  </div>
+
+  <h3 id="welcome-status">Status and moving parts</h3>
+  <div class="callout warn">
+    <p><strong>Work in progress.</strong> The game is in active development. Gravity Well is being extended
+    (a floating-asteroid "interspace", gravity flow lines and a Comet weapon), and skill-shot bonuses are
+    planned. Sections describe the stable architecture and mark in-flux areas with <span class="badge flux">in flux</span>.
+    When a number here disagrees with the code, the code wins; <code>ARCHITECTURE.md</code> and
+    <code>src/core/constants.ts</code> are the next places to check.</p>
+  </div>
+  <p class="muted small">
+    Sources for this guide: <code>ARCHITECTURE.md</code>, <code>DESIGN.md</code>, <code>src/contracts.ts</code> and
+    the code itself. The portal is a second Vite page (<code>docs/index.html</code>) built next to the game into
+    <code>dist/docs/</code>; content lives in <code>docs/sections/*.html</code>.
+  </p>
+</section>

@@ -134,7 +134,6 @@ export class StubFx implements FxApi {
       this.hooks.shockwave(e.x, e.y, 0.7);
       this.hooks.flash('#ffd9a0', 0.25);
     }
-    if (e.type === 'tankDestroyed') this.hooks.focus(e.x, e.y, 1.35, 2.4);
   }
   update(dt: number): void {
     for (const b of this.booms) b.age += dt;
